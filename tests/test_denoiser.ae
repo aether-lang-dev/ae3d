@@ -1,0 +1,248 @@
+// The denoiser's seam where there is none (#1998), and low latency's (#1999):
+// any machine, with no NVIDIA card and no runtime. A game asks
+// (engine.set_denoiser), is told no and why in words, and the frame it then
+// draws is the frame it drew before, to the byte. What it is where there is
+// one is tests/test_dlss.ae's.
+import std.mem
+import std.string
+import contrib.vulkan.vk
+import ae3d.core
+import ae3d.engine
+import ae3d.jobs
+import ae3d.loader
+import ae3d.platform
+import ae3d.vkdevice
+import ae3d.vkpipes
+import ae3d.vkspirv
+import ae3d.vktargets
+import ae3d.vulkan
+extern exit(code: int)
+extern calloc(n: int, size: int) -> ptr
+extern free(data: ptr)
+
+const WIDTH = 160
+const HEIGHT = 90
+
+var g_failures = 0
+
+check(name: string, ok: bool) {
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        println("  FAIL ${name}")
+        g_failures = g_failures + 1
+    }
+}
+
+// The bytes that differ between two frames.
+apart(a: ptr, b: ptr) -> int {
+    n = 0
+    at = 0
+    while at < WIDTH * HEIGHT * 4 {
+        if mem.get_byte(a, at) != mem.get_byte(b, at) { n = n + 1 }
+        at = at + 1
+    }
+    return n
+}
+
+copy_of(px: ptr) -> ptr {
+    out = calloc(WIDTH * HEIGHT, 4)
+    at = 0
+    while at < WIDTH * HEIGHT * 4 {
+        mem.set_byte(out, at, mem.get_byte(px, at))
+        at = at + 1
+    }
+    return out
+}
+
+// What a denoiser needs made is made while frames go on, on any device that
+// draws into six colours at once: the scene's pipelines a second time, on the
+// pool's threads, and no frame between is another picture or waits for them.
+// The first few, and the rest let go of while threads are at them.
+twins_ahead(backend: *Backend, cam: *Camera, sun: *Light, before: ptr) {
+    if vkdevice.max_colours() < 2 + vktargets.GUIDES {
+        println("  SKIP the pipelines made ahead: the device draws into ${vkdevice.max_colours()} colours at once")
+        return
+    }
+    check("the passes with the guides are made", vktargets.guided_passes_ensure())
+    check("and nothing yet for them", vkpipes.twins() && vkpipes.twins_made() == 0 && vkpipes.twins_wanted() > 3)
+    began = platform.time()
+    first = vkpipes.twins_step()
+    asked = platform.time() - began
+    check("ordered, they are waited for by nobody", first == vkpipes.TWINS_WAITED_FOR)
+    other = 0
+    n = 0
+    while vkpipes.twins_made() < 3 && platform.time() - began < 120.0 && vkpipes.twins_step() == vkpipes.TWINS_WAITED_FOR {
+        core.backend_render(backend, cam, sun)
+        other = other + apart(before, core.backend_frame_pixels(backend))
+        n = n + 1
+    }
+    println("  the first ordered in ${asked * 1000.0} ms, three made after ${platform.time() - began} s and ${n} frames")
+    check("they come while frames go on", vkpipes.twins_made() >= 3 && n > 0)
+    check("each frame of them the one it was", other == 0)
+    vkpipes.twins_drop()
+    check("let go of, none is left", vkpipes.twins_made() == 0)
+    core.backend_render(backend, cam, sun)
+    check("and the frame is the same", apart(before, core.backend_frame_pixels(backend)) == 0)
+}
+
+// A pipeline of the scene made from shader modules that so many were made
+// after that what they are is no longer known: it can have no twin, and what
+// asks for them is told so, rather than a pass being drawn into with a
+// pipeline of another. With that pipeline gone, there is nothing to refuse.
+shaders_forgotten() {
+    if vkdevice.max_colours() < 2 + vktargets.GUIDES { return }
+    device = vkdevice.device()
+    v = vkpipes.shader(vkspirv.LIT_PLAIN_QUOTED_VERT)
+    f = vkpipes.shader(vkspirv.LIT_QUOTED_FRAG)
+    after = calloc(80, 8)
+    others = (after as ptr[])[0..80]
+    for i in 0..80 { others[i] = vkpipes.shader(vkspirv.FXAA_QUOTED_VERT) }
+    p = vkpipes.build_on(v, f, 0, true, true, vktargets.scene_pass(), false, false, false, vkpipes.layout(), false)
+    check("a pipeline is made of modules long made", p != null)
+    refused = vkpipes.twins() && vkpipes.twins_step() == vkpipes.TWINS_REFUSED
+    check("it can have no twin, and that is said: ${vkpipes.twins_refused()}", refused && string.contains(vkpipes.twins_refused(), "no longer known") == 1)
+    vkpipes.pipeline_free(p)
+    check("without it the others have theirs", vkpipes.twins_step() == vkpipes.TWINS_WAITED_FOR)
+    vkpipes.twins_drop()
+    for i in 0..80 { vk.vkDestroyShaderModule(device, others[i], null) }
+    vk.vkDestroyShaderModule(device, v, null)
+    vk.vkDestroyShaderModule(device, f, null)
+    free(after)
+}
+
+// The places the temporal pass nudges the projection through, one a frame.
+const NUDGES = 8
+
+first_place(backend: *Backend, cam: *Camera, sun: *Light, frames: int) {
+    core.camera_set_position(cam, core.vec3(0.0, 0.0, 4.0))
+    for i in 0..frames { core.backend_render(backend, cam, sun) }
+}
+
+main() {
+    println("denoiser: refused in words")
+    // The engine's side, which needs no device: asked for before it runs, it
+    // is kept to be asked for then; on OpenGL there is none to offer.
+    e = engine.engine_new()
+    e.api = platform.API_GL
+    check("OpenGL offers none", !engine.denoiser_available(e))
+    check("and says which backend has it: ${engine.denoiser_refused(e)}", engine.denoiser_refused(e) == "the denoiser runs on Vulkan")
+    e.api = platform.API_VULKAN
+    check("asked for before the start, it is kept", engine.set_denoiser(e, true) && engine.denoiser(e))
+    check("and can be taken back", !engine.set_denoiser(e, false) && !engine.denoiser(e))
+    check("it has no name before there is one", engine.denoiser_name(e) == "")
+    check("a folder without the runtime offers none", !vulkan.denoiser_offered("tests/no_such_folder"))
+    engine.camera_cut(e)
+    // Low latency (#1999) is asked for the same way, and refused the same way.
+    check("low latency too is kept until the start", engine.set_low_latency(e, 1) == 1 && engine.low_latency(e) == 1)
+    check("at no level past its last", engine.set_low_latency(e, 7) == 2 && engine.set_low_latency(e, 0 - 3) == 0)
+    check("nothing is timed before there is a frame", engine.latency_ms(e) == 0.0)
+    check("a folder without its runtime offers none", !vulkan.low_latency_offered("tests/no_such_folder"))
+
+    r = vulkan.renderer_new()
+    check("refused before Vulkan has started", vulkan.renderer_set_low_latency(r, 1, 0) == 0 && vulkan.low_latency_refused() == "Vulkan has not started")
+    check("refused before Vulkan has started", !vulkan.renderer_set_denoiser(r, true))
+    check("and says so: ${vulkan.denoiser_refused()}", vulkan.denoiser_refused() == "Vulkan has not started")
+    check("turned off, there is nothing refused", !vulkan.renderer_set_denoiser(r, false) && vulkan.denoiser_refused() == "")
+
+    // One sample a pixel, as a program that asks for a denoiser has.
+    vulkan.set_samples(0)
+    jobs.start(4)
+    pass = vulkan.backend(r)
+    if !vulkan.available() || !core.backend_init(&pass, null, WIDTH, HEIGHT) {
+        println("  vulkan: SKIP Vulkan would not start (${vulkan.last_error()})")
+        vulkan.renderer_free(r)
+        done()
+        return
+    }
+    backend = &pass
+    core.backend_set_clear_color(backend, 0.1, 0.2, 0.3)
+    ball = loader.sphere(1.0, 24, 16)
+    core.model_matte(ball, 0.8, 0.4, 0.1)
+    core.model_set_pbr(ball, 1.0, 0.3)
+    core.backend_add_model(backend, ball)
+    sun = core.light_directional(core.vec3(0.0 - 0.6, 0.8, 0.4), core.vec3(1.0, 1.0, 1.0), 3.0)
+    cam = core.camera_new(WIDTH, HEIGHT)
+    core.camera_set_position(cam, core.vec3(0.0, 0.0, 4.0))
+    core.camera_look_at(cam, core.vec3(0.0, 0.0, 0.0))
+    k = 0
+    while k < 4 {
+        core.backend_render(backend, cam, sun)
+        k = k + 1
+    }
+    before = copy_of(core.backend_frame_pixels(backend))
+    core.backend_render(backend, cam, sun)
+    check("the scene stands still, or this says nothing", apart(before, core.backend_frame_pixels(backend)) == 0)
+
+    check("a backend started without it refuses it", !vulkan.renderer_set_denoiser(r, true))
+    why = vulkan.denoiser_refused()
+    check("in words, with what to do: ${why}", string.contains(why, "before engine.run") == 1 && string.contains(why, "AE3D_STREAMLINE") == 1)
+    check("the backend's last error is the same words", vulkan.last_error() == why)
+    check("it is off and without a name", !vulkan.renderer_denoiser(r) && vulkan.denoiser_name() == "")
+    // Where its files lie beside the program the next start has it.
+    check("offered only where its files are here", vulkan.denoiser_offered("") == vkdevice.denoiser_installed(""))
+    check("DLSS was not turned on for it", vulkan.renderer_dlss(r) == 0 && vulkan.renderer_render_scale(r) == 1.0)
+    core.backend_render(backend, cam, sun)
+    check("the frame after it is the frame before it", apart(before, core.backend_frame_pixels(backend)) == 0)
+    twins_ahead(backend, cam, sun, before)
+    shaders_forgotten()
+    // The loop's words to the driver (its frame begun, its simulation done)
+    // are for nobody here, and the frame between them is the same.
+    check("low latency is refused where it was not started with", vulkan.renderer_set_low_latency(r, 2, 60) == 0 && vulkan.renderer_low_latency(r) == 0 &&
+          string.contains(vulkan.low_latency_refused(), "before engine.run") == 1)
+    vulkan.turn_begun()
+    vulkan.turn_simulated()
+    core.backend_render(backend, cam, sun)
+    check("and the frame is the same", apart(before, core.backend_frame_pixels(backend)) == 0 && vulkan.renderer_latency_ms(r) == 0.0)
+    // A cut drops what the frames were folded into: here there is nothing.
+    vulkan.renderer_camera_cut(r)
+    core.backend_render(backend, cam, sun)
+    check("nor does a cut change a frame made of nothing before it", apart(before, core.backend_frame_pixels(backend)) == 0)
+    // With the temporal pass: the first frame after a cut is made of itself,
+    // as the first frame of all is, and not of the picture before it. The
+    // same frame is drawn three times, each at the same of the pass's eight
+    // nudges of the projection: after frames of the first place and a cut,
+    // after those and no cut, and by a pass turned on for it, which has no
+    // picture before it to be made of. The shadow's maps follow the camera
+    // at their own pace and are no part of this, and nor are the light probes,
+    // whose light goes on moving in a scene that stands still (#2050).
+    vulkan.renderer_set_gi(r, core.GI_SKY)
+    vulkan.renderer_set_shadows(r, false)
+    vulkan.renderer_set_taa(r, true)
+    first_place(backend, cam, sun, NUDGES)
+    core.camera_set_position(cam, core.vec3(0.4, 0.0, 6.0))
+    vulkan.renderer_camera_cut(r)
+    core.backend_render(backend, cam, sun)
+    cut = copy_of(core.backend_frame_pixels(backend))
+    first_place(backend, cam, sun, NUDGES - 1)
+    core.camera_set_position(cam, core.vec3(0.4, 0.0, 6.0))
+    core.backend_render(backend, cam, sun)
+    folded = copy_of(core.backend_frame_pixels(backend))
+    first_place(backend, cam, sun, NUDGES - 1)
+    core.camera_set_position(cam, core.vec3(0.4, 0.0, 6.0))
+    vulkan.renderer_set_taa(r, false)
+    vulkan.renderer_set_taa(r, true)
+    core.backend_render(backend, cam, sun)
+    alone = core.backend_frame_pixels(backend)
+    println("  bytes off a frame with no picture before it: ${apart(cut, alone)} after a cut, ${apart(folded, alone)} without one")
+    check("with no cut the first place is in the frame, or this says nothing", apart(folded, alone) > 0)
+    check("after a cut nothing of it is", apart(cut, alone) == 0)
+    free(cut)
+    free(folded)
+
+    free(before)
+    core.backend_cleanup(backend)
+    vulkan.renderer_free(r)
+    jobs.stop()
+    core.camera_free(cam)
+    core.light_free(sun)
+    done()
+}
+
+done() {
+    if g_failures > 0 {
+        println("denoiser: ${g_failures} failure(s)")
+        exit(1)
+    }
+    println("denoiser: all checks passed")
+}

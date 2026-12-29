@@ -33,7 +33,11 @@ struct Draw {
     vec4 sway;
     int meadow;
     float streak_rest;
+    int last_places;
     vec4 streak;
+    vec4 drift_low;
+    vec4 drift_size;
+    vec4 drift_way;
     vec4 meadow_field;
     vec4 meadow_heights;
     vec4 meadow_blade;

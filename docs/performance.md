@@ -242,13 +242,14 @@ worst there is the tool's own report every 5 s, which it times as
 measures and report` is the scene's own, 5.7 ms mean and 12.0 at worst.)
 
 On Vulkan the frame's recording is split the same way, a phase a line:
-`cpu: lamps` (which cast, their clusters), `models` (the edits sent, the
-levels), `crowds`, `rays` (the instances, the poses, the build), `shadows`,
-`light`, `gather` (the opaque models found and merged), `depth`, `opaque`,
-`transparent` and `post` (the screen's passes, the submission and the
-present, which waits where the screen does). A view's are `cpu view:
+`cpu: uploads` (what was edited sent), `lamps` (which cast, their clusters),
+`models` (the levels, the morphs), `crowds`, `rays` (the instances, the poses,
+the build), `shadows`, `light`, `gather` (the models the camera sees found, and
+those that merge merged), `streams` (the merged draws' instances written),
+`depth`, `opaque`, `transparent` and `post` (the screen's passes, the submission
+and the present, which waits where the screen does). A view's are `cpu view:
 <phase>`, as the device's stages are `gpu: <stage>` and `gpu view: <stage>`.
-A view that costs the window's `models` and `rays` over again is one drawn
+A view that costs the window's `uploads` and `rays` over again is one drawn
 by `engine.view_render` where `engine.view_render_deferred` would do
 (docs/rendering.md, "Views").
 
@@ -609,7 +610,15 @@ figures are the cost and not the road's density:
 | 500,000 | off | 21 | 28.8 | 19.1 |
 | 500,000 | past 80 m | 35 | 8.0 | 2.7 |
 
-(Measured before the job pool below; with it, half a million are 79 fps.)
+A wood is the same case without the walk: `tools/bake_far` bakes a tree, a
+rock or any still model from every side and `ae3d.impostor` draws the copies
+past the distance where the picture's error is a pixel as sheets of 72
+triangles, 6.3 MB a kind
+([rendering.md](rendering.md#impostors-of-still-models)).
+`benchmarks/bench_far_scenery` prints what a wood along a road costs with
+them, without them and with nothing past there.
+
+(The crowd's table was measured before the job pool below; with it, half a million are 79 fps.)
 
 At half a million the device draws its frame in 11 ms. What was left
 was the simulation: 25 ms of one thread stepping half a million figures

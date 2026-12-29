@@ -163,16 +163,16 @@ static_assert(__builtin_offsetof(DrawMaterial, reflection_limit) == 304, "DrawMa
 static_assert(__builtin_offsetof(DrawMaterial, grazing_loss) == 308, "DrawMaterial.grazing_loss: std140");
 
 struct DrawBlock {
-    char ae_pad0[400];
+    char ae_pad0[448];
     DrawMaterial material;
     char ae_pad1[112];
     Cut cut;
     Wounds wounds;
 };
-static_assert(sizeof(DrawBlock) == 2592, "DrawBlock: std140");
-static_assert(__builtin_offsetof(DrawBlock, material) == 400, "DrawBlock.material: std140");
-static_assert(__builtin_offsetof(DrawBlock, cut) == 832, "DrawBlock.cut: std140");
-static_assert(__builtin_offsetof(DrawBlock, wounds) == 960, "DrawBlock.wounds: std140");
+static_assert(sizeof(DrawBlock) == 2640, "DrawBlock: std140");
+static_assert(__builtin_offsetof(DrawBlock, material) == 448, "DrawBlock.material: std140");
+static_assert(__builtin_offsetof(DrawBlock, cut) == 880, "DrawBlock.cut: std140");
+static_assert(__builtin_offsetof(DrawBlock, wounds) == 1008, "DrawBlock.wounds: std140");
 
 struct ae_lit_depth_in {
     float4 ae_frag_coord [[position]];

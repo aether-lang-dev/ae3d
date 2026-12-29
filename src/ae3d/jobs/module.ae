@@ -35,7 +35,7 @@ extern ae3d_jobs_native_runner(count: int, grain: int, body: ptr, context: ptr)
 
 exports (
     start, stop, scheduler, workers, threads, parallel_for, parallel_for_fixed, passes, blocks,
-    submit, done, wait, DONE_HERE
+    submit, done, wait, run_by_waiters, DONE_HERE
 )
 
 var g_scheduler: ptr = null        // *Scheduler
@@ -47,6 +47,11 @@ var g_blocks = 0                   // the blocks they were cut into
 // them into: a test's proof that the pool was a pool.
 passes() -> int { return g_passes }
 blocks() -> int { return g_blocks }
+
+// How many pieces of submitted work the thread that waited for them has run
+// itself, no worker having begun them (wait).
+var g_by_waiters = 0
+run_by_waiters() -> int { return native.atomic_load((&g_by_waiters) as ptr) }
 
 // The pool, `count` threads including the calling one; 0 or less is one
 // per hardware thread. Starting twice keeps the first pool, and each start is
@@ -60,6 +65,7 @@ start(count: int) {
     n = count
     if n <= 0 { n = native.processor_count() }
     g_scheduler = parallel.create_scheduler(n) as ptr
+    if g_handed == null { g_handed = calloc(HANDED, sizeof(Handed)) }
     geometry.set_runner((&ae3d_jobs_native_runner) as ptr)
 }
 
@@ -70,6 +76,13 @@ stop() {
     geometry.set_runner(null)
     parallel.destroy_scheduler(g_scheduler as *Scheduler)
     g_scheduler = null
+    // Work no worker had begun goes with the pool, and what was handed off
+    // before names nothing in the next one.
+    for i in 0..HANDED {
+        h = handed_at(i)
+        if h.status != HANDED_FREE { h.turn = (h.turn + 1) & 0xFFFFFF }
+        h.status = HANDED_FREE
+    }
 }
 
 // --- the loops that cannot import this --------------------------------------------------------------------------
@@ -100,6 +113,42 @@ native_runner(count: int, grain: int, body: @keep ptr, context: @keep ptr) {
 // A handle for work submit ran on the calling thread (no pool): done.
 const DONE_HERE = 0 - 2
 
+// Work handed off, in a slot of its own: a worker and the thread that waits
+// for it both ask for it, and the first of the two runs it.
+struct Handed {
+    status: int                    // atomic, first: one of the five below
+    turn: int                      // moves on when the slot is given back, so an old handle names no work
+    task: int                      // the scheduler's handle of what brings a worker to it
+    body: fn(ptr) -> void
+    context: ptr
+}
+
+const HANDED_FREE = 0
+const HANDED_FILLING = 1           // taken by a submit, being written
+const HANDED_OPEN = 2              // nobody has begun it
+const HANDED_BEGUN = 3             // a worker has
+const HANDED_LEFT = 4              // the thread that waited ran it, and the worker sent for it is yet to come: free for the next
+const HANDED = parallel.MAX_BACKGROUND_TASKS
+
+var g_handed: ptr = null           // Handed[HANDED]
+
+fn handed_at(slot: int) -> *Handed { return (g_handed + slot * sizeof(Handed)) as *Handed }
+fn handed_status(h: *Handed) -> ptr { return (&h.status) as ptr }
+
+// The work a handle names, or null for one given back or out of range.
+fn handed_of(handle: int) -> *Handed {
+    if handle < 0 || g_scheduler == null { return null }
+    h = handed_at(handle % HANDED)
+    if h.turn != handle / HANDED { return null }
+    return h
+}
+
+// What the scheduler's worker is sent to: the work, unless it was run already.
+handed_run(slot: ptr) {
+    h = slot as *Handed
+    if native.atomic_cas(handed_status(h), HANDED_OPEN, HANDED_BEGUN) { h.body(h.context) }
+}
+
 // `body(context)` on a worker when one is free of the frame's own passes
 // (parallel.submit_background: a parallel_for's tasks go first), the frame
 // going on meanwhile. Its handle, for done and wait; DONE_HERE when there
@@ -110,23 +159,61 @@ submit(body: fn(ptr) -> void, context: @keep ptr) -> int {
         body(context)
         return DONE_HERE
     }
-    return parallel.submit_background(g_scheduler as *Scheduler, body, context)
+    s = g_scheduler as *Scheduler
+    for i in 0..HANDED {
+        h = handed_at(i)
+        sent = native.atomic_cas(handed_status(h), HANDED_LEFT, HANDED_FILLING)
+        if !sent && !native.atomic_cas(handed_status(h), HANDED_FREE, HANDED_FILLING) { continue }
+        h.body = body
+        h.context = context
+        // A worker is on its way to a slot left behind, and takes this work
+        // instead; one that has been and gone is sent for again.
+        if sent && (h.task < 0 || parallel.background_done(s, h.task)) {
+            _given = parallel.release_background(s, h.task)
+            sent = false
+        }
+        native.atomic_store(handed_status(h), HANDED_OPEN)
+        if sent { return h.turn * HANDED + i }
+        h.task = parallel.submit_background(s, handed_run, h as ptr)
+        if h.task >= 0 { return h.turn * HANDED + i }
+        native.atomic_store(handed_status(h), HANDED_FREE)
+        return 0 - 1
+    }
+    return 0 - 1
 }
 
 // Whether submitted work has run to its end (DONE_HERE has).
 done(handle: int) -> bool {
     if handle == DONE_HERE { return true }
-    if handle < 0 || g_scheduler == null { return false }
-    return parallel.background_done(g_scheduler as *Scheduler, handle)
+    h = handed_of(handle)
+    if h == null { return false }
+    s = g_scheduler as *Scheduler
+    if h.task >= 0 && !parallel.background_done(s, h.task) { return false }
+    if native.atomic_load(handed_status(h)) != HANDED_OPEN { return true }
+    // The worker came while the slot was between two pieces of work and found
+    // nothing: another is sent.
+    if h.task >= 0 { _given = parallel.release_background(s, h.task) }
+    h.task = parallel.submit_background(s, handed_run, h as ptr)
+    return false
 }
 
-// Submitted work waited for to its end and its slot given back: the
-// waiting thread yields between looks. Nothing for DONE_HERE or -1.
+// Submitted work waited for to its end and its slot given back. Work no
+// worker has begun is run here: a thread that waits for a millisecond's work
+// does not wait for the seconds of whatever holds the workers. Work begun is
+// waited for, the thread yielding between looks. Nothing for DONE_HERE or -1.
 wait(handle: int) {
-    if handle < 0 || g_scheduler == null { return }
-    s = g_scheduler as *Scheduler
-    while !parallel.background_done(s, handle) { native.yield_thread() }
-    _given = parallel.release_background(s, handle)
+    h = handed_of(handle)
+    if h == null { return }
+    h.turn = (h.turn + 1) & 0xFFFFFF
+    if native.atomic_cas(handed_status(h), HANDED_OPEN, HANDED_BEGUN) {
+        h.body(h.context)
+        _before = native.atomic_add((&g_by_waiters) as ptr, 1)
+        native.atomic_store(handed_status(h), HANDED_LEFT)
+        return
+    }
+    while !parallel.background_done(g_scheduler as *Scheduler, h.task) { native.yield_thread() }
+    _given = parallel.release_background(g_scheduler as *Scheduler, h.task)
+    native.atomic_store(handed_status(h), HANDED_FREE)
 }
 
 // The scheduler itself, for a subsystem that steps on it (the physics world).

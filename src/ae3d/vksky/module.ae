@@ -12,7 +12,15 @@
 //
 // With the split-sum table (ae3d.skylight, made once) they are bindings 10,
 // 11 and 12 of every set (ae3d.vkdesc). All in the frame, so the first
-// frame drawn is lit by its own sky.
+// frame drawn is lit by its own sky, and so is one whose sky is another
+// (skylight.sky_cut).
+//
+// A sky that moves a little at a time, clouding over or the hour going by, is
+// captured over PARTS frames (#1953): the march through the clouds by bands of
+// rows, then the mips, the irradiance and the levels, into a light of its own,
+// and over the frames of the next capture the light shown is brought to it. As
+// UE5's sky light with its real time capture does, so that no frame pays for
+// all of it. The parts are of one sky, the one the first was drawn from.
 
 import contrib.vulkan.vk
 import std.mem
@@ -37,7 +45,7 @@ import ae3d.hdrimage
 import ae3d.shaderlib (Texture, vec3)
 
 exports (
-    start, stop, capture, captures, irradiance_at, reflections_view, reflections_sampler, set_ground, set_environment, set_environment_sun, set_environment_look, environment, environment_texture, environment_scale, environment_yaw, environment_half_v
+    start, stop, capture, captures, parts_made, spreading, PARTS, irradiance_at, reflections_view, reflections_sampler, set_ground, set_environment, set_environment_sun, set_environment_look, environment, environment_texture, environment_scale, environment_yaw, environment_half_v
 )
 
 extern calloc(count: int, size: int) -> ptr
@@ -51,6 +59,13 @@ const IRRADIANCE = 16
 const CAPTURE_LEVELS = 9
 // The words a capture is drawn from (inputs_now).
 const INPUT_WORDS = 33
+// Where among them those that go by steps begin: the clouds' drift, the eye.
+const INPUT_STEPS = 28
+// The frames a capture is spread over: the bands of its march, the frame of
+// its mips, its irradiance and the second level, three quarters of the
+// filter's samples, and the frame of the other levels.
+const BANDS = 6
+const PARTS = 8
 
 var g_capture = 0                    // the capture, in the texture table: all its levels
 // What the last capture was drawn from (inputs_now, skylight.Sitting), and
@@ -73,6 +88,36 @@ var g_irradiance_memory: ptr = null
 var g_irradiance_view: ptr = null
 var g_irradiance_sampler: ptr = null
 var g_irradiance_framebuffer: ptr = null
+// The light a spread capture is made into, two of them: the light shown is
+// brought to one while the next is made into the other.
+struct Made {
+    lit: int                         // the reflections, in the texture table: all their levels
+    lit_views: ptr                   // VkImageView[LEVELS]
+    lit_framebuffers: ptr            // VkFramebuffer[LEVELS]
+    irradiance: int                  // in the texture table
+    irradiance_framebuffer: ptr
+}
+var g_made: ptr = null               // Made[2]
+var g_making = 0                     // the one made into
+// The next part of the capture under way, 0 for none, and the frames left
+// until the light shown is the one made last.
+var g_part = 0
+var g_fade = 0
+var g_parts_made = 0
+// The textures the capture under way is drawn from (its values are kept by
+// its pass, vkframe.sky_capture_pass).
+var g_from_sky = 0
+var g_from_weather = 0
+var g_from_shape = 0
+var g_from_detail = 0
+var g_seek = 0                       // the wind's clock as the last capture found it (core.wind_seek_serial)
+// The first view to ask since the window did: asking again before the window
+// does, the views are drawn without one, and it takes the window's turn.
+var g_first_view = 0
+// The colour pass that keeps what is there: a band leaves the others, and the
+// light made is blended over the light shown.
+var g_keep_pass: ptr = null
+var g_fade_pass: ptr = null
 var g_table = 0                      // the split-sum table, in the texture table
 // The irradiance and the reflections' levels made from the capture, written
 // with quote (ae3d.shaders.skyprobe): one draw a capture, and one a level.
@@ -192,6 +237,115 @@ table() -> int {
     return handle
 }
 
+// A view of each of the reflections' levels of `image`, and a framebuffer over
+// it, into the two arrays.
+fn make_levels(image: @keep ptr, into_views: ptr, into_framebuffers: ptr) -> bool {
+    views = (into_views as ptr[])[0..LEVELS]
+    framebuffers = (into_framebuffers as ptr[])[0..LEVELS]
+    k = 0
+    while k < LEVELS {
+        view = level_view(image, k)
+        if view == null { return failed("sky light vkCreateImageView failed") }
+        views[k] = view
+        fb = framebuffer(view, SIZE >> k)
+        if fb == null { return failed("sky light vkCreateFramebuffer failed") }
+        framebuffers[k] = fb
+        k = k + 1
+    }
+    return true
+}
+
+fn made_at(k: int) -> *Made { return (g_made + k * sizeof(Made)) as *Made }
+
+// A target of the light a spread capture makes, `size` a side with `levels`
+// levels, in the texture table, which lets go of it: read texel for texel.
+fn made_target(size: int, levels: int) -> int {
+    image = vkhost.image(size, size, levels, vktargets.scene_format(), vk.SAMPLE_COUNT_1_BIT,
+                         vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.IMAGE_USAGE_SAMPLED_BIT | vk.IMAGE_USAGE_TRANSFER_DST_BIT,
+                         vk.IMAGE_ASPECT_COLOR_BIT)
+    if image.image == null { return 0 }
+    sampler = vkhost.sampler(vk.FILTER_NEAREST, vk.SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, vk.SAMPLER_MIPMAP_MODE_NEAREST,
+                             levels as float, 0.0)
+    if sampler == null {
+        vkhost.image_free(image)
+        _f = failed("sky light vkCreateSampler failed")
+        return 0
+    }
+    handle = vktexture.adopt_target(image, sampler, size, size)
+    if handle == 0 {
+        vk.vkDestroySampler(vkhost.device(), sampler, null)
+        vkhost.image_free(image)
+    }
+    return handle
+}
+
+// The two lights a spread capture is made into, and the pass that brings the
+// light shown to one.
+fn make_spread() -> bool {
+    g_made = calloc(2, sizeof(Made))
+    k = 0
+    while k < 2 {
+        m = made_at(k)
+        m.lit = made_target(SIZE, LEVELS)
+        m.irradiance = made_target(IRRADIANCE, 1)
+        if m.lit == 0 || m.irradiance == 0 { return false }
+        m.lit_views = calloc(LEVELS, 8)
+        m.lit_framebuffers = calloc(LEVELS, 8)
+        if !make_levels(vktexture.image_of(m.lit), m.lit_views, m.lit_framebuffers) { return false }
+        m.irradiance_framebuffer = framebuffer(vktexture.view(m.irradiance), IRRADIANCE)
+        if m.irradiance_framebuffer == null { return failed("sky irradiance vkCreateFramebuffer failed") }
+        k = k + 1
+    }
+    g_keep_pass = vktargets.make_hdr_load_pass()
+    if g_keep_pass == null { return failed("sky light vkCreateRenderPass failed") }
+    g_fade_pass = vkquote.pass_blended_new(skyprobe.sky_fade(Texture { image: null }, 0.0, 0.0), vkspirv.SKY_FADE_QUOTED_VERT,
+                                           vkspirv.SKY_FADE_QUOTED_FRAG, vkspirv.SKY_FADE_QUOTED_HASH, vktargets.hdr_pass(),
+                                           LEVELS + 1, 1) as ptr
+    if g_fade_pass == null { return failed("sky fade pass failed") }
+    return true
+}
+
+fn free_spread(d: ptr) {
+    if g_made != null {
+        k = 0
+        while k < 2 {
+            m = made_at(k)
+            free_levels(d, m.lit_views, m.lit_framebuffers)
+            if m.irradiance_framebuffer != null { vk.vkDestroyFramebuffer(d, m.irradiance_framebuffer, null) }
+            if m.lit != 0 { vkdesc.texture_destroy(m.lit) }
+            if m.irradiance != 0 { vkdesc.texture_destroy(m.irradiance) }
+            k = k + 1
+        }
+        free(g_made)
+    }
+    if g_keep_pass != null { vk.vkDestroyRenderPass(d, g_keep_pass, null) }
+    vkquote.pass_free(g_fade_pass as *QuotedPass)
+    g_made = null
+    g_keep_pass = null
+    g_fade_pass = null
+    g_making = 0
+    g_part = 0
+    g_fade = 0
+    g_first_view = 0
+}
+
+// The framebuffers and the views make_levels made, and the arrays.
+fn free_levels(d: ptr, of_views: ptr, of_framebuffers: ptr) {
+    if of_views == null || of_framebuffers == null { return }
+    views = (of_views as ptr[])[0..LEVELS]
+    framebuffers = (of_framebuffers as ptr[])[0..LEVELS]
+    k = 0
+    while k < LEVELS {
+        fb = framebuffers[k]
+        if fb != null { vk.vkDestroyFramebuffer(d, fb, null) }
+        view = views[k]
+        if view != null { vk.vkDestroyImageView(d, view, null) }
+        k = k + 1
+    }
+    free(of_framebuffers)
+    free(of_views)
+}
+
 // The images, their views and framebuffers, the table, and the sets told
 // of them. False, with the reason in the backend's last error, when one
 // would not make.
@@ -229,18 +383,7 @@ start() -> bool {
     if g_lit_sampler == null { return failed("sky light vkCreateSampler failed") }
     g_lit_views = calloc(LEVELS, 8)
     g_lit_framebuffers = calloc(LEVELS, 8)
-    views = (g_lit_views as ptr[])[0..LEVELS]
-    framebuffers = (g_lit_framebuffers as ptr[])[0..LEVELS]
-    k = 0
-    while k < LEVELS {
-        view = level_view(g_lit_image, k)
-        if view == null { return failed("sky light vkCreateImageView failed") }
-        views[k] = view
-        fb = framebuffer(view, SIZE >> k)
-        if fb == null { return failed("sky light vkCreateFramebuffer failed") }
-        framebuffers[k] = fb
-        k = k + 1
-    }
+    if !make_levels(g_lit_image, g_lit_views, g_lit_framebuffers) { return false }
 
     // Copyable, for the agent to read back (irradiance_at).
     irradiance = vkhost.image(IRRADIANCE, IRRADIANCE, 1, format, vk.SAMPLE_COUNT_1_BIT,
@@ -271,11 +414,18 @@ start() -> bool {
                                   vkspirv.ENV_CAPTURE_QUOTED_VERT, vkspirv.ENV_CAPTURE_QUOTED_FRAG,
                                   vkspirv.ENV_CAPTURE_QUOTED_HASH, vktargets.hdr_pass(), 1) as ptr
     if g_env_pass == null { return failed("environment capture pass failed") }
+    if !make_spread() { return false }
 
     commands = vkhost.once_begin()
     blacked(commands, g_capture_image, CAPTURE_LEVELS)
     blacked(commands, g_lit_image, LEVELS)
     blacked(commands, g_irradiance_image, 1)
+    k = 0
+    while k < 2 {
+        blacked(commands, vktexture.image_of(made_at(k).lit), LEVELS)
+        blacked(commands, vktexture.image_of(made_at(k).irradiance), 1)
+        k = k + 1
+    }
     vkhost.once_end(commands)
 
     vkdesc.set_sky_light(g_lit_view, g_lit_sampler, vktexture.view(g_table), vktexture.sampler_of(g_table),
@@ -296,20 +446,8 @@ stop() {
     if g_capture_framebuffer != null { vk.vkDestroyFramebuffer(d, g_capture_framebuffer, null) }
     if g_capture_view != null { vk.vkDestroyImageView(d, g_capture_view, null) }
     if g_capture != 0 { vkdesc.texture_destroy(g_capture) }
-    if g_lit_framebuffers != null {
-        framebuffers = (g_lit_framebuffers as ptr[])[0..LEVELS]
-        views = (g_lit_views as ptr[])[0..LEVELS]
-        k = 0
-        while k < LEVELS {
-            fb = framebuffers[k]
-            if fb != null { vk.vkDestroyFramebuffer(d, fb, null) }
-            view = views[k]
-            if view != null { vk.vkDestroyImageView(d, view, null) }
-            k = k + 1
-        }
-        free(g_lit_framebuffers)
-        free(g_lit_views)
-    }
+    free_levels(d, g_lit_views, g_lit_framebuffers)
+    free_spread(d)
     if g_lit_sampler != null { vk.vkDestroySampler(d, g_lit_sampler, null) }
     vkhost.image_free(vkhost.VKImage { image: g_lit_image, memory: g_lit_memory, view: g_lit_view })
     if g_irradiance_framebuffer != null { vk.vkDestroyFramebuffer(d, g_irradiance_framebuffer, null) }
@@ -451,9 +589,25 @@ captures() -> int {
     return (g_sitting as *Sitting).made
 }
 
+// How many parts of captures have been recorded, one captured whole counting
+// for PARTS: what a frame pays, for a test or a counter.
+parts_made() -> int { return g_parts_made }
+
+// Whether a capture is under way over the frames, or the light shown still on
+// its way to the last one made.
+spreading() -> bool { return g_part > 0 || g_fade > 0 }
+
+// This frame's part of the sky's light, before anything it lights is drawn:
+// nothing for a sky that stands. `camera` is whose frame it is, 0 the window's
+// or a view's handle, and -1 for a probe's face.
+//
+// The light is one for all the cameras of a frame, so one of them brings it on:
+// the window's, or with no window drawn the first view of each round. A sky
+// that is another is captured whole by the first that is lit by it.
+//
 // The clouds' detail is made with their shape, so the shape's handle in
 // the inputs says when either changed.
-capture(sky: int, weather: int, shape: int, detail: int) {
+capture(sky: int, weather: int, shape: int, detail: int, camera: int) {
     if g_capture == 0 { return }
     environment_mode = g_env_texture != 0 && g_env_pass != null
     if environment_mode {
@@ -463,64 +617,169 @@ capture(sky: int, weather: int, shape: int, detail: int) {
         if g_env_drawn { return }
         g_env_drawn = true
         g_captured = false
-    } else {
-        if g_env_drawn {
-            // Back to the sky: it is captured afresh.
-            g_env_drawn = false
-            g_captured = false
-        }
-        inputs_now(sky, weather, shape)
-        sitting = g_sitting as *Sitting
-        if !g_captured { sitting.held = false }
-        // The overcast, the turbidity and the cover; then the flat colour,
-        // the sun, the clouds' sun, its light and the overcast's colour; then
-        // the ground's, and the sun it gives back (inputs_now), which is
-        // seen beside the clouds that sun lights: their colour is all of it.
-        if !skylight.sky_moved(sitting, g_inputs_now, [4, 1, 4, 5, 1, 5, 6, 1, 6, 7, 3, 7, 10, 3, 10, 13, 3, 13, 16, 3, 16, 19, 3, 19, 22, 3, 22, 25, 3, 16]) { return }
-        g_captured = true
-    }
-    commands = vkframe.frame_commands()
-    pass = vktargets.hdr_pass()
-    // The levels under the first are remade from it: what they held goes.
-    turn(commands, g_capture_image, 1, CAPTURE_LEVELS - 1, vk.IMAGE_LAYOUT_UNDEFINED,
-         vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, vk.ACCESS_TRANSFER_WRITE_BIT,
-         vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT)
-    if environment_mode {
         e = vkquote.shader(g_env_pass as *QuotedPass)
         _l = gpu.set_float(e, "lod", g_env_lod)
         _h = gpu.set_float(e, "half_v", g_env_half_v)
         _i = gpu.set_float(e, "intensity", g_env_intensity)
         _y = gpu.set_float(e, "yaw", g_env_yaw)
-        vkframe.quoted_screen_pass(pass, g_capture_framebuffer, SIZE, SIZE, g_env_pass, 0, g_env_texture)
-    } else {
-        vkframe.sky_capture_pass(pass, g_capture_framebuffer, SIZE, sky, weather, shape, detail)
+        vkframe.quoted_screen_pass(vktargets.hdr_pass(), g_capture_framebuffer, SIZE, SIZE, g_env_pass, 0, g_env_texture)
+        // A map has its own ground: no albedo is laid under the horizon.
+        take_ground(0.0)
+        light_whole()
+        return
     }
+    if g_env_drawn {
+        // Back to the sky: it is captured afresh.
+        g_env_drawn = false
+        g_captured = false
+    }
+    inputs_now(sky, weather, shape)
+    sitting = g_sitting as *Sitting
+    if !g_captured { sitting.held = false }
+    // The overcast, the turbidity and the cover; then the flat colour,
+    // the sun, the clouds' sun, its light and the overcast's colour; then
+    // the ground's, and the sun it gives back (inputs_now), which is
+    // seen beside the clouds that sun lights: their colour is all of it.
+    eased = [4, 1, 4, 5, 1, 5, 6, 1, 6, 7, 3, 7, 10, 3, 10, 13, 3, 13, 16, 3, 16, 19, 3, 19, 22, 3, 22, 25, 3, 16]
+    if g_seek != core.wind_seek_serial() || skylight.sky_cut(sitting, g_inputs_now, eased, INPUT_STEPS) {
+        g_seek = core.wind_seek_serial()
+        skylight.sky_taken(sitting, g_inputs_now)
+        g_captured = true
+        vkframe.sky_capture_pass(vktargets.hdr_pass(), g_capture_framebuffer, SIZE, 0, SIZE, true, sky, weather, shape, detail)
+        take_ground(1.0)
+        light_whole()
+        return
+    }
+    if !brings_on(camera) { return }
+    if g_fade > 0 { fade() }
+    begins = g_part == 0
+    if begins {
+        if !skylight.sky_moved(sitting, g_inputs_now, eased) { return }
+        g_from_sky = sky
+        g_from_weather = weather
+        g_from_shape = shape
+        g_from_detail = detail
+        take_ground(1.0)
+        g_part = 1
+    } else {
+        skylight.sky_seen(sitting, g_inputs_now)
+    }
+    make_part(g_part - 1, begins)
+    g_parts_made = g_parts_made + 1
+    g_part = g_part + 1
+    if g_part <= PARTS { return }
+    // Made: the light shown is brought to it over as many frames as the next
+    // one takes, so a sky that goes on moving never stands still in its light.
+    g_part = 0
+    g_making = 1 - g_making
+    g_fade = PARTS
+}
+
+// Whether `camera`'s frame is the one that brings the light on.
+fn brings_on(camera: int) -> bool {
+    if camera == 0 {
+        g_first_view = 0
+        return true
+    }
+    if camera < 0 { return false }
+    if g_first_view == 0 {
+        g_first_view = camera
+        return false
+    }
+    return g_first_view == camera
+}
+
+// Part `k` of the capture under way, 0 to PARTS - 1: a band of the march, whose
+// values are the frame's now if it `begins`; then what is made from it.
+fn make_part(k: int, begins: bool) {
+    if k < BANDS {
+        vkframe.sky_capture_pass(g_keep_pass, g_capture_framebuffer, SIZE, skylight.band_row(k, BANDS), skylight.band_row(k + 1, BANDS),
+                                 begins, g_from_sky, g_from_weather, g_from_shape, g_from_detail)
+        return
+    }
+    m = made_at(g_making)
+    if k == BANDS {
+        halve()
+        irradiance_into(m.irradiance_framebuffer)
+        level_into(m.lit_framebuffers, 1)
+        return
+    }
+    level_into(m.lit_framebuffers, 0)
+    i = 2
+    while i < LEVELS {
+        level_into(m.lit_framebuffers, i)
+        i = i + 1
+    }
+}
+
+// The light shown a frame nearer the one made last, by an even step: one part
+// in as many as are left, so the last leaves it that one to the bit.
+fn fade() {
+    m = made_at(1 - g_making)
+    s = vkquote.shader(g_fade_pass as *QuotedPass)
+    _s = gpu.set_float(s, "share", 1.0 / (g_fade as float))
+    framebuffers = (g_lit_framebuffers as ptr[])[0..LEVELS]
+    k = 0
+    while k < LEVELS {
+        _l = gpu.set_float(s, "level", k as float)
+        vkframe.quoted_screen_pass(g_keep_pass, framebuffers[k], SIZE >> k, SIZE >> k, g_fade_pass, k, m.lit)
+        k = k + 1
+    }
+    _n = gpu.set_float(s, "level", 0.0)
+    vkframe.quoted_screen_pass(g_keep_pass, g_irradiance_framebuffer, IRRADIANCE, IRRADIANCE, g_fade_pass, LEVELS, m.irradiance)
+    g_fade = g_fade - 1
+}
+
+// The light shown made from the capture at once, and what was under way let
+// go of.
+fn light_whole() {
+    g_part = 0
+    g_fade = 0
+    g_parts_made = g_parts_made + PARTS
+    halve()
+    irradiance_into(g_irradiance_framebuffer)
+    k = 0
+    while k < LEVELS {
+        level_into(g_lit_framebuffers, k)
+        k = k + 1
+    }
+}
+
+// The capture halved down its mips. The levels under the first are remade from
+// it: what they held goes.
+fn halve() {
+    commands = vkframe.frame_commands()
+    turn(commands, g_capture_image, 1, CAPTURE_LEVELS - 1, vk.IMAGE_LAYOUT_UNDEFINED,
+         vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, vk.ACCESS_TRANSFER_WRITE_BIT,
+         vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT)
     turn(commands, g_capture_image, 0, 1, vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
          vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, vk.ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
          vk.ACCESS_TRANSFER_READ_BIT | vk.ACCESS_TRANSFER_WRITE_BIT,
          vk.PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT)
     vktexture.mip_chain(commands, g_capture_image, SIZE, SIZE, CAPTURE_LEVELS)
+}
 
-    // The ground as the renderer set it (set_ground).
-    irradiance_shader = vkquote.shader(g_irradiance_pass as *QuotedPass)
+// The ground of the capture that begins as the renderer set it (set_ground),
+// `share` of it, for its irradiance: its pass keeps it.
+fn take_ground(share: float) {
+    s = vkquote.shader(g_irradiance_pass as *QuotedPass)
     if g_ground == null { set_ground(core.vec3(0.0, 0.0, 0.0), core.vec3(0.0, 0.0, 0.0)) }
     ground = (g_ground as f32[])[0..6]
-    // A map has its own ground: no albedo is laid under the horizon.
-    ground_scale = 1.0
-    if environment_mode { ground_scale = 0.0 }
-    _a = gpu.set_vec3(irradiance_shader, "ground_albedo", ground[0] as float * ground_scale, ground[1] as float * ground_scale, ground[2] as float * ground_scale)
-    _s = gpu.set_vec3(irradiance_shader, "ground_sun", ground[3] as float * ground_scale, ground[4] as float * ground_scale, ground[5] as float * ground_scale)
-    vkframe.quoted_screen_pass(pass, g_irradiance_framebuffer, IRRADIANCE, IRRADIANCE, g_irradiance_pass, 0, g_capture)
-    filter_shader = vkquote.shader(g_filter_pass as *QuotedPass)
-    framebuffers = (g_lit_framebuffers as ptr[])[0..LEVELS]
-    k = 0
-    while k < LEVELS {
-        size = SIZE >> k
-        _z = gpu.set_float(filter_shader, "level_size", size as float)
-        _r = gpu.set_float(filter_shader, "roughness", (k as float) / ((LEVELS - 1) as float))
-        vkframe.quoted_screen_pass(pass, framebuffers[k], size, size, g_filter_pass, k, g_capture)
-        k = k + 1
-    }
+    _a = gpu.set_vec3(s, "ground_albedo", ground[0] as float * share, ground[1] as float * share, ground[2] as float * share)
+    _s = gpu.set_vec3(s, "ground_sun", ground[3] as float * share, ground[4] as float * share, ground[5] as float * share)
+}
+
+fn irradiance_into(target: @keep ptr) {
+    vkframe.quoted_screen_pass(vktargets.hdr_pass(), target, IRRADIANCE, IRRADIANCE, g_irradiance_pass, 0, g_capture)
+}
+
+// Level `k` of the reflections into its own of `framebuffers`.
+fn level_into(framebuffers: ptr, k: int) {
+    s = vkquote.shader(g_filter_pass as *QuotedPass)
+    size = SIZE >> k
+    _z = gpu.set_float(s, "level_size", size as float)
+    _r = gpu.set_float(s, "roughness", (k as float) / ((LEVELS - 1) as float))
+    vkframe.quoted_screen_pass(vktargets.hdr_pass(), (framebuffers as ptr[])[0..LEVELS][k], size, size, g_filter_pass, k, g_capture)
 }
 
 // The prefiltered map, every level, and its sampler: what a probe's ray

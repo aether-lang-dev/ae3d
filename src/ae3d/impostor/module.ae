@@ -1,0 +1,1517 @@
+// ae3d.impostor: a model that does not move within itself (a tree, a rock, a
+// mast), drawn far off as a picture of itself lit as the model is
+// (docs/rendering.md, "Impostors of still models").
+//
+//     tree = impostor.bake(parts)                       // or impostor.load("oak")
+//     far = impostor.model(tree, colour, surface)       // a *Model of 72 triangles
+//     core.model_add_instance_lod_model(wood, far, impostor.distance(tree, 60.0, 1080.0))
+//
+// The bake looks at the model from views x views directions over the upper
+// half of a sphere, laid out as an octahedron unfolded, and keeps for each
+// what it sees: its colour and how much of a texel it covers, its normal and
+// its depth. It is worked out on the processor (a rasteriser of its own, the
+// views shared out over the job pool), the same on every machine and with no
+// device.
+//
+// Drawn, the stand-in is a small sheet turned to the eye and pushed in and
+// out by the depth of the three pictures nearest the way it is seen, so the
+// fog, the shadows it stands in and what it passes through are met where the
+// model's surface is; each pixel follows its ray into the three, mixes what
+// they hold, and hands it to the scene's own lighting (ae3d.lithooks). So
+// every light, the wet, the fog and the clouds fall on it as on the model.
+//
+// The pictures are taken in the model's bounding ellipsoid made a unit
+// sphere: a tall pine fills its cells as a round oak does.
+
+import std.heap
+import std.list
+import std.json
+import std.fs
+import std.string
+import ae3d.core
+import ae3d.geometry
+import ae3d.gpu
+import ae3d.gpu (GpuShader)
+import ae3d.jobs
+import ae3d.picture
+import ae3d.png
+import ae3d.lithooks
+import ae3d.lithooks (LitHooks, LitSpirv, FrameTurn)
+import ae3d.shaders.lit (HookVertex, HookSurface, HookShadow)
+import ae3d.shaderlib (vec2, vec3, vec4, splat2, splat3, splat4, xy, rgb, xyz, dot, dot_v2, cross, normalize, length_v3,
+                       abs, max, min, clamp, clamp_v2, clamp_v3, floor, floor_v2, floor_v3, fract, fract_v2, fract_v3, yzx, sqrt, exp2, log2, ceil, mix,
+                       Texture, texture_lod, texture_size, dfdx_v2, dfdy_v2, frag_coord, discard, vec3_of_v2, mix_v3)
+
+exports (
+    Impostor, bake, bake_with, bake_begin, bake_done, bake_wait, free_of, save, load, last_error,
+    error, distance, bytes, model, hooks, hooks_of, albedo_pixels, surface_pixels, atlas_size, name_atlases, register, unregister, stand_in,
+    dispose, VIEWS, CELL, SHEET, SHEET_TRIANGLES, VERSION,
+    hemi_grid, hemi_dir, HemiViews, hemi_views, HemiFrame, hemi_frame, hemi_at, cell_uv, Seen, seen_in,
+    turned, unturned, quat_between, strewn
+)
+
+extern calloc(count: int, size: int) -> ptr
+extern malloc(n: long) -> ptr
+extern free(p: ptr)
+extern fopen(path: string, mode: string) -> ptr
+extern fclose(f: ptr) -> int
+extern fread(buffer: ptr, size: long, count: long, f: ptr) -> long
+extern memcpy(dst: ptr, src: ptr, n: long) -> ptr
+extern pow(x: float, y: float) -> float
+
+// The views each way over the half sphere: 8 degrees apart along the
+// horizon. Even, so none looks straight down, where a view has no up.
+const VIEWS = 12
+// The texels each way a view has. 128: two atlases of 1536 texels a side,
+// 6 MB in the device's blocks with their mips.
+const CELL = 128
+// The sheet's squares each way, and the triangles of them all.
+const SHEET = 6
+const SHEET_TRIANGLES = 72
+// Of what the files hold and how the hooks read it: one more whenever either
+// changes, so files baked before are refused and baked again, not drawn wrong.
+const VERSION = 1
+// Samples each way a texel is looked at through.
+const SAMPLES = 4
+const VERTEX_FLOATS = 9
+// A sample's record: depth, colour (linear), normal, spare.
+const SAMPLE_FLOATS = 8
+
+struct Impostor {
+    name: string
+    views: int
+    cell: int
+    centre: Vec3             // the ellipsoid's, in the model's space
+    axes: Vec3               // and its half axes
+    albedo: ptr              // byte[size * size * 4]: sRGB colour, and the texel's cover
+    surface: ptr             // the normal in the model's space (0.5 none), and the depth along the view
+    // What the stand-in's surface is where the pictures do not say: the means
+    // over the model's surfaces by their area.
+    rough: float
+    metal: float
+    specular: Vec3
+    porosity: float
+    through: float           // diffuse transmission's share, and its colour
+    through_colour: Vec3
+    error: float             // metres: the most a point may lie from where the model has it
+}
+
+var g_error = ""
+last_error() -> string { return g_error }
+
+atlas_size(m: *Impostor) -> int { return m.views * m.cell }
+albedo_pixels(m: *Impostor) -> ptr { return m.albedo }
+surface_pixels(m: *Impostor) -> ptr { return m.surface }
+
+// Metres by which a point of the stand-in may lie from the model's, at the
+// model's own size: a texel's diagonal half, and what the depth's steps leave
+// between two views.
+error(m: *Impostor) -> float { return m.error }
+
+// What its two atlases take on the device, in blocks with their mips.
+bytes(m: *Impostor) -> long {
+    side = (m.views * m.cell) as long
+    return side * side * (2 as long) * (4 as long) / (3 as long)
+}
+
+// How far off the stand-in's error is a pixel, in a picture `lines` high
+// through a lens of `fov` degrees up and down: where the change goes unseen.
+distance(m: *Impostor, fov: float, lines: float) -> float {
+    half = fov * 0.5 * 3.14159265358979 / 180.0
+    return m.error * lines * 0.5 * core.cos_of(half) / core.sin_of(half)
+}
+
+free_of(m: *Impostor) {
+    if m == null { return }
+    if m.albedo != null { free(m.albedo) }
+    if m.surface != null { free(m.surface) }
+    m.name = ""
+    heap.free(m)
+}
+
+// ── The views (shared with the shaders) ────────────────────────────────
+
+// Where the direction `d` (y up, on or over the horizon) lies on the
+// unfolded half octahedron, 0 to 1 each way.
+@quotable
+hemi_grid(d: vec3) -> vec2 {
+    s = abs(d.x) + abs(d.y) + abs(d.z)
+    return vec2((d.x + d.z) / s * 0.5 + 0.5, (d.x - d.z) / s * 0.5 + 0.5)
+}
+
+// And the direction a point of it stands for.
+@quotable
+hemi_dir(g: vec2) -> vec3 {
+    a = g.x * 2.0 - 1.0
+    b = g.y * 2.0 - 1.0
+    x = (a + b) * 0.5
+    z = (a - b) * 0.5
+    return normalize(vec3(x, 1.0 - abs(x) - abs(z), z))
+}
+
+// The three views nearest a direction, by their cells, and each one's share:
+// the corners of the grid's triangle it falls in.
+struct HemiViews {
+    a: vec2
+    b: vec2
+    c: vec2
+    share: vec3
+}
+
+@quotable
+hemi_views(toward: vec3, views: float) -> HemiViews {
+    g = hemi_grid(normalize(vec3(toward.x, max(toward.y, 0.0), toward.z))) * (views - 1.0)
+    low = clamp_v2(floor_v2(g), splat2(0.0), splat2(views - 2.0))
+    f = g - low
+    if f.x + f.y < 1.0 {
+        return HemiViews { a: low, b: low + vec2(1.0, 0.0), c: low + vec2(0.0, 1.0), share: vec3(1.0 - f.x - f.y, f.x, f.y) }
+    }
+    return HemiViews { a: low + vec2(1.0, 1.0), b: low + vec2(0.0, 1.0), c: low + vec2(1.0, 0.0),
+                       share: vec3(f.x + f.y - 1.0, 1.0 - f.x, 1.0 - f.y) }
+}
+
+// A view's frame: the way from the model to its eye, its right and its up.
+struct HemiFrame {
+    toward: vec3
+    right: vec3
+    up: vec3
+}
+
+@quotable
+hemi_frame(cell: vec2, views: float) -> HemiFrame {
+    toward = hemi_dir(cell / (views - 1.0))
+    right = normalize(cross(vec3(0.0, 1.0, 0.0), toward))
+    return HemiFrame { toward: toward, right: right, up: cross(toward, right) }
+}
+
+// Where a point of the unit sphere falls in a view's picture, 0 to 1 from
+// its top left.
+@quotable
+hemi_at(h: HemiFrame, p: vec3) -> vec2 {
+    return vec2(dot(p, h.right) * 0.5 + 0.5, 0.5 - dot(p, h.up) * 0.5)
+}
+
+// The atlas's place for a view's, read at the mip `lod`: held inside its cell
+// by half a texel of the coarser of the two mips read.
+@quotable
+cell_uv(cell: vec2, at: vec2, views: float, texels: float, lod: float) -> vec2 {
+    edge = 0.5 * exp2(ceil(lod)) / texels
+    return (cell + clamp_v2(at, splat2(edge), splat2(1.0 - edge))) / views
+}
+
+// A vector turned by the unit quaternion `q`, and turned back.
+@quotable
+turned(q: vec4, v: vec3) -> vec3 {
+    t = cross(xyz(q), v) * 2.0
+    return v + t * q.w + cross(xyz(q), t)
+}
+
+@quotable
+unturned(q: vec4, v: vec3) -> vec3 {
+    t = cross(xyz(q), v) * 2.0
+    return v - t * q.w + cross(xyz(q), t)
+}
+
+// The unit quaternion of a frame's three axes, w not below zero.
+@quotable
+quat_between(x: vec3, y: vec3, z: vec3) -> vec4 {
+    q = splat4(0.0)
+    trace = x.x + y.y + z.z
+    if trace > 0.0 {
+        s = sqrt(trace + 1.0) * 2.0
+        q = vec4(vec3(y.z - z.y, z.x - x.z, x.y - y.x) / s, 0.25 * s)
+    } else if x.x > y.y && x.x > z.z {
+        s = sqrt(max(1.0 + x.x - y.y - z.z, 1e-9)) * 2.0
+        q = vec4(vec3(0.25 * s, (y.x + x.y) / s, (z.x + x.z) / s), (y.z - z.y) / s)
+    } else if y.y > z.z {
+        s = sqrt(max(1.0 + y.y - x.x - z.z, 1e-9)) * 2.0
+        q = vec4(vec3((y.x + x.y) / s, 0.25 * s, (z.y + y.z) / s), (z.x - x.z) / s)
+    } else {
+        s = sqrt(max(1.0 + z.z - x.x - y.y, 1e-9)) * 2.0
+        q = vec4(vec3((z.x + x.z) / s, (z.y + y.z) / s, 0.25 * s), (x.y - y.x) / s)
+    }
+    if q.w < 0.0 {
+        q = q * (0.0 - 1.0)
+    }
+    return q
+}
+
+// A way of a texel's own, each part from -1 to 1 (after D. Hoskins' hash
+// without sine).
+@quotable
+strewn(at: vec2) -> vec3 {
+    p = fract_v3(vec3(at.x * 0.1031, at.y * 0.1030, at.x * 0.0973))
+    k = dot(p, yzx(p) + splat3(33.33))
+    r = p + splat3(k)
+    return fract_v3(vec3((r.x + r.y) * r.z, (r.x + r.z) * r.y, (r.y + r.z) * r.x)) * 2.0 - splat3(1.0)
+}
+
+// What one view holds where a ray meets the model.
+struct Seen {
+    colour: vec4             // linear, and the cover
+    normal: vec3             // the mean of what the texel holds, in the model's space
+    place: vec3              // where in the unit sphere that surface is
+    at: vec2                 // the texel of the mip read, counted over its whole atlas
+}
+
+// The ray `way` from the point `p` of the unit sphere, followed into the view
+// `cell`: to the depth the picture has where `p` falls in it, and read there.
+@quotable
+seen_in(cell: vec2, p: vec3, way: vec3, lod: float, views: float, texels: float, albedo_map: Texture, surface_map: Texture) -> Seen {
+    h = hemi_frame(cell, views)
+    deep = texture_lod(surface_map, cell_uv(cell, hemi_at(h, p), views, texels, lod), lod).w * 2.0 - 1.0
+    go = clamp((deep - dot(p, h.toward)) / min(dot(way, h.toward), 0.0 - 0.25), 0.0 - 0.7, 0.7)
+    at = hemi_at(h, p + way * go)
+    uv = cell_uv(cell, at, views, texels, lod)
+    colour = texture_lod(albedo_map, uv, lod)
+    inside = 1.0
+    if at.x < 0.0 || at.y < 0.0 || at.x > 1.0 || at.y > 1.0 {
+        inside = 0.0
+    }
+    held = texture_lod(surface_map, uv, lod) * 2.0 - splat4(1.0)
+    return Seen { colour: vec4(rgb(colour), colour.w * inside), normal: xyz(held),
+                  place: h.right * (at.x * 2.0 - 1.0) + h.up * (1.0 - at.y * 2.0) + h.toward * held.w,
+                  at: floor_v2((cell + at) * texels / exp2(floor(lod + 0.5))) }
+}
+
+// ── The stand-in's hooks ───────────────────────────────────────────────
+
+// The sheet and its pixels, for the impostor whose ellipsoid is `centre` and
+// `axes`. Every corner of the sheet lies in the mesh at (0, 1, 0) with the
+// normal (1, 0, 0) and its place on the sheet for a uv, so the hook has the
+// copy's axes and its size from what the scene's shader hands it, and no
+// stream of its own.
+hooks(centre: vec3, axes: vec3, views: float, texels: float, spread: float, turn: FrameTurn, sheet_map: Texture, albedo_map: Texture,
+      surface_map: Texture) -> *LitHooks {
+    return lithooks.hooks("impostor") {
+        vertex() quote | v: HookVertex | {
+            tall = v.position - v.origin
+            size = length_v3(tall)
+            ay = tall / size
+            ax = normalize(v.normal)
+            az = cross(ax, ay)
+            middle = v.origin + (ax * centre.x + ay * centre.y + az * centre.z) * size
+            gap = v.eye - middle
+            eye = vec3(dot(gap, ax), dot(gap, ay), dot(gap, az)) / (axes * size)
+            far = max(length_v3(eye), 0.0001)
+            toward = eye / far
+            pole = vec3(0.0, 1.0, 0.0)
+            if abs(toward.y) > 0.999 {
+                pole = vec3(1.0, 0.0, 0.0)
+            }
+            right = normalize(cross(pole, toward))
+            up = cross(toward, right)
+            // The sphere from near is wider than its middle: its outline's
+            // cone where it crosses the sheet.
+            wide = far / sqrt(max(far * far - 1.0, 0.1))
+            flat = (right * (v.uv.x * 2.0 - 1.0) + up * (1.0 - v.uv.y * 2.0)) * wide
+            way = normalize(flat - eye)
+            near = hemi_views(toward, views)
+            ha = hemi_frame(near.a, views)
+            hb = hemi_frame(near.b, views)
+            hc = hemi_frame(near.c, views)
+            // Along the corner's own ray to the depth the three have there,
+            // twice: the corner stays where the eye sees it. A mip of a texel
+            // for each square of the sheet, so what it stands at is the mean
+            // of what is round it.
+            lod = log2(texels) - 3.0
+            p = flat
+            step_no = 0
+            while step_no < 2 {
+                da = texture_lod(sheet_map, cell_uv(near.a, hemi_at(ha, p), views, texels, lod), lod).w * 2.0 - 1.0
+                db = texture_lod(sheet_map, cell_uv(near.b, hemi_at(hb, p), views, texels, lod), lod).w * 2.0 - 1.0
+                dc = texture_lod(sheet_map, cell_uv(near.c, hemi_at(hc, p), views, texels, lod), lod).w * 2.0 - 1.0
+                go = near.share.x * (da - dot(p, ha.toward)) / min(dot(way, ha.toward), 0.0 - 0.25) +
+                     near.share.y * (db - dot(p, hb.toward)) / min(dot(way, hb.toward), 0.0 - 0.25) +
+                     near.share.z * (dc - dot(p, hc.toward)) / min(dot(way, hc.toward), 0.0 - 0.25)
+                p = p + way * clamp(go, 0.0 - 1.0, 1.0)
+                step_no = step_no + 1
+            }
+            // The way the model's surface faces there, by the three, leant to
+            // the eye where what they hold cancels out, as leaves' does: what
+            // the scene asks of a surface as a whole goes by it.
+            face = (xyz(texture_lod(sheet_map, cell_uv(near.a, hemi_at(ha, p), views, texels, lod), lod)) * 2.0 - splat3(1.0)) * near.share.x +
+                   (xyz(texture_lod(sheet_map, cell_uv(near.b, hemi_at(hb, p), views, texels, lod), lod)) * 2.0 - splat3(1.0)) * near.share.y +
+                   (xyz(texture_lod(sheet_map, cell_uv(near.c, hemi_at(hc, p), views, texels, lod), lod)) * 2.0 - splat3(1.0)) * near.share.z +
+                   normalize(eye * axes) * 0.25
+            out = p * axes
+            stood = middle + (ax * out.x + ay * out.y + az * out.z) * size
+            q = quat_between(ax, ay, az)
+            tint = floor_v3(clamp_v3(v.colour, splat3(0.0), splat3(1.0)) * 63.0 + splat3(0.5))
+            return HookVertex { position: stood, normal: normalize(ax * face.x + ay * face.y + az * face.z), uv: vec2(size, 0.0),
+                                colour: p, paint: v.paint, local: v.local, origin: v.origin, extras: v.extras, eye: v.eye,
+                                time: v.time, wind: v.wind, data: vec4(xyz(q), tint.x * 4096.0 + tint.y * 64.0 + tint.z) }
+        }
+        surface() quote | s: HookSurface | {
+            q = vec4(xyz(s.data), sqrt(max(1.0 - dot(xyz(s.data), xyz(s.data)), 0.0)))
+            p = s.colour
+            back = unturned(q, s.eye - s.position) / (axes * s.uv.x)
+            way = normalize(back) * (0.0 - 1.0)
+            near = hemi_views(p + back, views)
+            // How many texels a pixel is across, by the nearest view.
+            first = hemi_at(hemi_frame(near.a, views), p) * texels
+            across = dfdx_v2(first)
+            down = dfdy_v2(first)
+            small = 0.5 * log2(max(max(dot_v2(across, across), dot_v2(down, down)), 0.0001))
+            lod = clamp(small, 0.0, log2(texels) - 2.0)
+            a = seen_in(near.a, p, way, lod, views, texels, albedo_map, surface_map)
+            b = seen_in(near.b, p, way, lod, views, texels, albedo_map, surface_map)
+            c = seen_in(near.c, p, way, lod, views, texels, albedo_map, surface_map)
+            wa = near.share.x * a.colour.w
+            wb = near.share.y * b.colour.w
+            wc = near.share.z * c.colour.w
+            cover = wa + wb + wc
+            // A hole, by a level of the pixel's own where a texel is under a
+            // pixel, as a cutout's far off (cut_away): the share it covers of
+            // the pixels is kept. Not the grain a fade goes by, which would
+            // keep the same pixels.
+            at = frag_coord()
+            grain = fract(52.9829189 * fract(0.06711056 * (at.y + 47.0) + 0.00583715 * (at.x + 17.0)) + turn.turn)
+            if cover < mix(0.5, max(grain, 0.004), clamp(small + 0.5, 0.0, 1.0)) {
+                discard()
+            }
+            whole = 1.0 / max(cover, 0.0001)
+            colour = (rgb(a.colour) * wa + rgb(b.colour) * wb + rgb(c.colour) * wc) * whole
+            mean = (a.normal * wa + b.normal * wb + c.normal * wc) * whole
+            // A texel of leaves holds normals every way, and light on their
+            // mean is not the mean of the light on them. How short the mean is
+            // says how far they are spread, and each texel's own is taken that
+            // far from it. A bough round within a texel or two is spread a
+            // little too, but smoothly: it keeps its mean.
+            loose = strewn(a.at)
+            shorter = sqrt(max(1.0 - dot(mean, mean), 0.0))
+            own = mean + loose * (shorter * spread * clamp((shorter - 0.45) * 3.0, 0.0, 1.0))
+            normal = turned(q, own / max(length_v3(own), 0.0001))
+            // Where the model's surface is there, which the sheet passes
+            // through the middle of, lifted off it by the texel it is known
+            // to: its shadow is looked up as the model's own would be.
+            there = (a.place * wa + b.place * wb + c.place * wc) * whole
+            grid = 2.0 * max(axes.x, max(axes.y, axes.z)) * s.uv.x / texels
+            stood = s.position + turned(q, (there - p) * axes) * s.uv.x + normal * grid
+            packed = floor(s.data.w + 0.5)
+            red = floor(packed / 4096.0)
+            green = floor((packed - red * 4096.0) / 64.0)
+            tint = vec3(red, green, packed - red * 4096.0 - green * 64.0) / 63.0
+            return HookSurface { albedo: colour * tint, normal: normal, rough: s.rough, metal: s.metal, occlusion: s.occlusion,
+                                 emissive: s.emissive, alpha: 1.0, position: stood, uv: s.uv, colour: s.colour, eye: s.eye,
+                                 time: s.time, data: s.data }
+        }
+        shadow() quote | k: HookShadow | {
+            return HookShadow { position: k.moved, face: k.normal, moved: k.moved, normal: k.normal, data: k.data }
+        }
+    }
+}
+
+// An impostor's own.
+hooks_of(m: *Impostor) -> *LitHooks {
+    return hooks(vec3(m.centre.x, m.centre.y, m.centre.z), vec3(m.axes.x, m.axes.y, m.axes.z), m.views as float, m.cell as float,
+                 1.0, lithooks.frame_turn(), Texture { image: null }, Texture { image: null }, Texture { image: null })
+}
+
+// ── The stand-in as a model ────────────────────────────────────────────
+
+// The model that draws it: `colour` and `surface` the renderer's textures of
+// its two atlases, `spirv` its hooks' (ae3d.impostorspirv; null on OpenGL).
+// The caller's, as any model; the impostor may go once it is made. Null, with
+// the reason in last_error, where there is no impostor or the renderer has not
+// both textures (0, a picture that would not load): what it stands for is then
+// drawn as it is (stand_in, hlod.group).
+model(m: *Impostor, colour: int, surface: int, spirv: *LitSpirv) -> *Model {
+    g_error = ""
+    if m == null || colour == 0 || surface == 0 {
+        g_error = "a stand-in needs an impostor and both its textures"
+        return null
+    }
+    out = core.model_new()
+    core.model_set_name(out, "impostor")
+    row = SHEET + 1
+    j = 0
+    while j < row {
+        i = 0
+        while i < row {
+            _v = core.mesh_push_vertex(out.mesh, core.vec3(0.0, 1.0, 0.0), (i as float) / (SHEET as float), (j as float) / (SHEET as float),
+                                       core.vec3(1.0, 0.0, 0.0))
+            i = i + 1
+        }
+        j = j + 1
+    }
+    // The ellipsoid's box, drawn by no triangle: the mesh's bounds.
+    k = 0
+    while k < 8 {
+        sx = 1.0 - ((k & 1) as float) * 2.0
+        sy = 1.0 - (((k >> 1) & 1) as float) * 2.0
+        sz = 1.0 - (((k >> 2) & 1) as float) * 2.0
+        _b = core.mesh_push_vertex(out.mesh, core.vec3(m.centre.x + m.axes.x * sx, m.centre.y + m.axes.y * sy, m.centre.z + m.axes.z * sz),
+                                   0.0, 0.0, core.vec3(1.0, 0.0, 0.0))
+        k = k + 1
+    }
+    j = 0
+    while j < SHEET {
+        i = 0
+        while i < SHEET {
+            a = j * row + i
+            core.mesh_push_triangle(out.mesh, a, a + row, a + 1)
+            core.mesh_push_triangle(out.mesh, a + 1, a + row, a + row + 1)
+            i = i + 1
+        }
+        j = j + 1
+    }
+    core.model_matte(out, 1.0, 1.0, 1.0)
+    out.material.roughness = m.rough
+    out.material.metallic = m.metal
+    out.material.specular = m.specular
+    core.material_set_porosity(out.material, m.porosity)
+    if m.through > 0.0 { core.material_set_diffuse_transmission(out.material, m.through, m.through_colour.x, m.through_colour.y, m.through_colour.z) }
+    core.model_set_double_sided(out, true)
+    _a = lithooks.attach(out, hooks_of(m), spirv) {
+        hook_texture(lithooks.VERTEX_HOOK, 0, surface)
+        hook_texture(lithooks.SURFACE_HOOK, 0, colour)
+        hook_texture(lithooks.SURFACE_HOOK, 1, surface)
+    }
+    core.model_update_matrix(out)
+    core.model_recalculate_bounds(out)
+    return out
+}
+
+// The parts of one thing (a tree's wood, its leaves), each instanced over the
+// same places, drawn past `distance` as the one stand-in `far`: the first
+// part carries it and the others hide, all casting on through their own
+// meshes (core.model_add_instance_stand_in). False, and no part changed, where
+// there is no stand-in or a part cannot take another level.
+stand_in(parts: ptr, far: *Model, distance: float) -> bool {
+    if far == null || distance <= 0.0 || list.size(parts) == 0 { return false }
+    for k in 0..list.size(parts) {
+        part = list.get_raw(parts, k) as *Model
+        if part == null || part == far { return false }
+        levels = core.model_instance_lod_count(part)
+        if levels >= core.MAX_INSTANCE_LODS { return false }
+        if levels > 0 && (core.instance_lod_model(part, levels) == null || distance <= core.model_instance_lod_distance(part, levels)) { return false }
+    }
+    ok = true
+    i = 0
+    while i < list.size(parts) {
+        level = null as *Model
+        if i == 0 { level = far }
+        if core.model_add_instance_stand_in(list.get_raw(parts, i) as *Model, level, distance) < 0 { ok = false }
+        i = i + 1
+    }
+    return ok
+}
+
+// A stand-in `model` made, gone with its hooks: take it off what draws it
+// first (core.model_clear_instance_lods, engine.remove_model). Its two
+// textures stay the renderer's, for the next stand-in of the same files.
+dispose(m: *Model) {
+    if m == null { return }
+    h = core.model_lit_hooks(m) as *LitHooks
+    core.model_free(m)
+    lithooks.hooks_free(h)
+}
+
+// ── The bake ───────────────────────────────────────────────────────────
+
+// A colour texture's levels, each the four texels under it: linear colour
+// times its cover (the share of its texels the cutout keeps), and the cover.
+struct Levels {
+    count: int
+    w: int
+    h: int
+    px: ptr                  // ptr[count]: f32[w * h * 4] each
+}
+
+struct Paint {
+    r: float
+    g: float
+    b: float
+    alpha: float
+    both: bool               // its back drawn too
+    levels: ptr              // *Levels, or null
+}
+
+// A bake under way: the parts' triangles in the unit sphere, and the atlases.
+struct Bake {
+    out: *Impostor
+    vertices: int
+    at: ptr                  // f32[vertices * 3], in the unit sphere
+    normal: ptr              // f32[vertices * 3], in the model's space
+    look: ptr                // f32[vertices * 6]: uv, colour
+    triangles: int
+    index: ptr               // int[triangles * 3]
+    paint_of: ptr            // int[triangles]
+    paints: ptr              // list of *Paint
+    handles: ptr             // int[lanes]: background work's
+    lanes: int
+}
+
+linear_of(c: float) -> float {
+    if c <= 0.04045 { return c / 12.92 }
+    return pow((c + 0.055) / 1.055, 2.4)
+}
+
+srgb_of(c: float) -> float {
+    if c <= 0.0031308 { return c * 12.92 }
+    return 1.055 * pow(c, 1.0 / 2.4) - 0.055
+}
+
+byte_of(v: float) -> int {
+    k = (v * 255.0 + 0.5) as int
+    if k < 0 { return 0 }
+    if k > 255 { return 255 }
+    return k
+}
+
+const MAX_LEVELS = 14
+
+levels_of(path: string, cutout: float, see_through: bool) -> *Levels {
+    image = picture.load(path)
+    if image == null { return null }
+    lv = heap.new(Levels)
+    lv.w = picture.width(image)
+    lv.h = picture.height(image)
+    lv.px = calloc(MAX_LEVELS, 8)
+    n = lv.w * lv.h
+    table = calloc(256, 8) as float[]
+    k = 0
+    while k < 256 {
+        table[k] = linear_of((k as float) / 255.0)
+        k = k + 1
+    }
+    src = (picture.pixels(image) as byte[])[0..n * 4]
+    first = malloc((n as long) * (16 as long))
+    dst = (first as f32[])[0..n * 4]
+    i = 0
+    while i < n {
+        a = 1.0
+        if cutout > 0.0 {
+            a = 0.0
+            if ((src[i * 4 + 3] as int) as float) / 255.0 >= cutout { a = 1.0 }
+        } else if see_through {
+            a = ((src[i * 4 + 3] as int) as float) / 255.0
+        }
+        dst[i * 4] = (table[src[i * 4] as int] * a) as f32
+        dst[i * 4 + 1] = (table[src[i * 4 + 1] as int] * a) as f32
+        dst[i * 4 + 2] = (table[src[i * 4 + 2] as int] * a) as f32
+        dst[i * 4 + 3] = a as f32
+        i = i + 1
+    }
+    picture.dispose(image)
+    free(table as ptr)
+    (lv.px as ptr[])[0..MAX_LEVELS][0] = first
+    lv.count = 1
+    w = lv.w
+    h = lv.h
+    while lv.count < MAX_LEVELS && w > 1 && h > 1 {
+        up = ((lv.px as ptr[])[0..MAX_LEVELS][lv.count - 1] as f32[])[0..w * h * 4]
+        nw = w / 2
+        nh = h / 2
+        made = malloc(((nw * nh) as long) * (16 as long))
+        d = (made as f32[])[0..nw * nh * 4]
+        y = 0
+        while y < nh {
+            x = 0
+            while x < nw {
+                c = 0
+                while c < 4 {
+                    r0 = (y * 2 * w + x * 2) * 4 + c
+                    r1 = r0 + w * 4
+                    d[(y * nw + x) * 4 + c] = (((up[r0] as float) + (up[r0 + 4] as float) + (up[r1] as float) + (up[r1 + 4] as float)) * 0.25) as f32
+                    c = c + 1
+                }
+                x = x + 1
+            }
+            y = y + 1
+        }
+        (lv.px as ptr[])[0..MAX_LEVELS][lv.count] = made
+        lv.count = lv.count + 1
+        w = nw
+        h = nh
+    }
+    return lv
+}
+
+paint_free(p: *Paint) {
+    if p.levels != null {
+        lv = p.levels as *Levels
+        i = 0
+        while i < lv.count {
+            free((lv.px as ptr[])[0..MAX_LEVELS][i])
+            i = i + 1
+        }
+        free(lv.px)
+        heap.free(lv)
+    }
+    heap.free(p)
+}
+
+paint_for(m: *Material) -> *Paint {
+    p = heap.new(Paint)
+    p.r = 1.0
+    p.g = 1.0
+    p.b = 1.0
+    p.alpha = 1.0
+    p.both = false
+    p.levels = null
+    if m == null { return p }
+    p.r = m.diffuse.x
+    p.g = m.diffuse.y
+    p.b = m.diffuse.z
+    p.both = m.double_sided
+    if m.blend != core.BLEND_OPAQUE { p.alpha = m.alpha }
+    path = core.text(m.texture_path)
+    if path != "" { p.levels = levels_of(path, m.cutout, m.blend != core.BLEND_OPAQUE) as ptr }
+    return p
+}
+
+// The parts as an impostor of VIEWS views of CELL texels: models of one
+// thing, placed as they are drawn together (a tree's wood and its leaves,
+// each a *Model). Null, with the reason in last_error, when there is nothing
+// to bake.
+bake(parts: ptr) -> *Impostor { return bake_with(parts, VIEWS, CELL) }
+
+bake_with(parts: ptr, views: int, cell: int) -> *Impostor {
+    b = bake_prepare(parts, views, cell)
+    if b == null { return null }
+    jobs.parallel_for(bake_block, views * views, 1, b as ptr)
+    return bake_end(b)
+}
+
+// The same beside the frames: begun here (the parts read, their textures
+// decoded), its views worked out on the pool's background lane, and taken by
+// bake_wait once bake_done says it is ready. The parts may go or change once
+// this has returned.
+bake_begin(parts: ptr, views: int, cell: int) -> *Bake {
+    b = bake_prepare(parts, views, cell)
+    if b == null { return null }
+    b.lanes = jobs.workers() / 2
+    if b.lanes < 1 { b.lanes = 1 }
+    if b.lanes > 8 { b.lanes = 8 }
+    b.handles = calloc(b.lanes, 4)
+    k = 0
+    while k < b.lanes {
+        lane = heap.new(Lane)
+        lane.bake = b
+        lane.first = k
+        h = jobs.submit(bake_lane, lane as ptr)
+        if h == 0 - 1 {
+            bake_lane(lane as ptr)
+            h = jobs.DONE_HERE
+        }
+        (b.handles as int[])[0..b.lanes][k] = h
+        k = k + 1
+    }
+    return b
+}
+
+struct Lane {
+    bake: *Bake
+    first: int
+}
+
+bake_lane(context: ptr) {
+    lane = context as *Lane
+    b = lane.bake
+    n = b.out.views * b.out.views
+    room = samples_new(b)
+    v = lane.first
+    while v < n {
+        bake_view(b, v, room)
+        v = v + b.lanes
+    }
+    free(room)
+    heap.free(lane)
+}
+
+bake_done(b: *Bake) -> bool {
+    k = 0
+    while k < b.lanes {
+        if !jobs.done((b.handles as int[])[0..b.lanes][k]) { return false }
+        k = k + 1
+    }
+    return true
+}
+
+bake_wait(b: *Bake) -> *Impostor {
+    k = 0
+    while k < b.lanes {
+        jobs.wait((b.handles as int[])[0..b.lanes][k])
+        k = k + 1
+    }
+    return bake_end(b)
+}
+
+bake_end(b: *Bake) -> *Impostor {
+    out = b.out
+    free(b.at)
+    free(b.normal)
+    free(b.look)
+    free(b.index)
+    free(b.paint_of)
+    if b.handles != null { free(b.handles) }
+    i = 0
+    while i < list.size(b.paints) {
+        paint_free(list.get_raw(b.paints, i) as *Paint)
+        i = i + 1
+    }
+    list.free(b.paints)
+    heap.free(b)
+    return out
+}
+
+bakes(m: *Model) -> bool {
+    return m != null && m.mesh != null && core.mesh_index_count(m.mesh) >= 3 && geometry.mesh_is_skinned(m.mesh) == 0
+}
+
+bake_prepare(parts: ptr, views: int, cell: int) -> *Bake {
+    g_error = ""
+    if views < 4 || views % 2 != 0 || cell < 16 || (cell & (cell - 1)) != 0 {
+        g_error = "an impostor has an even number of views, 4 or more, and a power of two of texels a view, 16 or more"
+        return null
+    }
+    vertices = 0
+    indices = 0
+    i = 0
+    while i < list.size(parts) {
+        m = list.get_raw(parts, i) as *Model
+        if bakes(m) {
+            vertices = vertices + core.mesh_vertex_count(m.mesh)
+            indices = indices + core.mesh_index_count(m.mesh)
+        }
+        i = i + 1
+    }
+    if indices < 3 {
+        g_error = "nothing to bake: no part has a still mesh"
+        return null
+    }
+    out = heap.new(Impostor)
+    out.name = ""
+    out.views = views
+    out.cell = cell
+    side = (views * cell) as long
+    out.albedo = calloc((side * side) as int, 4)
+    out.surface = calloc((side * side) as int, 4)
+    b = heap.new(Bake)
+    b.out = out
+    b.vertices = vertices
+    b.triangles = indices / 3
+    b.at = calloc(vertices * 3, 4)
+    b.normal = calloc(vertices * 3, 4)
+    b.look = calloc(vertices * 6, 4)
+    b.index = calloc(indices, 4)
+    b.paint_of = calloc(indices / 3, 4)
+    b.paints = list.new()
+    b.handles = null
+    b.lanes = 0
+    gather(b, parts)
+    fit(b)
+    surfaces(b, parts)
+    return b
+}
+
+// The parts' vertices, each by its model's own place, turn and size.
+gather(b: *Bake, parts: ptr) {
+    at = (b.at as f32[])[0..b.vertices * 3]
+    normal = (b.normal as f32[])[0..b.vertices * 3]
+    look = (b.look as f32[])[0..b.vertices * 6]
+    index = (b.index as int[])[0..b.triangles * 3]
+    paint_of = (b.paint_of as int[])[0..b.triangles]
+    base = 0
+    first = 0
+    i = 0
+    while i < list.size(parts) {
+        m = list.get_raw(parts, i) as *Model
+        if bakes(m) {
+            // A copied model stands where its copies do: its own place is
+            // the first one's.
+            mat = core.mat4_ident()
+            turn = core.quat_ident()
+            if !m.is_instanced {
+                core.model_update_matrix(m)
+                mat = m.model_matrix
+                turn = m.world_rotation
+            }
+            n = core.mesh_vertex_count(m.mesh)
+            src = (geometry.mesh_vertex_data(m.mesh) as f32[])[0..n * VERTEX_FLOATS]
+            v = 0
+            while v < n {
+                s = v * VERTEX_FLOATS
+                p = core.mat4_transform_point(mat, core.vec3(src[s] as float, src[s + 1] as float, src[s + 2] as float))
+                nrm = core.v3_normalize(core.quat_apply(turn, core.vec3(src[s + 5] as float, src[s + 6] as float, src[s + 7] as float)))
+                d = (base + v) * 3
+                at[d] = p.x as f32
+                at[d + 1] = p.y as f32
+                at[d + 2] = p.z as f32
+                normal[d] = nrm.x as f32
+                normal[d + 1] = nrm.y as f32
+                normal[d + 2] = nrm.z as f32
+                l = (base + v) * 6
+                look[l] = src[s + 3]
+                look[l + 1] = src[s + 4]
+                c = 0
+                while c < 4 {
+                    look[l + 2 + c] = geometry.mesh_color(m.mesh, v, c) as f32
+                    c = c + 1
+                }
+                v = v + 1
+            }
+            count = core.mesh_index_count(m.mesh)
+            idx = (geometry.mesh_index_data(m.mesh) as int[])[0..count]
+            k = 0
+            while k < count {
+                index[first + k] = idx[k] + base
+                k = k + 1
+            }
+            groups = core.model_group_count(m)
+            whole = list.size(b.paints)
+            list.add_raw(b.paints, paint_for(m.material) as ptr)
+            k = 0
+            while k < count / 3 {
+                paint_of[first / 3 + k] = whole
+                k = k + 1
+            }
+            g = 0
+            while g < groups {
+                group = core.model_group(m, g)
+                if group.material != null {
+                    slot = list.size(b.paints)
+                    list.add_raw(b.paints, paint_for(group.material) as ptr)
+                    k = group.index_start / 3
+                    while k < (group.index_start + group.index_count) / 3 {
+                        paint_of[first / 3 + k] = slot
+                        k = k + 1
+                    }
+                }
+                g = g + 1
+            }
+            base = base + n
+            first = first + count
+        }
+        i = i + 1
+    }
+}
+
+// The ellipsoid round the vertices, upright, as wide one way as the other so
+// a view from any side has the same grain, and the vertices in it as a unit
+// sphere.
+fit(b: *Bake) {
+    at = (b.at as f32[])[0..b.vertices * 3]
+    lo = [1e30, 1e30, 1e30]
+    hi = [0.0 - 1e30, 0.0 - 1e30, 0.0 - 1e30]
+    i = 0
+    while i < b.vertices {
+        k = 0
+        while k < 3 {
+            x = at[i * 3 + k] as float
+            if x < lo[k] { lo[k] = x }
+            if x > hi[k] { hi[k] = x }
+            k = k + 1
+        }
+        i = i + 1
+    }
+    c = core.vec3((lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5)
+    // The box's own proportions, then as large as takes every vertex in.
+    wide = (hi[0] - lo[0]) * 0.5
+    if (hi[2] - lo[2]) * 0.5 > wide { wide = (hi[2] - lo[2]) * 0.5 }
+    tall = (hi[1] - lo[1]) * 0.5
+    if wide < tall * 0.1 { wide = tall * 0.1 }
+    if tall < wide * 0.1 { tall = wide * 0.1 }
+    if wide <= 0.0 {
+        wide = 0.001
+        tall = 0.001
+    }
+    most = 0.0
+    i = 0
+    while i < b.vertices {
+        x = ((at[i * 3] as float) - c.x) / wide
+        y = ((at[i * 3 + 1] as float) - c.y) / tall
+        z = ((at[i * 3 + 2] as float) - c.z) / wide
+        r = x * x + y * y + z * z
+        if r > most { most = r }
+        i = i + 1
+    }
+    // A texel's room round it.
+    grow = core.sqrt_of(most) * (1.0 + 2.0 / (b.out.cell as float))
+    b.out.centre = c
+    b.out.axes = core.vec3(wide * grow, tall * grow, wide * grow)
+    i = 0
+    while i < b.vertices {
+        at[i * 3] = (((at[i * 3] as float) - c.x) / (wide * grow)) as f32
+        at[i * 3 + 1] = (((at[i * 3 + 1] as float) - c.y) / (tall * grow)) as f32
+        at[i * 3 + 2] = (((at[i * 3 + 2] as float) - c.z) / (wide * grow)) as f32
+        i = i + 1
+    }
+    longest = b.out.axes.x
+    if b.out.axes.y > longest { longest = b.out.axes.y }
+    b.out.error = longest * 2.0 / (b.out.cell as float)
+}
+
+// The means of what the pictures do not hold, by the area each surface has.
+surfaces(b: *Bake, parts: ptr) {
+    total = 0.0
+    rough = 0.0
+    metal = 0.0
+    specular = core.vec3(0.0, 0.0, 0.0)
+    porosity = 0.0
+    through = 0.0
+    tr = 0.0
+    tg = 0.0
+    tb = 0.0
+    i = 0
+    while i < list.size(parts) {
+        m = list.get_raw(parts, i) as *Model
+        if bakes(m) {
+            n = core.mesh_vertex_count(m.mesh)
+            src = (geometry.mesh_vertex_data(m.mesh) as f32[])[0..n * VERTEX_FLOATS]
+            idx = (geometry.mesh_index_data(m.mesh) as int[])[0..core.mesh_index_count(m.mesh)]
+            groups = core.model_group_count(m)
+            g = 0
+            while g == 0 || g < groups {
+                material = m.material
+                from = 0
+                count = core.mesh_index_count(m.mesh)
+                if groups > 0 {
+                    group = core.model_group(m, g)
+                    if group.material != null { material = group.material }
+                    from = group.index_start
+                    count = group.index_count
+                }
+                if material != null {
+                    area = 0.0
+                    k = from
+                    while k + 2 < from + count {
+                        a = corner(src, idx[k])
+                        e1 = core.v3_sub(corner(src, idx[k + 1]), a)
+                        e2 = core.v3_sub(corner(src, idx[k + 2]), a)
+                        area = area + core.v3_len(core.v3_cross(e1, e2)) * 0.5
+                        k = k + 3
+                    }
+                    total = total + area
+                    rough = rough + area * material.roughness
+                    metal = metal + area * material.metallic
+                    specular = core.v3_add(specular, core.v3_mul(material.specular, area))
+                    porosity = porosity + area * material.porosity
+                    through = through + area * material.diffuse_transmission
+                    tr = tr + area * material.diffuse_transmission * material.transmission_colour.x
+                    tg = tg + area * material.diffuse_transmission * material.transmission_colour.y
+                    tb = tb + area * material.diffuse_transmission * material.transmission_colour.z
+                }
+                g = g + 1
+            }
+        }
+        i = i + 1
+    }
+    o = b.out
+    o.rough = 1.0
+    o.specular = core.vec3(1.0, 1.0, 1.0)
+    o.metal = 0.0
+    o.porosity = 0.0
+    o.through = 0.0
+    o.through_colour = core.vec3(1.0, 1.0, 1.0)
+    if total <= 0.0 { return }
+    o.rough = rough / total
+    o.metal = metal / total
+    o.specular = core.v3_mul(specular, 1.0 / total)
+    o.porosity = porosity / total
+    o.through = through / total
+    if through > 0.0 { o.through_colour = core.vec3(tr / through, tg / through, tb / through) }
+}
+
+corner(src: f32[], i: int) -> Vec3 {
+    s = i * VERTEX_FLOATS
+    return core.vec3(src[s] as float, src[s + 1] as float, src[s + 2] as float)
+}
+
+// A view's working room: its samples, and the vertices as it sees them.
+samples_new(b: *Bake) -> ptr {
+    side = b.out.cell * SAMPLES
+    return malloc(((side * side * SAMPLE_FLOATS + b.vertices * 3) as long) * (4 as long))
+}
+
+bake_block(start: int, end: int, worker: int, context: ptr) {
+    b = context as *Bake
+    room = samples_new(b)
+    v = start
+    while v < end {
+        bake_view(b, v, room)
+        v = v + 1
+    }
+    free(room)
+}
+
+// One view: the triangles drawn at SAMPLES by SAMPLES a texel, then each
+// texel the mean of its samples.
+bake_view(b: *Bake, view: int, room: ptr) {
+    views = b.out.views
+    side = b.out.cell * SAMPLES
+    ss = side * side
+    s = (room as f32[])[0..ss * SAMPLE_FLOATS + b.vertices * 3]
+    i = 0
+    while i < ss {
+        s[i * SAMPLE_FLOATS] = (0.0 - 9.0) as f32
+        i = i + 1
+    }
+    h = hemi_frame(vec2((view % views) as float, (view / views) as float), views as float)
+    at = (b.at as f32[])[0..b.vertices * 3]
+    seen = ss * SAMPLE_FLOATS
+    half = (side as float) * 0.5
+    rx = h.right.x
+    ry = h.right.y
+    rz = h.right.z
+    ux = h.up.x
+    uy = h.up.y
+    uz = h.up.z
+    tx = h.toward.x
+    ty = h.toward.y
+    tz = h.toward.z
+    i = 0
+    while i < b.vertices {
+        x = at[i * 3] as float
+        y = at[i * 3 + 1] as float
+        z = at[i * 3 + 2] as float
+        s[seen + i * 3] = ((x * rx + y * ry + z * rz) * half + half) as f32
+        s[seen + i * 3 + 1] = (half - (x * ux + y * uy + z * uz) * half) as f32
+        s[seen + i * 3 + 2] = (x * tx + y * ty + z * tz) as f32
+        i = i + 1
+    }
+    t = 0
+    while t < b.triangles {
+        draw(b, s, seen, side, t)
+        t = t + 1
+    }
+    settle(b, s, side, view)
+}
+
+draw(b: *Bake, s: f32[], seen: int, side: int, t: int) {
+    index = (b.index as int[])[0..b.triangles * 3]
+    i0 = index[t * 3]
+    i1 = index[t * 3 + 1]
+    i2 = index[t * 3 + 2]
+    x0 = s[seen + i0 * 3] as float
+    y0 = s[seen + i0 * 3 + 1] as float
+    x1 = s[seen + i1 * 3] as float
+    y1 = s[seen + i1 * 3 + 1] as float
+    x2 = s[seen + i2 * 3] as float
+    y2 = s[seen + i2 * 3 + 1] as float
+    // Twice its area on the view, below zero for one that faces it: the
+    // view's y runs down.
+    area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)
+    if area > 0.0 - 1e-9 && area < 1e-9 { return }
+    paint = list.get_raw(b.paints, (b.paint_of as int[])[0..b.triangles][t]) as *Paint
+    if area > 0.0 && !paint.both { return }
+    lx = min(x0, min(x1, x2))
+    hx = max(x0, max(x1, x2))
+    ly = min(y0, min(y1, y2))
+    hy = max(y0, max(y1, y2))
+    px0 = max(ceil(lx - 0.5), 0.0) as int
+    py0 = max(ceil(ly - 0.5), 0.0) as int
+    px1 = min(floor(hx - 0.5), (side - 1) as float) as int
+    py1 = min(floor(hy - 0.5), (side - 1) as float) as int
+    if px1 < px0 || py1 < py0 { return }
+    z0 = s[seen + i0 * 3 + 2] as float
+    z1 = s[seen + i1 * 3 + 2] as float
+    z2 = s[seen + i2 * 3 + 2] as float
+    look = (b.look as f32[])[0..b.vertices * 6]
+    normal = (b.normal as f32[])[0..b.vertices * 3]
+    // The texture's level whose texel is a sample.
+    lv = paint.levels as *Levels
+    tex = null as ptr
+    tw = 0
+    th = 0
+    if lv != null {
+        du1 = ((look[i1 * 6] as float) - (look[i0 * 6] as float)) * (lv.w as float)
+        dv1 = ((look[i1 * 6 + 1] as float) - (look[i0 * 6 + 1] as float)) * (lv.h as float)
+        du2 = ((look[i2 * 6] as float) - (look[i0 * 6] as float)) * (lv.w as float)
+        dv2 = ((look[i2 * 6 + 1] as float) - (look[i0 * 6 + 1] as float)) * (lv.h as float)
+        over = abs(du1 * dv2 - du2 * dv1) / abs(area)
+        k = 0
+        tw = lv.w
+        th = lv.h
+        while over >= 2.0 && k + 1 < lv.count {
+            over = over * 0.25
+            tw = tw / 2
+            th = th / 2
+            k = k + 1
+        }
+        tex = (lv.px as ptr[])[0..MAX_LEVELS][k]
+    }
+    inv = 1.0 / area
+    y = py0
+    while y <= py1 {
+        cy = (y as float) + 0.5
+        x = px0
+        while x <= px1 {
+            cx = (x as float) + 0.5
+            w1 = ((cx - x0) * (y2 - y0) - (x2 - x0) * (cy - y0)) * inv
+            w2 = ((x1 - x0) * (cy - y0) - (cx - x0) * (y1 - y0)) * inv
+            w0 = 1.0 - w1 - w2
+            if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                z = z0 * w0 + z1 * w1 + z2 * w2
+                o = (y * side + x) * SAMPLE_FLOATS
+                if z > (s[o] as float) {
+                    cr = paint.r * mixed(look, i0, i1, i2, 2, w0, w1, w2)
+                    cg = paint.g * mixed(look, i0, i1, i2, 3, w0, w1, w2)
+                    cb = paint.b * mixed(look, i0, i1, i2, 4, w0, w1, w2)
+                    keep = paint.alpha
+                    if tex != null {
+                        u = mixed(look, i0, i1, i2, 0, w0, w1, w2)
+                        v = mixed(look, i0, i1, i2, 1, w0, w1, w2)
+                        ix = ((u - floor(u)) * (tw as float)) as int
+                        iy = ((v - floor(v)) * (th as float)) as int
+                        if ix >= tw { ix = tw - 1 }
+                        if iy >= th { iy = th - 1 }
+                        q = ((tex as f32[])[0..tw * th * 4])[(iy * tw + ix) * 4..(iy * tw + ix) * 4 + 4]
+                        cover = q[3] as float
+                        keep = keep * cover
+                        if cover > 0.0 {
+                            cr = cr * (q[0] as float) / cover
+                            cg = cg * (q[1] as float) / cover
+                            cb = cb * (q[2] as float) / cover
+                        }
+                    }
+                    // A share of the samples kept, where the surface covers
+                    // a share of them.
+                    if keep >= 0.999 || keep > lot(x, y, t) {
+                        s[o] = z as f32
+                        s[o + 1] = cr as f32
+                        s[o + 2] = cg as f32
+                        s[o + 3] = cb as f32
+                        c = 0
+                        while c < 3 {
+                            s[o + 4 + c] = ((normal[i0 * 3 + c] as float) * w0 + (normal[i1 * 3 + c] as float) * w1 + (normal[i2 * 3 + c] as float) * w2) as f32
+                            c = c + 1
+                        }
+                    }
+                }
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+mixed(look: f32[], i0: int, i1: int, i2: int, c: int, w0: float, w1: float, w2: float) -> float {
+    return (look[i0 * 6 + c] as float) * w0 + (look[i1 * 6 + c] as float) * w1 + (look[i2 * 6 + c] as float) * w2
+}
+
+// A number from 0 to 1 for a sample of a triangle, the same each time.
+lot(x: int, y: int, t: int) -> float {
+    h = ((x * 73856093) ^ (y * 19349663) ^ (t * 83492791)) & 2147483647
+    h = ((h >> 13) ^ h) & 65535
+    h = (h * 31153 + 12345) & 2147483647
+    return ((h >> 8) & 65535) as float / 65536.0
+}
+
+// The samples as the view's cell in the two atlases. A texel nothing covers
+// takes the colour, normal and depth of what is nearest it, by halves, so a
+// filter or a mip that reaches over an edge brings nothing foreign in.
+settle(b: *Bake, s: f32[], side: int, view: int) {
+    cell = b.out.cell
+    // Eight channels a texel, every level of the cell one after another:
+    // colour, normal, depth, weight.
+    total = 0
+    n = cell
+    while n >= 1 {
+        total = total + n * n
+        n = n / 2
+    }
+    block = calloc(total * 8, 4)
+    p = (block as f32[])[0..total * 8]
+    cover = calloc(cell * cell, 4)
+    cov = (cover as f32[])[0..cell * cell]
+    y = 0
+    while y < cell {
+        x = 0
+        while x < cell {
+            o = (y * cell + x) * 8
+            hits = 0
+            j = 0
+            while j < SAMPLES {
+                i = 0
+                while i < SAMPLES {
+                    q = ((y * SAMPLES + j) * side + x * SAMPLES + i) * SAMPLE_FLOATS
+                    if (s[q] as float) > 0.0 - 8.0 {
+                        hits = hits + 1
+                        c = 0
+                        while c < 6 {
+                            p[o + c] = ((p[o + c] as float) + (s[q + 1 + c] as float)) as f32
+                            c = c + 1
+                        }
+                        p[o + 6] = ((p[o + 6] as float) + (s[q] as float)) as f32
+                    }
+                    i = i + 1
+                }
+                j = j + 1
+            }
+            if hits > 0 {
+                c = 0
+                while c < 7 {
+                    p[o + c] = ((p[o + c] as float) / (hits as float)) as f32
+                    c = c + 1
+                }
+                p[o + 7] = 1.0 as f32
+                cov[y * cell + x] = ((hits as float) / ((SAMPLES * SAMPLES) as float)) as f32
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    // Down: each level the mean of what it holds.
+    from = 0
+    n = cell
+    while n > 1 {
+        to = from + n * n
+        h = n / 2
+        y = 0
+        while y < h {
+            x = 0
+            while x < h {
+                d = (to + y * h + x) * 8
+                weight = 0.0
+                k = 0
+                while k < 4 {
+                    q = (from + (y * 2 + (k >> 1)) * n + x * 2 + (k & 1)) * 8
+                    w = p[q + 7] as float
+                    if w > 0.0 {
+                        c = 0
+                        while c < 7 {
+                            p[d + c] = ((p[d + c] as float) + (p[q + c] as float) * w) as f32
+                            c = c + 1
+                        }
+                        weight = weight + w
+                    }
+                    k = k + 1
+                }
+                if weight > 0.0 {
+                    c = 0
+                    while c < 7 {
+                        p[d + c] = ((p[d + c] as float) / weight) as f32
+                        c = c + 1
+                    }
+                    p[d + 7] = 1.0 as f32
+                }
+                x = x + 1
+            }
+            y = y + 1
+        }
+        from = to
+        n = h
+    }
+    // And back up into what is empty.
+    n = 1
+    while n < cell {
+        up = from
+        n = n * 2
+        from = from - n * n
+        y = 0
+        while y < n {
+            x = 0
+            while x < n {
+                q = (from + y * n + x) * 8
+                if (p[q + 7] as float) <= 0.0 {
+                    d = (up + (y / 2) * (n / 2) + x / 2) * 8
+                    c = 0
+                    while c < 7 {
+                        p[q + c] = p[d + c]
+                        c = c + 1
+                    }
+                }
+                x = x + 1
+            }
+            y = y + 1
+        }
+    }
+    size = b.out.views * cell
+    albedo = (b.out.albedo as byte[])[0..size * size * 4]
+    surface = (b.out.surface as byte[])[0..size * size * 4]
+    left = (view % b.out.views) * cell
+    top = (view / b.out.views) * cell
+    y = 0
+    while y < cell {
+        x = 0
+        while x < cell {
+            o = (y * cell + x) * 8
+            d = ((top + y) * size + left + x) * 4
+            albedo[d] = byte_of(srgb_of(p[o] as float)) as byte
+            albedo[d + 1] = byte_of(srgb_of(p[o + 1] as float)) as byte
+            albedo[d + 2] = byte_of(srgb_of(p[o + 2] as float)) as byte
+            albedo[d + 3] = byte_of(cov[y * cell + x] as float) as byte
+            surface[d] = byte_of((p[o + 3] as float) * 0.5 + 0.5) as byte
+            surface[d + 1] = byte_of((p[o + 4] as float) * 0.5 + 0.5) as byte
+            surface[d + 2] = byte_of((p[o + 5] as float) * 0.5 + 0.5) as byte
+            surface[d + 3] = byte_of((p[o + 6] as float) * 0.5 + 0.5) as byte
+            x = x + 1
+        }
+        y = y + 1
+    }
+    free(block)
+    free(cover)
+}
+
+// ── Its files ──────────────────────────────────────────────────────────
+
+// The two atlases' names, a file's or a registered picture's: `<stem>.png`
+// and `<stem>_surface.png`.
+name_atlases(stem: string) -> (string, string) { return "${stem}.png", "${stem}_surface.png" }
+
+// The atlases of one baked in the program, named as pictures by name_atlases
+// for the renderer to load as it does a file's (ae3d.picture.register_rgba),
+// the impostor's own copies let go.
+register(m: *Impostor, stem: string) {
+    if m.albedo == null { return }
+    side = atlas_size(m)
+    colour, surface = name_atlases(stem)
+    _a = picture.register_rgba(colour, m.albedo, side, side)
+    _b = picture.register_rgba(surface, m.surface, side, side)
+    free(m.albedo)
+    free(m.surface)
+    m.albedo = null
+    m.surface = null
+}
+
+// The pictures register gave names to let go, once the renderer has loaded
+// them: 18.9 MB of memory a kind at the sizes as made.
+unregister(stem: string) {
+    colour, surface = name_atlases(stem)
+    picture.unregister(colour)
+    picture.unregister(surface)
+}
+
+// Written beside each other: `<stem>.png`, `<stem>_surface.png` and
+// `<stem>.json`, which says how they are laid out, how large the model is and
+// the error left, in metres. "" when written, else why not.
+save(m: *Impostor, stem: string) -> string {
+    side = atlas_size(m)
+    if m.albedo == null { return "its pictures were given to the renderer (register)" }
+    if !written("${stem}.png", m.albedo, side) { return "cannot write ${stem}.png" }
+    if !written("${stem}_surface.png", m.surface, side) { return "cannot write ${stem}_surface.png" }
+    o = json.obj()
+    json.object_set_raw(o, "version", json.from_int(VERSION))
+    json.object_set_raw(o, "views", json.from_int(m.views))
+    json.object_set_raw(o, "cell", json.from_int(m.cell))
+    json.object_set_raw(o, "centre", three(m.centre))
+    json.object_set_raw(o, "axes", three(m.axes))
+    json.object_set_raw(o, "roughness", json.num(m.rough))
+    json.object_set_raw(o, "metallic", json.num(m.metal))
+    json.object_set_raw(o, "specular", three(m.specular))
+    json.object_set_raw(o, "porosity", json.num(m.porosity))
+    json.object_set_raw(o, "transmission", json.num(m.through))
+    json.object_set_raw(o, "transmission_colour", three(m.through_colour))
+    json.object_set_raw(o, "error", json.num(m.error))
+    text = json.stringify_raw(o)
+    err = fs.write("${stem}.json", text)
+    json.free(o)
+    if err != "" { return "cannot write ${stem}.json: ${err}" }
+    return ""
+}
+
+// A file has its top row first and a picture read from one its bottom row
+// (ae3d.picture), so the atlas's last row goes first: read back, it is as it
+// was here.
+written(path: string, pixels: ptr, side: int) -> bool {
+    turned_over = malloc((side as long) * (side as long) * (4 as long))
+    row = 0
+    while row < side {
+        memcpy(turned_over + row * side * 4, pixels + (side - 1 - row) * side * 4, (side * 4) as long)
+        row = row + 1
+    }
+    ok = png.write(path, turned_over, side, side)
+    free(turned_over)
+    return ok
+}
+
+three(v: Vec3) -> ptr {
+    a = json.arr()
+    json.array_add_raw(a, json.num(v.x))
+    json.array_add_raw(a, json.num(v.y))
+    json.array_add_raw(a, json.num(v.z))
+    return a
+}
+
+three_of(o: ptr, key: string) -> Vec3 {
+    a = json.object_get_raw(o, key)
+    if a == null { return core.vec3(0.0, 0.0, 0.0) }
+    return core.vec3(json.get_number(json.array_get_raw(a, 0)), json.get_number(json.array_get_raw(a, 1)),
+                     json.get_number(json.array_get_raw(a, 2)))
+}
+
+// What a PNG says it is wide, where it is square, by its first 24 bytes: 0 for
+// no such file or another shape.
+png_side(path: string) -> int {
+    f = fopen(path, "rb")
+    if f == null { return 0 }
+    head = calloc(24, 1)
+    got = fread(head, 1 as long, 24 as long, f)
+    _c = fclose(f)
+    side = 0
+    if got == (24 as long) {
+        b = (head as uint8[])[0..24]
+        wide = 0
+        high = 0
+        for i in 0..4 {
+            wide = wide * 256 + (b[16 + i] as int)
+            high = high * 256 + (b[20 + i] as int)
+        }
+        if (b[1] as int) == 80 && (b[2] as int) == 78 && (b[3] as int) == 71 && wide == high { side = wide }
+    }
+    free(head)
+    return side
+}
+
+// What `save` wrote of `<stem>`, without its pictures: the renderer reads
+// those by their names (name_atlases). Null, with the reason in last_error,
+// when a file of the three is missing, they were baked by another VERSION, or
+// the pictures are not of the size the JSON says.
+load(stem: string) -> *Impostor {
+    g_error = ""
+    text, err = fs.read("${stem}.json")
+    if err != "" {
+        g_error = "cannot read ${stem}.json: ${err}"
+        return null
+    }
+    o = json.parse_raw(text)
+    string.free(text)
+    if o == null || json.object_get_raw(o, "views") == null || json.object_get_raw(o, "axes") == null {
+        g_error = "${stem}.json is not an impostor's"
+        if o != null { json.free(o) }
+        return null
+    }
+    version = 0
+    if json.object_get_raw(o, "version") != null { version = json.get_int(json.object_get_raw(o, "version")) }
+    if version != VERSION {
+        g_error = "${stem}.json was baked by version ${version} of ae3d.impostor and this is ${VERSION}: bake it again (tools/bake_far)"
+        json.free(o)
+        return null
+    }
+    m = heap.new(Impostor)
+    m.name = string.copy(stem)
+    m.views = json.get_int(json.object_get_raw(o, "views"))
+    m.cell = json.get_int(json.object_get_raw(o, "cell"))
+    m.centre = three_of(o, "centre")
+    m.axes = three_of(o, "axes")
+    m.albedo = null
+    m.surface = null
+    m.rough = json.get_number(json.object_get_raw(o, "roughness"))
+    m.metal = json.get_number(json.object_get_raw(o, "metallic"))
+    m.specular = three_of(o, "specular")
+    m.porosity = json.get_number(json.object_get_raw(o, "porosity"))
+    m.through = json.get_number(json.object_get_raw(o, "transmission"))
+    m.through_colour = three_of(o, "transmission_colour")
+    m.error = json.get_number(json.object_get_raw(o, "error"))
+    json.free(o)
+    if m.views < 2 || m.cell < 1 || m.axes.x <= 0.0 || m.axes.y <= 0.0 || m.axes.z <= 0.0 || m.error <= 0.0 {
+        g_error = "${stem}.json is not an impostor's"
+        free_of(m)
+        return null
+    }
+    colour, surface = name_atlases(stem)
+    for k in 0..2 {
+        path = colour
+        if k == 1 { path = surface }
+        side = png_side(path)
+        if side != atlas_size(m) {
+            g_error = "${path} is not the picture ${stem}.json was baked with, ${atlas_size(m)} texels a side (${side}; 0 for no such file)"
+            free_of(m)
+            return null
+        }
+    }
+    return m
+}

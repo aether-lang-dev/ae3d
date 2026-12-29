@@ -1,11 +1,12 @@
 // ae3d.lithooks: a program's own hooks in the scene's lit shaders
 // (docs/lit-hooks.md).
 //
-// The scene's lit shaders (ae3d.shaders.lit) call two @quotable helpers that
+// The scene's lit shaders (ae3d.shaders.lit) call three @quotable helpers that
 // hand back what they are given: vertex_hook, on each vertex in the world
 // before the wind, in the lit pass and in the passes that draw the model's
-// shape (its shadow's casters, the depth prepass, the pick); and
-// surface_hook, on the surface the lit pass is about to light. A program
+// shape (its shadow's casters, the depth prepass, the pick);
+// surface_hook, on the surface the lit pass is about to light; and
+// shadow_hook, on where the key light's shadow is looked up for it. A program
 // writes its own as quotes, in a builder:
 //
 //     h = lithooks.hooks("wheat") {
@@ -34,7 +35,7 @@ import ae3d.core (Model)
 import ae3d.gpu
 import ae3d.gpu (GpuShader)
 import ae3d.shaders.lit
-import ae3d.shaders.lit (Draw, DrawMaterial, Surface, Cut, Wounds, Damage, Skin, HookVertex, HookSurface)
+import ae3d.shaders.lit (Draw, DrawMaterial, Surface, Cut, Wounds, Damage, Skin, HookVertex, HookSurface, HookShadow)
 import ae3d.shaders.frame
 import ae3d.shaders.frame (Eye, ShadowCascades, Grid, Probes, WorldState, Weather, Presses, Reflections)
 import ae3d.shaderlib (vec2, vec4, Texture, TextureArray, Floats, Vec4s, AccelerationStructure)
@@ -42,11 +43,12 @@ import ae3d.shaderlib (vec2, vec4, Texture, TextureArray, Floats, Vec4s, Acceler
 extern memcpy(dst: ptr, src: ptr, n: long) -> ptr
 
 exports (
-    LitHooks, LitSpirv, hooks, vertex, surface, field, hooks_free, hooks_name, vertex_of, surface_of, hooks_error,
-    HOOK_SET, VERTEX_BINDING, SURFACE_BINDING, MAX_TEXTURES, VERTEX_HOOK, SURFACE_HOOK,
+    LitHooks, LitSpirv, hooks, vertex, surface, shadow, field, hooks_free, hooks_name, vertex_of, surface_of, shadow_of, hooks_error,
+    HOOK_SET, VERTEX_BINDING, SURFACE_BINDING, MAX_TEXTURES, VERTEX_HOOK, SURFACE_HOOK, SHADOW_HOOK,
     STAGES, LIT_VERTEX, LIT_PLAIN_VERTEX, LIT_DEPTH_VERTEX, LIT_DEPTH_PLAIN_VERTEX, PICK_VERTEX, PICK_PLAIN_VERTEX,
     LIT_PIXEL, LIT_RQ_PIXEL, stage_name, stage_is_vertex, stage_wanted, stage_shader, scene_stage, hash, spirv_words, spirv_bytes,
-    fresh_for, attach, hook_texture, per_instance, instance_data, WorldPushers, world_pushers, fill_pushers
+    fresh_for, attach, hook_texture, per_instance, instance_data, WorldPushers, world_pushers, fill_pushers,
+    FrameTurn, frame_turn, set_frame_turn
 )
 
 // The set a hook's captures are in on Vulkan: the one after the scene's
@@ -61,13 +63,16 @@ const MAX_TEXTURES = 7
 // The helpers they take the place of.
 const VERTEX_HOOK = "vertex_hook"
 const SURFACE_HOOK = "surface_hook"
+const SHADOW_HOOK = "shadow_hook"
 
 // A program's hooks: a name (the shaders' and their SPIR-V's), its vertex
-// hook and its surface hook, either or both null for the scene's own.
+// hook, its surface hook and its shadow hook, any of them null for the
+// scene's own.
 struct LitHooks {
     name: string
     vertex: *GpuShader
     surface: *GpuShader
+    shadow: *GpuShader
     last: *GpuShader     // the hook field() places a capture's fields in
     error: string        // the first thing the builder refused, "" for none
     hashed: long         // hash(), once worked out; forgotten when a hook or a field changes
@@ -84,6 +89,7 @@ hooks(name: string) -> *LitHooks {
     h.name = name
     h.vertex = null
     h.surface = null
+    h.shadow = null
     h.last = null
     h.error = ""
     h.hashed = 0 as long
@@ -143,6 +149,25 @@ surface(_ctx: ptr, t: quote.Tree) {
     h.hash_known = false
 }
 
+// The shadow hook: its quote takes a HookShadow and returns one. It captures
+// nothing: what it needs of the program's the surface hook hands it, in the
+// position, the normal and the data that hook returns.
+shadow(_ctx: ptr, t: quote.Tree) {
+    h = _ctx as *LitHooks
+    if h == null {
+        quote.free(t)
+        return
+    }
+    if quote.capture_count(t) > 0 {
+        refused(h, "the shadow hook captures ${quote.capture_name(quote.capture(t, 0))}: it captures nothing, and reads what the surface hook returns")
+        quote.free(t)
+        return
+    }
+    if h.shadow != null { gpu.shader_free(h.shadow) }
+    h.shadow = gpu.hook("${h.name}_shadow", t)
+    h.hash_known = false
+}
+
 // ── The world's pushers in a hook (docs/pushers.md) ───────────────────
 //
 // A hook that captures a WorldPushers (lithooks.world_pushers()) reads the
@@ -166,6 +191,22 @@ struct WorldPushers {
 // An empty one for a hook to capture; the engine fills it.
 world_pushers() -> WorldPushers { return WorldPushers { count: 0 } }
 
+// How far this frame's dither is turned (0 to 1, the golden ratio's fraction
+// further each frame): a hook that captures one (lithooks.frame_turn()) and
+// drops a share of its pixels by a grain over the screen adds it to the
+// grain, so the temporal pass folds the frames into an even veil; 0 where
+// nothing does, and the grain holds still. The engine fills it.
+struct FrameTurn {
+    turn: float
+}
+
+frame_turn() -> FrameTurn { return FrameTurn { turn: 0.0 } }
+
+var g_frame_turn = 0.0
+
+// The frame's, from its renderer.
+set_frame_turn(turn: float) { g_frame_turn = turn }
+
 fn place_pushers(s: *GpuShader) {
     t = gpu.shader_tree(s)
     i = 0
@@ -177,13 +218,15 @@ fn place_pushers(s: *GpuShader) {
             _m = gpu.capture_field(s, name, "motion", offsetof(WorldPushers, motion))
             _c = gpu.capture_field(s, name, "clock", offsetof(WorldPushers, clock))
             _n = gpu.capture_field(s, name, "count", offsetof(WorldPushers, count))
+        } else if quote.capture_type(c) == "FrameTurn" {
+            _t = gpu.capture_field(s, quote.capture_name(c), "turn", offsetof(FrameTurn, turn))
         }
         i = i + 1
     }
 }
 
-// Each WorldPushers the hook `s` captures filled with this frame's presses:
-// what the renderers call before they write its values (gpu.params_write).
+// Each WorldPushers the hook `s` captures filled with this frame's presses,
+// and each FrameTurn with its turn: what the renderers call before they write its values (gpu.params_write).
 fill_pushers(s: *GpuShader) {
     if s == null { return }
     t = gpu.shader_tree(s)
@@ -200,6 +243,8 @@ fill_pushers(s: *GpuShader) {
             p = cell as *WorldPushers
             p.clock = vec2(core.wind_clock(), core.wind_clock_previous())
             p.count = n
+        } else if quote.capture_type(c) == "FrameTurn" {
+            (quote.cell(c) as *FrameTurn).turn = g_frame_turn
         }
         i = i + 1
     }
@@ -275,6 +320,7 @@ instance_data(_ctx: ptr, index: int, x: float, y: float, z: float, w: float) {
 hooks_name(h: *LitHooks) -> string { return h.name }
 vertex_of(h: *LitHooks) -> *GpuShader { return h.vertex }
 surface_of(h: *LitHooks) -> *GpuShader { return h.surface }
+shadow_of(h: *LitHooks) -> *GpuShader { return h.shadow }
 hooks_error(h: *LitHooks) -> string { return h.error }
 
 // The hooks and their trees gone; their captures' variables stay the
@@ -283,8 +329,10 @@ hooks_free(h: *LitHooks) {
     if h == null { return }
     if h.vertex != null { gpu.shader_free(h.vertex) }
     if h.surface != null { gpu.shader_free(h.surface) }
+    if h.shadow != null { gpu.shader_free(h.shadow) }
     h.vertex = null
     h.surface = null
+    h.shadow = null
     h.last = null
     h.name = ""
     h.error = ""
@@ -315,10 +363,10 @@ stage_name(stage: int) -> string { return STAGE_NAMES[stage] }
 stage_is_vertex(stage: int) -> bool { return stage < LIT_PIXEL }
 
 // Whether the hooks change the stage: the vertex stages where there is a
-// vertex hook, the pixel stages where there is a surface hook.
+// vertex hook, the pixel stages where there is a surface or a shadow hook.
 stage_wanted(h: *LitHooks, stage: int) -> bool {
     if stage_is_vertex(stage) { return h.vertex != null }
-    return h.surface != null
+    return h.surface != null || h.shadow != null
 }
 
 // The stage's lit shader with the hooks in (gpu.set_hook), its captures
@@ -341,7 +389,10 @@ stage_shader(h: *LitHooks, stage: int) -> *GpuShader {
         }
         return s
     }
-    if !gpu.set_hook(s, SURFACE_HOOK, h.surface, HOOK_SET, SURFACE_BINDING) {
+    ok = h.surface == null || gpu.set_hook(s, SURFACE_HOOK, h.surface, HOOK_SET, SURFACE_BINDING)
+    // It captures nothing, so it has no block at the binding it is given.
+    if ok && h.shadow != null { ok = gpu.set_hook(s, SHADOW_HOOK, h.shadow, HOOK_SET, SURFACE_BINDING) }
+    if !ok {
         refused(h, gpu.last_error())
         gpu.shader_free(s)
         return null
