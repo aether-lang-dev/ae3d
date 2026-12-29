@@ -940,6 +940,8 @@ check_module() {   # check_module <module>: a program importing it through aethe
 }
 checked=""
 # A module's own modules too (ae3d.shaders.fxaa, src/ae3d/shaders/fxaa).
+# Not ae3dui.panel: it imports aether-ui, which this runner has not got, and
+# the editor's builds it, in examples/ui/shader_panel.ae.
 for module in src/ae3d/*/ src/ae3d/*/*/; do
     [ -f "$module/module.ae" ] || continue
     name="${module#src/ae3d/}"
@@ -1774,8 +1776,9 @@ else
 
         # The same on Vulkan (ae3d.vkpass), into the toolkit's own panel or,
         # where it has none (GTK), images it is handed, shared or copied; and
-        # on a Mac on Metal (ae3d.mtlpass).
-        for view in shader_view_vulkan shader_view_metal; do
+        # on a Mac on Metal (ae3d.mtlpass). shader_panel leaves the way to
+        # ae3dui.panel, and has two panels.
+        for view in shader_view_vulkan shader_view_metal shader_panel; do
             if [ "$view" = shader_view_metal ] && [ "$(uname -s)" != "Darwin" ]; then continue; fi
             if ! ./editor/build_editor.sh examples/ui/$view.ae $view >/tmp/ae3d_$view.log 2>&1 ||
                 grep -v aether_vulkan.c /tmp/ae3d_$view.log | grep -qE "warning:|^error"; then
