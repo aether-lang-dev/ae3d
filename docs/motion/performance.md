@@ -78,6 +78,7 @@ As Unity's `Animator.cullingMode` and Unreal's `VisibilityBasedAnimTickOption`: 
 
 - **Where it is and when does not depend on who looks.** It walks as far, reaches a slot and comes onto its loop at the same step. What its pose decides, it is posed for, seen or not: an arrival, a slot's enter and exit, a start, a stop, a turn, a jump, a fall, a get-up, an act, an aim, a hand on its way to a hold. It rests after half a second with none of those.
 - **The first frame that shows it is whole**, at a cut too: its feet on the ground, its hands on what they hold and its eyes where they look, with nothing left to ease. The frame's cameras are read in the pose phase, after every update, so a cut made in a frame counts for that frame.
+- **At any rate, and with its hands full.** One posed a step in 2, 4 or 8 (`animator.set_every`) rests at the end of an interval, as one posed at every step does. An item it holds or carries rests with it: it goes where the figure goes, in its hand as it was drawn last, and asks for no pose (#2112).
 - **A figure with a physical animation is always posed**: its ragdoll's bodies follow its pose, and they are what a shot or a car meets.
 - **What reads the pose gets one.** `animator.pose_now` poses it first. What reads its joints' models directly (an object hung on a hand by the game) calls `animator.whole(a)` before, or finds them where the figure began to rest.
 
@@ -154,6 +155,43 @@ phase = animlod.leave(bank, character.animator_of(stood))   // the phase the ins
 ```
 
 Handed to the graph (`enter`, `enter_character`), the graph takes over from the bank's two poses about the instance's phase and eases the difference out as a transition does; handed back (`leave`), the pose it draws is matched against the bank's frames for the phase the instance goes on from. On 2026-11-09 (#862, `test_animlod`): the first frame after entering turned a joint 8.2 rad/s against the walk's own 10.56, and a figure handed back matched the bank to 3e-8 rad within a second.
+
+### The struck of a crowd
+
+A crowd's members have no bodies. The few that are struck become whole characters for as long as they need one, and go back once they walk again (`ae3d.handover`, #860). It takes a pool of the game's own people, kept ready (`ae3d.people`), and the bank the crowd is drawn from:
+
+<!-- example: examples/horde_strike.ae#ready -->
+```aether
+kept = people.people_new()
+k = 0
+while k < POOL {
+    c = character.humanoid(e, "Struck", MANNEQUIN, g)
+    if c == null || character.get_up_add(c, GET_UP) < 0 {
+        println("horde_strike: ${character.error()}")
+        engine.stop(e)
+        return
+    }
+    if k == 0 { g_bank = animlod.bake_walking(c, SPEED, FRAMES) as ptr }
+    _kept = people.add(kept, c)      // out of the world, costing nothing, until taken
+    k = k + 1
+}
+```
+
+<!-- example: examples/horde_strike.ae#struck -->
+```aether
+pool = handover.pool_new(e, g_bank as *Bank, kept)
+handover.set_horde(pool, g_pos, g_yaw, g_phase, g_count)
+handover.set_facing(pool, FACING)
+handover.set_colors(pool, g_color)
+handover.set_despawn(pool, 8.0)      // a killed one lies this long
+```
+
+- **`people.add(kept, c)`** puts a person out of the world as they are: not drawn, not stepped, their bodies out of the physics, in nobody's way. `people.take` stands them somewhere as they were made, whatever happened to them since (a fall, a death), and `people.give` puts them away again. Any game that spawns people can use it without a crowd.
+- **`handover.strike(pool, member, point, impulse)`** takes the member out of the crowd and stands a person where it was drawn, going on in its pose at its pace. The blow is `character.shove`: a small one is stepped out, a hard one knocks them down. `handover.kill` is `character.die`.
+- **The pool gives them back.** One lying still gets up after `set_get_up` seconds by the way that suits how it lies. On its feet it walks on, and after `set_settle` seconds in the bank's own walk it is the crowd's again, at the phase whose pose is nearest.
+- **With everyone in use**, the farthest one on their feet goes back first. When all are down, the strike is refused and the member stays in the crowd.
+
+`tests/test_handover.ae` holds it (2026-12-29, 400 members, Windows): a frame after a member is handed over its worst joint is 1.6 mm from where the crowd draws it, and the person given back is 0.8 mm from the pose the crowd takes up, because it is eased onto that pose over its last 0.3 s first. A frame of the crowd costs 13 us without a pool, 20 us with twelve people kept ready and 2.2 ms with twelve of them handed over at once.
 
 ### The crowd's own feet and heading
 
