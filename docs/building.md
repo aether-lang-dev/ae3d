@@ -225,7 +225,17 @@ refused in words. Low latency (`engine.set_low_latency`) wants `sl.reflex.dll`,
 `sl.pcl.dll` and `NvLowLatencyVk.dll`, and frame generation
 (`engine.set_frame_generation`) those with `sl.dlss_g.dll` and
 `nvngx_dlssg.dll`. Each of the three is loaded for a program that asks for it
-before `engine.run` and for no other. An `ae3d_dlss.dll` of an older engine is
+before `engine.run` and for no other.
+
+A game whose menu switches one of them on later names it before the start:
+
+```
+engine.prepare(e, engine.PART_UPSCALER | engine.PART_DENOISER | engine.PART_LOW_LATENCY)
+```
+
+`PART_FRAME_GENERATION` is the fourth. Its part of the runtime is loaded and
+nothing is switched on; asked again, the parts add up. An upscaler and a denoiser
+want a frame without multisampling as well (`engine.set_msaa(e, 0)`). An `ae3d_dlss.dll` of an older engine is
 refused the same way: build it again.
 
 Run `tests/test_dlss.ae` with a Vulkan swapchain to check brightness in
