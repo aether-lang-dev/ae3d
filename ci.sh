@@ -589,7 +589,7 @@ suite_failure() {   # suite_failure <output>
     printf '%s\n' "$quiet" | grep 'did not signal' | sed 's/^/        /' | head -2
     # Each FAIL line with the lines before it: a suite says what it measured,
     # and on which seed, just above the check that holds it (#1976).
-    printf '%s\n' "$quiet" | grep -E -B 3 'FAIL' | sed 's/^/        /' | cut -c1-400 | head -40
+    printf '%s\n' "$quiet" | grep -E -B 12 'FAIL' | sed 's/^/        /' | cut -c1-400 | head -60
     # A crash says why just above its stack, and the stack alone is longer than
     # the last lines: test_knockdowns' was printed from its fourth frame on.
     if printf '%s\n' "$quiet" | grep -q 'native crash, signal'; then
