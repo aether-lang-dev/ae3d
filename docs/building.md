@@ -235,8 +235,11 @@ engine.prepare(e, engine.PART_UPSCALER | engine.PART_DENOISER | engine.PART_LOW_
 
 `PART_FRAME_GENERATION` is the fourth. Its part of the runtime is loaded and
 nothing is switched on; asked again, the parts add up. An upscaler and a denoiser
-want a frame without multisampling as well (`engine.set_msaa(e, 0)`). An `ae3d_dlss.dll` of an older engine is
-refused the same way: build it again.
+want a frame without multisampling as well (`engine.set_msaa(e, 0)`). A program
+that asks for the runtime itself (`vulkan.request_dlss`) may name the parts
+before that or after: everything named by the time Vulkan starts is loaded with
+it. An `ae3d_dlss.dll` of an older engine is refused the same way: build it
+again.
 
 Run `tests/test_dlss.ae` with a Vulkan swapchain to check brightness in
 both display curves against their native references. The surface-less
