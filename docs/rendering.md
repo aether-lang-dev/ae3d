@@ -4744,7 +4744,9 @@ Now each lamp the budget holds has a map of its own (`ae3d.lampshadows`):
   static faces. If its world transform changes on consecutive shadow
   passes, the renderer removes its old shadow from the static atlas and
   draws it in the moving layer. When the transform settles, the model
-  rejoins the static layer. Copies of one mesh can batch separately in
+  rejoins the static layer. A change of its shape where it stands counts
+  as a change of its transform does (#2023): a mesh or a shadow mesh whose
+  vertices are written, a morph weight set to another value. Copies of one mesh can batch separately in
   each layer, so a passing car can share geometry with parked cars. The atlas the shader reads is that
   layer copied up a tile at a time, with what moves on its own -- a skinned
   figure, a crowd, an instance stream whose instances changed this frame --

@@ -3950,6 +3950,7 @@ renderer_release_texture(r: *VKRenderer, handle: int) {
 renderer_add_model(r: *VKRenderer, m: *Model) {
     if m == null || !r.initialized { return }
     m.uploaded_stamp = m.geometry_stamp
+    m.mesh_version = geometry.mesh_version(m.mesh)
 
     // A shader written as GLSL text by the program (core.shader_new) has no
     // SPIR-V: this backend compiles nothing at run time, and the model
@@ -4965,6 +4966,14 @@ apply_normal_map(r: *VKRenderer, material: *Material) {
     vkdesc.set_int(vkscene.OFF_HASNORMALMAP, has_normal)
 }
 
+// Whether `m`'s buffers are to be decided anew: what it is drawn from is
+// another thing, or it was added with an empty mesh, as a group is, and its
+// mesh has something in it since -- a liquid before it is poured (#2021).
+to_take_up(m: *Model) -> bool {
+    if m.geometry_stamp != m.uploaded_stamp { return true }
+    return m.vbo == 0 && !m.is_instanced && core.mesh_vertex_count(m.mesh) > 0 && m.mesh_version != geometry.mesh_version(m.mesh)
+}
+
 // The models whose geometry changed since they were uploaded
 // (core.model_geometry_changed), taken out and added back: a model's buffers
 // are decided when it is added. One compare a model when nothing changed.
@@ -4974,7 +4983,7 @@ reupload_changed(r: *VKRenderer) {
     i = 0
     while i < list.size(r.models) {
         m = list.get_raw(r.models, i) as *Model
-        if m.geometry_stamp != m.uploaded_stamp { stale = stale + 1 }
+        if to_take_up(m) { stale = stale + 1 }
         i = i + 1
     }
     if stale == 0 { return }
@@ -4982,7 +4991,7 @@ reupload_changed(r: *VKRenderer) {
     i = 0
     while i < list.size(r.models) {
         m = list.get_raw(r.models, i) as *Model
-        if m.geometry_stamp != m.uploaded_stamp { list.add_raw(changed, m as ptr) }
+        if to_take_up(m) { list.add_raw(changed, m as ptr) }
         i = i + 1
     }
     // The meshes let go of are kept until every model has its own: one that
@@ -5288,12 +5297,15 @@ apply_shading(r: *VKRenderer, m: *Model, program: int) {
 // once and shared by everything built from it, so the old handle is let go and
 // the new shape uploaded on its own: writing over the shared one would reshape
 // every other model drawing what this one used to be. One that is edited again
-// has its own to write over (vkmesh.mesh_rewrite, #2018).
+// has its own to write over (vkmesh.mesh_rewrite, #2018). Several models may
+// draw one mesh (core.model_share_mesh), so each asks by the number of the
+// mesh it took: the first of them ended the mesh's being dirty, and the rest
+// went on drawing its old shape (#2024).
 refresh_geometry(m: *Model) {
     if m.ray_mesh != null && geometry.mesh_dirty(m.ray_mesh) == 1 && vkrays.query() {
-        if m.ray_vbo != 0 && m.ray_bones == 0 && geometry.mesh_form_held(m.ray_mesh) {
+        if m.ray_vbo != 0 && m.ray_bones == 0 && geometry.mesh_form_held(m.ray_mesh, vkmesh.mesh_held_version(m.ray_vbo)) {
             // The triangles upload_ray_mesh found whole.
-            m.ray_vbo = vkmesh.mesh_rewrite(m.ray_vbo, m.ray_mesh)
+            m.ray_vbo = vkmesh.mesh_rewrite(m.ray_vbo, m.ray_mesh, false)
             geometry.mesh_clear_dirty(m.ray_mesh)
         } else {
             if m.ray_vbo != 0 {
@@ -5306,22 +5318,26 @@ refresh_geometry(m: *Model) {
     // A shadow mesh edited after the model was added -- dented with it
     // (ae3d.dent) -- is its own from then on.
     if m.shadow_vbo != 0 && geometry.mesh_dirty(m.shadow_mesh) == 1 {
-        m.shadow_vbo = vkmesh.mesh_rewrite(m.shadow_vbo, m.shadow_mesh)
+        m.shadow_vbo = vkmesh.mesh_rewrite(m.shadow_vbo, m.shadow_mesh, false)
         geometry.mesh_clear_dirty(m.shadow_mesh)
+        m.shape_stamp = m.shape_stamp + 1
     }
-    if m.vbo == 0 || geometry.mesh_dirty(m.mesh) != 1 { return }
+    version = geometry.mesh_version(m.mesh)
+    if m.vbo == 0 || m.mesh_version == version { return }
 
     // A mesh that is edited is drawn whole from then on: its graph would be
     // built again at every edit.
     release_cut(m)
     if m.morph == null && !core.mesh_is_skinned(m.mesh) {
-        m.vbo = vkmesh.mesh_rewrite(m.vbo, m.mesh)
+        m.vbo = vkmesh.mesh_rewrite(m.vbo, m.mesh, core.model_mesh_users(m) > 1)
     } else {
         // What a morph or a skeleton poses is read from buffers their own
         // records name.
         vkmesh.mesh_free(m.vbo)
         m.vbo = mesh_upload_for(m)
     }
+    m.mesh_version = version
+    m.shape_stamp = m.shape_stamp + 1
     m.vertices_moved = geometry.mesh_held(m.mesh)
     core.model_recalculate_bounds(m)
 }
@@ -5329,6 +5345,7 @@ refresh_geometry(m: *Model) {
 // The mesh `m` was given is on the device as it is now, and no vertex of it
 // has moved since.
 mesh_taken(m: *Model) {
+    m.mesh_version = geometry.mesh_version(m.mesh)
     if geometry.mesh_held(m.mesh) { geometry.mesh_last_free(m.mesh) }
     m.vertices_moved = false
 }
@@ -5350,12 +5367,12 @@ stage_last_places(m: *Model) {
 
 // Model `m`'s mesh on the device. A model with morph targets (#910) is
 // morphed into its own vertex buffer, which no other model may share; a
-// skinned mesh is uploaded once for every model drawing it (#992,
-// core.model_share_mesh: a glTF file's, every figure of it), each skinned
-// by its own palette; any other mesh is shared by its bytes.
+// skinned mesh, or one the program writes, is uploaded once for every model
+// drawing it (#992, core.model_share_mesh: a glTF file's, every figure of
+// it), each skinned by its own palette; any other mesh is shared by its bytes.
 mesh_upload_for(m: *Model) -> int {
-    if m.morph == null && core.mesh_is_skinned(m.mesh) { return vkmesh.mesh_upload_shared(m.mesh) }
-    return vkmesh.mesh_upload_as(m.mesh, m.morph != null)
+    if m.morph != null { return vkmesh.mesh_upload_as(m.mesh, true) }
+    return vkmesh.mesh_upload_shared(m.mesh)
 }
 
 // What the rays' skinning keeps a figure's posed structure under: its

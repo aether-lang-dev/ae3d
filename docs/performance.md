@@ -789,11 +789,27 @@ position whose x is not a number makes a triangle inactive, and an update may
 not take one out or bring one back (03663, 03664): both are built from nothing.
 Source and destination may be one structure (03668), which is what in place is.
 
-Vertices or triangles added, a colour or a second UV set, a morph and a
-skeleton's figure go the old way, whole. So does a mesh made anew every frame,
-a liquid's surface (#2021). `vkmesh.writes()`, `vkrays.mesh_refits()` and
-`vkrays.mesh_builds()` count, `vkhost.allocations()` counts what the device is
-asked for, and `tests/test_written_mesh` holds them and the picture.
+A mesh **made anew** every frame, a liquid's surface or a sheet that tears
+(`geometry.mesh_clear`, then vertices and triangles pushed), has another size
+each time (#2021). While it fits the room its buffers have, its vertices, its
+second stream and its triangles go over what is there. Where it does not, it is
+uploaded with room for twice what it had, so a surface that grows asks for
+memory a handful of times in its life, and one that shrinks never. Its structure
+is built from nothing in the place it has, which the specification allows for
+any build of no more vertices and triangles than the sizes were asked for
+(`vkGetAccelerationStructureBuildSizesKHR`). It may be empty for a while, or
+from the start: it was drawn no more after that.
+
+Several models may draw **one mesh** (`core.model_share_mesh`), and an edit of
+it is all of theirs: written once, drawn by each (#2024). A renderer asks by
+the number a mesh has (`geometry.mesh_version`, another after any change),
+which every model keeps of what it took. On OpenGL each of the models still
+sends it to buffers of its own.
+
+A morph and a skeleton's figure go the old way, whole. `vkmesh.writes()`,
+`vkrays.mesh_refits()` and `vkrays.mesh_builds()` count, `vkhost.allocations()`
+counts what the device is asked for, and `tests/test_written_mesh` holds them
+and the picture.
 
 ### Still things cost a frame nothing to record
 
