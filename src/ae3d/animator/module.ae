@@ -68,7 +68,7 @@ exports (
     set_feet, feet, set_hands, hands, set_arms, arms_of, look_at, look_off, look_sight, look_cut, aim_at, aim_off, trunk_aim, set_body, body, evaluate, pose_now, pose_graph, pose_unheld, pose_shown, add_post, remove_post, hold, on_free, on_free_off, show, set_fixed, fixed,
     contact_weight, plant_weight, duty, takes_playing, running, stopping, stop_foot, RUN_DUTY, figure_object, update_now,
     event_count, event_name, fired,
-    take_over, set_every, update_every, set_independent_lod, graph_cost, cost_averaged, state_sample,
+    take_over, rest_unseen, resting, keep_posed, joints_once, joints_now, whole, REST_AFTER, set_every, update_every, set_independent_lod, graph_cost, cost_averaged, state_sample,
     blend_cadence, CADENCE_TAKES, CADENCE_HUMAN, CADENCE_WAY, transition_enter, walk_step, run_strides, rest_leg,
     on_pool, profile, profile_reset, profile_now, profile_add, profile_seconds, profile_name, PROF_SECTIONS, PROF_MOVER, PROF_STEER, PROF_CHARACTER, state_cycle, state_speed, hold_cadence, transition_rests, stop_seconds, footfall_seconds, stop_walk_seconds, cycle_time, cycle_phase,
     state_size, state_write, state_fits, state_read
@@ -372,6 +372,8 @@ struct Animator {
     framed: bool                   // frame_shown is this frame's
     worlds_now: ptr                // step_now in the rig's space (world): what the frame is drawn from
     worlds_before: ptr             // and step_before
+    worlds_now_due: bool           // each not worked out yet since its step
+    worlds_before_due: bool
     // Update-rate LOD (set_every): the graph evaluated one frame in `every`,
     // ahead of the frame, and the frames between drawn between its last two
     // evaluations.
@@ -401,6 +403,23 @@ struct Animator {
     users: ptr                     // list of *Held: what holds onto it, told as it is freed (on_free)
     orient: float                  // the gaits' orientation warp the feet are given, radians (orient_step)
     orient_off: bool               // the orientation warp switched off (orient_warp)
+    // Its joints written once a frame (joints_once, #2093).
+    once_on: bool                  // asked for
+    joints_due: bool               // they are not where the last step's pose has them
+    // Not posed while nothing shows it (rest_unseen, #2071).
+    rest_on: bool                  // asked for
+    rest_radius: float             // m, the ball about it that is looked for in the picture
+    resting: bool                  // its clocks go on, its joints stay as they were
+    unseen_t: float                // seconds since a frame last showed it
+    calm_t: float                  // seconds in one state with nothing easing, turning or asked of its pose
+    took: bool                     // this step's transitions have been taken (rest_step)
+    rest_place: Vec3               // where it stood as it began to rest
+    rest_turn: Quat                // and its rotation
+    rest_was: Vec3                 // where it stood the step before
+    rest_yaw: float
+    rest_going: Vec3               // m/s it goes at over the ground
+    rest_turning: float            // and rad/s it turns at
+    rest_for: float                // seconds it has rested
 }
 
 // A step after the graph, and what it steps with (add_post).
@@ -652,6 +671,7 @@ animator_free(a: *Animator) {
     }
     // Out of the engine's loop first: freed while the engine ran, the pose
     // phase went on calling it on freed memory (Siltreach, 2026-11-01).
+    if a.rest_on { engine.off_view(a.engine as *Engine, a as ptr) }
     if a.stepper != null {
         engine.remove_behaviour(a.engine as *Engine, a.stepper as *Behaviour)
         heap.free(a.stepper as *Behaviour)
@@ -1298,6 +1318,7 @@ play(a: *Animator, state: int, seconds: float) { play_at(a, state, 0.0, seconds)
 play_at(a: *Animator, state: int, at: float, seconds: float) {
     s = state_at(a, state)
     if s == null { return }
+    wake(a)
     // A warp's windows were of the take as it played (a state started again too).
     warp_off(a)
     // What it was offered to another writer goes with the change (offer).
@@ -3304,12 +3325,17 @@ const WEIGHT_SHIFT = 0.025          // metres
 const BREATH_STILL = 0.4            // metres a second: moving faster, no breath laid on
 const BREATH_TAU = 6.283185307179586
 
-apply_breath(a: *Animator, dt: float) {
+breathe(a: *Animator, dt: float) {
     if !a.breathing { return }
     a.breath_time = a.breath_time + dt
     pace = 1.0 + BREATH_DRIFT * core.sin_of(BREATH_TAU * a.breath_time / BREATH_DRIFT_SECONDS)
     a.breath_phase = a.breath_phase + dt * pace / BREATH_SECONDS
     while a.breath_phase >= 1.0 { a.breath_phase = a.breath_phase - 1.0 }
+}
+
+apply_breath(a: *Animator, dt: float) {
+    if !a.breathing { return }
+    breathe(a, dt)
     still = core.clampf(1.0 - a.ground_speed / BREATH_STILL, 0.0, 1.0)
     w = a.breath_weight * still
     a.breath_now = BREATH_PITCH * (0.5 - 0.5 * core.cos_of(BREATH_TAU * a.breath_phase)) * w
@@ -4196,6 +4222,14 @@ animator_pose(state: ptr, e: *Engine) {
         if !a.fixed { evaluate(a, engine.delta_time(e)) }
         return
     }
+    if a.rest_on {
+        a.unseen_t = a.unseen_t + engine.delta_time(e)
+        if engine.shows(e, rest_centre(a), a.rest_radius) {
+            a.unseen_t = 0.0
+            whole(a)
+        }
+        if a.resting { return }
+    }
     // Made since the frame's steps: its graph's pose at no time on (its
     // state's and its layers'), not its rest pose, and the graph left for
     // the next step to begin, as it begins on a fixed tick. Evaluated here
@@ -4216,6 +4250,13 @@ animator_pose(state: ptr, e: *Engine) {
         shown_between(a, alpha)
         a.framed = true
         profile_add(PROF_APPLY, shown_clock)
+    }
+    // Written here and not by the steps (joints_once): drawn where they are
+    // put, as anything moved after the steps is.
+    if a.joints_due {
+        once_clock = profile_now()
+        pose.apply(a.rig as *pose.Rig, pose_shown(a))
+        profile_add(PROF_APPLY, once_clock)
     }
     clock = profile_now()
     run_posts(a)
@@ -4265,6 +4306,7 @@ every_frame_now(a: *Animator) -> bool {
 // first by its root motion at a slower rate). False when nothing was drawn.
 evaluate_write(a: *Animator, drew: int, dt: float) -> bool {
     if drew == DREW_OUT {
+        if once_now(a) { return true }
         clock = profile_now()
         pose.apply(a.rig as *pose.Rig, a.out)
         profile_add(PROF_APPLY, clock)
@@ -4316,6 +4358,7 @@ lod_interval(a: *Animator, dt: float) -> int {
 // (evaluate_write).
 evaluate_graph_now(a: *Animator, dt: float) -> int {
     a.showing = false
+    if a.rest_on && rest_step(a, dt) { return DREW_NONE }
     // Every frame, as by default: the graph carried on by the frame and its
     // pose drawn.
     if every_frame_now(a) {
@@ -4406,7 +4449,7 @@ draw_between(a: *Animator) {
     if a.span > 0.0 { u = 1.0 - a.ahead / a.span }
     pose.blend(r, a.before, a.out, u, a.shown)
     a.showing = true
-    pose.apply(r, a.shown)
+    if !once_now(a) { pose.apply(r, a.shown) }
     profile_add(PROF_APPLY, clock)
 }
 
@@ -4566,7 +4609,8 @@ evaluate_graph(a: *Animator, dt: float, frame: float, spread: bool) -> bool {
     clock = profile_now()
     apply_bindings(a)
     state_was = a.current
-    if a.evaluated { take_transitions(a) }
+    if a.evaluated && !a.took { take_transitions(a) }
+    a.took = false
     s = state_at(a, a.current)
     if s == null { return false }
     over_step(a, dt)
@@ -4640,6 +4684,23 @@ evaluate_graph(a: *Animator, dt: float, frame: float, spread: bool) -> bool {
     // 2.5 cm in a frame at the most eased out of the graph's).
     pose.copy(r, a.graph_out, a.graph_before)
     pose.copy(r, a.out, a.graph_out)
+    solve_graph(a, s, dt, dt, frame, spread, moved, clock)
+    if a.rest_on {
+        a.calm_t = a.calm_t + dt
+        if a.current != state_was || !rest_quiet(a) { a.calm_t = 0.0 }
+    }
+    if dt > 0.0 { a.dt_before = dt }
+    a.evaluated = true
+    return true
+}
+
+// What goes on after the graph's own pose (`out`): the layers, the aims, the
+// lift, the root motion `moved`, the feet, the look, the arms and the hands,
+// their clocks `dt` seconds on. What eases onto its goal does so over `ease`
+// seconds, the same but for a figure made whole at once (whole).
+solve_graph(a: *Animator, s: *State, dt: float, ease: float, frame: float, spread: bool, moved: Vec3, began: long, feet_dt: float = 0.0 - 1.0) {
+    r = a.rig as *pose.Rig
+    clock = began
     apply_layers(a, dt)
     apply_breath(a, dt)
     apply_favour(a, dt)
@@ -4724,7 +4785,9 @@ evaluate_graph(a: *Animator, dt: float, frame: float, spread: bool) -> bool {
         footfalls(a, r)
         ikrig.feet_set_carried(a.feet as *Feet, a.warp_carried)
         feet_to_take(a, s, standing)
-        ikrig.feet_solve(a.feet as *Feet, r, a.out, a.worlds, drawn_down[0], drawn_down[1], drawn_plant[0], drawn_plant[1], dt)
+        feet_over = ease
+        if feet_dt >= 0.0 { feet_over = feet_dt }
+        ikrig.feet_solve(a.feet as *Feet, r, a.out, a.worlds, drawn_down[0], drawn_down[1], drawn_plant[0], drawn_plant[1], feet_over)
         if share < 1.0 {
             ikrig.feet_set_weight(a.feet as *Feet, weight)
             ikrig.feet_set_ease(a.feet as *Feet, 1.0)
@@ -4735,7 +4798,7 @@ evaluate_graph(a: *Animator, dt: float, frame: float, spread: bool) -> bool {
         // A load's lean first: the aim turns the trunk after it, so what is
         // aimed is not pitched off by it.
         if a.hands != null && ikrig.aim_weight(a.aim as *ikrig.Aim) > 0.0 { ikrig.hands_lean(a.hands as *Hands, r, a.out, a.worlds) }
-        ikrig.aim_solve(a.aim as *ikrig.Aim, r, a.out, a.worlds, dt)
+        ikrig.aim_solve(a.aim as *ikrig.Aim, r, a.out, a.worlds, ease)
     }
     clock = graph_span(a, PROF_REST, clock)
     // The look before the body's reach and the hands: it turns the upper
@@ -4751,7 +4814,7 @@ evaluate_graph(a: *Animator, dt: float, frame: float, spread: bool) -> bool {
             face.saccades_step(a.saccades as *Saccades, dt)
             ikrig.look_eye_offsets(a.look as *Look, face.saccade_yaw(a.saccades as *Saccades), face.saccade_pitch(a.saccades as *Saccades))
         }
-        ikrig.look_solve(a.look as *Look, r, a.out, a.worlds, dt)
+        ikrig.look_solve(a.look as *Look, r, a.out, a.worlds, ease)
         // The free hands carried with the head, before any hold takes one.
         ikrig.hands_carry(a.look as *Look, a.hands as *Hands, r, a.out, a.worlds)
     }
@@ -4782,13 +4845,13 @@ evaluate_graph(a: *Animator, dt: float, frame: float, spread: bool) -> bool {
         if shaping(a) || now_state != null && now_state.kind == STATE_POSE { from_takes = 0.0 }
         arms.arms_set_stand(a.arms as *Arms, stand_share, from_takes, upright)
         arms.arms_set_clear(a.arms as *Arms, a.every < ARMS_CLEAR_EVERY)
-        arms.arms_solve(a.arms as *Arms, a.out, a.worlds, a.ground_speed, dt)
+        arms.arms_solve(a.arms as *Arms, a.out, a.worlds, a.ground_speed, ease, ease == REST_SETTLE)
     }
     if a.body != null { ikrig.body_solve(a.body as *Body, r, a.out, a.worlds) }
     if a.hands != null {
         if a.unheld == null { a.unheld = pose.new(r) }
         pose.copy(r, a.out, a.unheld)
-        ikrig.hands_solve(a.hands as *Hands, r, a.out, a.worlds, dt)
+        ikrig.hands_solve(a.hands as *Hands, r, a.out, a.worlds, ease)
     }
     // A hand a warp put on a point, kept there while the body goes over it.
     pins_solve(a, s, dt)
@@ -4797,9 +4860,310 @@ evaluate_graph(a: *Animator, dt: float, frame: float, spread: bool) -> bool {
     // evaluations at a slower rate (`spread`): each tail on its pose.
     if a.springs != null { springs.solve(a.springs as *Springs, a.out, dt, !spread) }
     graph_span(a, PROF_REST, clock)
-    if dt > 0.0 { a.dt_before = dt }
-    a.evaluated = true
+}
+
+// --- not posed while nothing shows it (#2071) -------------------------------------------------
+//
+// Unity's animators cull by it (AnimatorCullingMode, its transforms and IK
+// left alone and its states going on) and Unreal's tick by it
+// (VisibilityBasedAnimTickOption). A figure that no view of the frame shows,
+// nor its shadow (engine.shows), and that has been calm, has its clocks go
+// on -- its states, transitions, events, layers' times, breath and root
+// motion -- and no pose sampled, solved or written. What its pose decides is
+// never decided on an old one: it is calm only after REST_AFTER seconds in
+// one state with nothing easing, no step or turn of its feet and no hand
+// coming onto a hold; a transition, or any of those asked of it, has it
+// posed again from the graph's own pose at its time. The frame that shows
+// it again draws it whole, its feet on the ground, its hands on what they
+// hold and its eyes on what it looks at, with nothing left to ease (whole).
+
+// Seconds unseen and calm before a figure rests: past what a camera shaking
+// at the figure's edge shows and leaves, and past a stop's last step.
+const REST_AFTER = 0.5
+// Seconds a figure made whole at once is given to ease onto its goals: at
+// their springs' speeds (ikrig.SETTLE) nothing of any is left.
+const REST_SETTLE = 4.0
+// Steps a figure that has gone on is taken through as it is made whole: with
+// none a walker cut to had a joint 36 to 105 mm from where it swings, with 3 it
+// is 20 to 25, with 8 12 to 19 for more than twice the work.
+const REST_LEAD = 3
+
+// Figure `a` not posed while nothing shows it (on), or always (off, as
+// made). `radius`: metres about a point as high over its feet as half that,
+// a ball that holds all of it and what it carries. What reads its pose has it
+// posed (pose_now and the rest); what reads its joints asks `whole` first.
+rest_unseen(a: *Animator, on: bool, radius: float = 2.0) {
+    if a == null { return }
+    if !on { whole(a) }
+    a.rest_radius = radius
+    if a.rest_on == on { return }
+    a.rest_on = on
+    if on { engine.on_view(a.engine as *Engine, rest_view, a as ptr) } else { engine.off_view(a.engine as *Engine, a as ptr) }
+    a.unseen_t = 0.0
+    a.calm_t = 0.0
+    a.took = false
+}
+
+// --- its joints once a frame (#2093) --------------------------------------------------------
+//
+// Figure `a`'s joints written once a frame, in the pose phase, with the pose
+// the frame shows (on), or by every fixed step (off, as made), as Unity and
+// Unreal write a figure's whatever the physics' steps. Drawn alike. Written by
+// the steps, each joint is moved, recorded and put between its last two steps
+// for the drawing, in every one of them, the pose the frame shows being known
+// already: with six steps a frame that is most of what a figure costs beside
+// its graph.
+//
+// In a step its joints' models are then where the last frame drew them.
+// pose_shown and pose_now give the step's own pose; what reads the models
+// themselves within a step (an object hung on a hand whose place a script
+// asks there) calls joints_now first. A figure with a step after its graph
+// (add_post: a physical animation's bodies) or posed before the physics
+// (set_fixed) has them written by each step all the same.
+joints_once(a: *Animator, on: bool) {
+    if a == null || a.once_on == on { return }
+    if !on { joints_now(a) }
+    a.once_on = on
+}
+
+// The joints put where the last step's pose has them, if they are not there
+// (joints_once).
+joints_now(a: *Animator) {
+    if a == null || !a.joints_due || a.steps_drawn == 0 { return }
+    pose.apply(a.rig as *pose.Rig, a.step_now)
+}
+
+// Whether the step under way leaves the joints to the pose phase.
+once_now(a: *Animator) -> bool {
+    a.joints_due = a.once_on && a.stepping && !a.fixed && list.size(a.posts) == 0
+    return a.joints_due
+}
+
+// Whether `a` is not posed now, its joints as they were when it began to rest.
+resting(a: *Animator) -> bool { return a != null && a.resting }
+
+// Posed for the next REST_AFTER seconds though nothing shows it: each step
+// something is decided by its pose (ae3d.character's arrivals and turns).
+keep_posed(a: *Animator) { if a != null { a.calm_t = 0.0 } }
+
+// Whether nothing of the figure is under way that its pose decides, or that
+// eases from one pose to another.
+rest_quiet(a: *Animator) -> bool {
+    s = state_at(a, a.current)
+    if s == null || s.kind == STATE_MATCH { return false }
+    if a.blend_t < a.blend_time || a.blend_t < a.upper_time || a.fade_from >= 0 || a.ease_due > 0.0 { return false }
+    if shaping(a) || a.offered >= 0 || a.lift_t < a.lift_time || a.fell > 0.0 { return false }
+    // A stop on its gait's loop brings its feet to its stand's (hold_cadence).
+    if a.held != null || a.rest_stand >= 0 { return false }
+    if list.size(a.posts) > 0 || list.size(a.warps) > 0 || pin_share(a, 0) > 0.0 || pin_share(a, 1) > 0.0 { return false }
+    i = 0
+    while i < list.size(a.layers) {
+        l = list.get_raw(a.layers, i) as *Layer
+        if l.weight != l.goal { return false }
+        if l.weight > 0.0 && !l.loop && l.time < clips.duration(l.take as *Take) { return false }
+        i = i + 1
+    }
+    if a.feet != null && !ikrig.feet_quiet(a.feet as *Feet) { return false }
+    return a.hands == null || ikrig.hands_settled(a.hands as *Hands)
+}
+
+// A step of a figure nothing shows: its clocks alone. False where it is posed
+// this step, from the graph's own pose at its time if it had rested.
+rest_step(a: *Animator, dt: float) -> bool {
+    if !a.evaluated || a.unseen_t < REST_AFTER || a.calm_t < REST_AFTER || a.ahead > 0.0 || dt <= 0.0 || !rest_quiet(a) {
+        wake(a)
+        return false
+    }
+    if !a.resting {
+        a.resting = true
+        o = a.object as *GameObject
+        a.rest_place = behaviour.object_position(o)
+        a.rest_turn = behaviour.object_rotation(o)
+        a.rest_was = a.rest_place
+        a.rest_for = 0.0
+        a.rest_yaw = yaw_of(a.rest_turn)
+        a.rest_going, a.rest_turning = ikrig.feet_going(a.feet as *Feet)
+        a.ahead = 0.0
+        a.span = 0.0
+    } else {
+        o = a.object as *GameObject
+        here = behaviour.object_position(o)
+        yaw = yaw_of(behaviour.object_rotation(o))
+        a.rest_going = core.v3_mul(core.v3_sub(here, a.rest_was), 1.0 / dt)
+        a.rest_turning = wrap_turn(yaw - a.rest_yaw) / dt
+        a.rest_was = here
+        a.rest_yaw = yaw
+    }
+    a.rest_for = a.rest_for + dt
+    apply_bindings(a)
+    was = a.current
+    take_transitions(a)
+    a.took = true
+    s = state_at(a, a.current)
+    // Into another state (play_at has woken it), or its parameters jumped.
+    if !a.resting || s == null || a.current != was || a.ease_due > 0.0 {
+        wake(a)
+        return false
+    }
+    a.took = false
+    over_step(a, dt)
+    events_clear(a)
+    from = s.time
+    moved = advance(a, s, dt)
+    pass_state(a, s, from)
+    i = 0
+    while i < list.size(a.layers) {
+        l = list.get_raw(a.layers, i) as *Layer
+        before = l.time
+        l.time = l.time + dt * l.rate
+        t = l.take as *Take
+        if !l.loop && l.time > clips.duration(t) { l.time = clips.duration(t) }
+        if l.weight > 0.0 && (l.loop || l.time >= before) { pass_events(a, t, before, l.time, l.loop, false) }
+        i = i + 1
+    }
+    breathe(a, dt)
+    a.cycle_drawn = cycle_share(a)
+    side = 0
+    while side < 2 {
+        a.down_drawn[side] = contact_weight(a, side)
+        a.plant_drawn[side] = plant_weight(a, side)
+        side = side + 1
+    }
+    if a.root_motion { move_object(a, moved, 0.0, dt) } else { a.moved = core.vec3(0.0, 0.0, 0.0) }
+    a.dt_before = dt
     return true
+}
+
+// A resting figure's graph's own pose taken up at its state's time, and the
+// one a step before it, for whatever goes on from them; nothing of it solved.
+wake(a: *Animator) {
+    if !a.resting { return }
+    a.resting = false
+    a.calm_t = 0.0
+    a.ahead = 0.0
+    a.span = 0.0
+    a.lod_known = false
+    a.steps_drawn = 0
+    r = a.rig as *pose.Rig
+    s = state_at(a, a.current)
+    if s == null { return }
+    sample_state(a, s, a.graph_out)
+    at = s.time - a.dt_before * state_clock_rate(s)
+    if s.kind == STATE_BLEND || s.kind == STATE_BLEND2 { at = at - floor_of(at) } else if at < 0.0 { at = 0.0 }
+    state_sample(a, a.current, at, a.graph_before)
+    pose.copy(r, a.graph_out, a.out)
+    pose.copy(r, a.graph_before, a.before)
+    springs.reset(a.springs as *Springs)
+    // Its feet let go of where they stood, unless they stand there still.
+    if a.feet != null { ikrig.feet_went_on(a.feet as *Feet, gone_from(a), a.rest_going, a.rest_turning) }
+}
+
+// Whether the figure is off where it began to rest, by what a held foot shows.
+gone_from(a: *Animator) -> bool {
+    o = a.object as *GameObject
+    if core.v3_len(core.v3_sub(behaviour.object_position(o), a.rest_place)) > 0.001 { return true }
+    q = behaviour.object_rotation(o)
+    return core.abs_of(wrap_turn(yaw_of(q) - yaw_of(a.rest_turn))) > 0.002
+}
+
+// The figure posed now if it rests, all of it where a figure posed at every
+// step has it: a frame shows it, or its joints are to be read.
+whole(a: *Animator) {
+    if a == null || !a.resting { return }
+    wake(a)
+    s = state_at(a, a.current)
+    if s == null { return }
+    r = a.rig as *pose.Rig
+    lead = 0
+    if a.feet != null && gone_from(a) && a.dt_before > 0.0 { lead = REST_LEAD }
+    if lead == 0 {
+        solve_graph(a, s, 0.0, REST_SETTLE, 0.0, false, core.vec3(0.0, 0.0, 0.0), profile_now())
+    } else {
+        // Gone on since: its last steps taken again, each where it was then.
+        // A foot's lock, its peel and its way through the air come of the
+        // step before, and solved for this one alone a foot leaving the
+        // ground was held on it as it came into the picture, 12 cm behind
+        // its clip two frames on.
+        o = a.object as *GameObject
+        here = behaviour.object_position(o)
+        turned = behaviour.object_rotation(o)
+        clock = s.time
+        dt = a.dt_before
+        arms_gone_on(a, s, clock - (lead as float) * dt * state_clock_rate(s), a.rest_for - (lead as float) * dt)
+        ease = REST_SETTLE
+        k = lead
+        while k >= 0 {
+            back = (k as float) * dt
+            if k > 0 {
+                at = clock - back * state_clock_rate(s)
+                if s.kind == STATE_BLEND || s.kind == STATE_BLEND2 { at = at - floor_of(at) } else if at < 0.0 { at = 0.0 }
+                s.time = at
+                behaviour.object_set_position(o, core.v3_sub(here, core.v3_mul(a.rest_going, back)))
+                behaviour.object_set_rotation(o, core.quat_normalize(core.quat_mul(core.quat_rotate(0.0 - a.rest_turning * back, core.vec3(0.0, 1.0, 0.0)), turned)))
+            } else {
+                s.time = clock
+                behaviour.object_set_position(o, here)
+                behaviour.object_set_rotation(o, turned)
+            }
+            pose.copy(r, a.out, a.before)
+            sample_state(a, s, a.out)
+            if k == lead { ikrig.feet_went_on(a.feet as *Feet, true, a.rest_going, a.rest_turning) }
+            solve_graph(a, s, 0.0, ease, 0.0, false, core.vec3(0.0, 0.0, 0.0), profile_now(), dt)
+            ease = dt
+            k = k - 1
+        }
+    }
+    pose.apply(r, a.out)
+    a.joints_due = false
+    pose.copy(r, a.out, a.step_now)
+    pose.world(r, a.step_now, a.worlds_now)
+    a.worlds_now_due = false
+    a.steps_drawn = 1
+    a.showing = false
+    a.framed = false
+}
+
+// What the arms' swing is read by, brought on over the stride a resting figure
+// has gone round (arms.arms_went_on) in `seconds`, up to `clock` on its
+// state's; the steps taken again after it are the solver's own.
+const REST_STRIDE = 16
+arms_gone_on(a: *Animator, s: *State, clock: float, seconds: float) {
+    if a.arms == null || seconds <= 0.0 || (s.kind != STATE_BLEND && s.kind != STATE_BLEND2) { return }
+    rate = state_clock_rate(s)
+    if rate <= 0.0 { return }
+    r = a.rig as *pose.Rig
+    left = (calloc(REST_STRIDE * 2, 8) as float[])[0..REST_STRIDE * 2]
+    now = s.time
+    i = 0
+    while i < REST_STRIDE {
+        at = clock - ((REST_STRIDE - 1 - i) as float) / (REST_STRIDE as float)
+        s.time = at - floor_of(at)
+        sample_state(a, s, a.work)
+        pose.world(r, a.work, a.worlds)
+        left[i] = arms.arms_ahead(a.arms as *Arms, a.worlds, 0)
+        left[REST_STRIDE + i] = arms.arms_ahead(a.arms as *Arms, a.worlds, 1)
+        i = i + 1
+    }
+    s.time = now
+    arms.arms_went_on(a.arms as *Arms, 0, left, REST_STRIDE, 1.0 / rate, seconds)
+    arms.arms_went_on(a.arms as *Arms, 1, left[REST_STRIDE..REST_STRIDE * 2], REST_STRIDE, 1.0 / rate, seconds)
+    free(left as ptr)
+}
+
+// The middle of the ball a figure is looked for by.
+rest_centre(a: *Animator) -> Vec3 {
+    at = behaviour.object_position(a.object as *GameObject)
+    return core.vec3(at.x, at.y + a.rest_radius * 0.5, at.z)
+}
+
+// Before a view is drawn there and then (engine.on_view): a resting
+// figure and is in it is made whole for it.
+rest_view(state: ptr, e: *Engine, cam: *Camera) {
+    a = state as *Animator
+    if engine.shows(e, rest_centre(a), a.rest_radius, cam) {
+        a.unseen_t = 0.0
+        whole(a)
+    }
 }
 
 update_now(a: *Animator, dt: float) { evaluate(a, dt) }
@@ -4851,6 +5215,8 @@ orient_of(a: *Animator) -> float { return a.orient }
 // resume, and keeps reading what the other writer draws.
 pause(a: *Animator) {
     if a == null || a.paused { return }
+    whole(a)
+    joints_now(a)
     warp_off(a)
     // Whoever has the figure now has its hands too.
     pin_off(a, 0)
@@ -4908,6 +5274,8 @@ read_drawn(a: *Animator) {
 // from the crowd's last at the speed the crowd's was moving.
 take_over(a: *Animator, now: ptr, before: ptr, dt: float, state: int, at: float, seconds: float) {
     if a == null || now == null || before == null { return }
+    a.resting = false
+    a.calm_t = 0.0
     r = a.rig as *pose.Rig
     pose.copy(r, now, a.out)
     pose.copy(r, before, a.before)
@@ -5002,10 +5370,11 @@ const PROF_LOOK = 5                // the look and the eyes
 const PROF_REST = 6                // face, body reach, hands, aim's IK
 const PROF_APPLY = 7               // the pose written to the joints, or drawn between two
 const PROF_POSTS = 8               // the steps after the graph
-const PROF_MOVER = 9               // ae3d.character: the mover's step
-const PROF_STEER = 10              // ae3d.character: the steering round the others
-const PROF_CHARACTER = 11          // ae3d.character: the rest of its step (uses, acts, the look's point)
-const PROF_SECTIONS = 12
+const PROF_KEPT = 9                // the step's pose kept for the frame to draw from
+const PROF_MOVER = 10              // ae3d.character: the mover's step
+const PROF_STEER = 11              // ae3d.character: the steering round the others
+const PROF_CHARACTER = 12          // ae3d.character: the rest of its step (uses, acts, the look's point)
+const PROF_SECTIONS = 13
 
 var g_prof_on = false
 var g_prof: ptr = null             // long[PROF_SECTIONS]
@@ -5109,7 +5478,7 @@ profile_seconds(section: int) -> float {
 
 const PROF_NAMES[] = ["graph: states sampled and blended", "inertialization", "layers, aims, lift, root motion", "pose to rig space",
                       "feet (ikrig, ground rays)", "look and eyes", "face, body, hands, aim IK", "pose written or drawn between",
-                      "steps after the graph", "mover", "steering", "character's own step"]
+                      "steps after the graph", "pose kept for the frame", "mover", "steering", "character's own step"]
 
 profile_name(section: int) -> string {
     if section < 0 || section >= PROF_SECTIONS { return "" }
@@ -5719,6 +6088,7 @@ run_posts(a: *Animator) {
 // after the graph run in the pose phase, after the physics.
 set_fixed(a: *Animator, on: bool) {
     if a == null || a.fixed == on { return }
+    joints_now(a)
     a.fixed = on
     a.batched = false
     b = a.stepper as *Behaviour
@@ -5754,6 +6124,8 @@ animator_fixed(state: ptr, e: *Engine, step: float) {
         evaluate(a, step)
     }
     a.stepping = false
+    if a.resting { return }
+    clock = profile_now()
     r = a.rig as *pose.Rig
     kept = a.step_before
     a.step_before = a.step_now
@@ -5763,7 +6135,11 @@ animator_fixed(state: ptr, e: *Engine, step: float) {
     kept_worlds = a.worlds_before
     a.worlds_before = a.worlds_now
     a.worlds_now = kept_worlds
-    pose.world(r, a.step_now, a.worlds_now)
+    // Worked out where a frame is drawn from them (shown_between): of a
+    // frame's steps only the last two are (#2093).
+    a.worlds_before_due = a.worlds_now_due
+    a.worlds_now_due = true
+    profile_add(PROF_KEPT, clock)
 }
 
 // The pose drawn `alpha` of the way between the last two steps, into
@@ -5781,6 +6157,10 @@ shown_between(a: *Animator, alpha: float) {
         pose.blend(r, a.step_before, a.step_now, alpha, a.frame_shown)
         return
     }
+    if a.worlds_before_due { pose.world(r, a.step_before, a.worlds_before) }
+    if a.worlds_now_due { pose.world(r, a.step_now, a.worlds_now) }
+    a.worlds_before_due = false
+    a.worlds_now_due = false
     at0, q0, s0 = core.drawn_transform(base, 0.0)
     at1, q1, s1 = core.drawn_transform(base, 1.0)
     at, q, s = core.model_drawn_transform(base)
@@ -5940,13 +6320,19 @@ evaluate_step_block(start: int, end: int, worker: int, context: ptr) {
 }
 
 // The pose the graph drew this frame: what it goes on from next frame.
-pose_now(a: *Animator) -> ptr { return a.out }
+pose_now(a: *Animator) -> ptr {
+    whole(a)
+    return a.out
+}
 
 // The graph's own pose this frame, its states and blends as they play,
 // before the layers, aims, lift, feet and hands go on: what its takes have
 // the figure do. A two-handed item lines its handle up along it, the
 // blend's hands and not one take's (#959).
-pose_graph(a: *Animator) -> ptr { return a.graph_out }
+pose_graph(a: *Animator) -> ptr {
+    whole(a)
+    return a.graph_out
+}
 
 // The pose this frame as the hands' solve began: the graph's with its
 // layers, aims, lift, feet, look and body reach on, the hands not yet on
@@ -5955,6 +6341,7 @@ pose_graph(a: *Animator) -> ptr { return a.graph_out }
 // arms, and lined up along the graph's own pose (a seated take's hands on
 // its thighs) the second grip was 145 mm past where that hand could reach.
 pose_unheld(a: *Animator) -> ptr {
+    whole(a)
     if a.unheld != null { return a.unheld }
     return a.out
 }
@@ -5964,6 +6351,7 @@ pose_unheld(a: *Animator) -> ptr {
 // poses as the joints are drawn. What follows the figure as it is seen
 // reads it: a held item, a meter.
 pose_shown(a: *Animator) -> ptr {
+    whole(a)
     // In the pose phase and after it: a step reads the steps' own pose.
     if a.framed && core.interp_frame() >= 0.0 { return a.frame_shown }
     if a.showing { return a.shown }
@@ -5984,6 +6372,7 @@ add_post(a: *Animator, run: fn(ptr, *Animator), state: @keep ptr) {
     step.run = run
     step.state = state
     list.add_raw(a.posts, step as ptr)
+    joints_now(a)
 }
 
 // A use of what its owner shares with this animator (takes share_take
@@ -8295,6 +8684,7 @@ state_size(a: *Animator) -> int {
 // graph, takes and rig are its own, made the same way. Returns where it
 // ended.
 state_write(a: *Animator, out: float[], at: int) -> int {
+    whole(a)
     r = a.rig as *pose.Rig
     size = pose.size(r)
     n = at
@@ -8637,6 +9027,8 @@ state_read(a: *Animator, saved: float[], at: int, blend: float) -> int {
     // the steps' own (shown_between).
     pose.world(a.rig as *pose.Rig, a.step_now, a.worlds_now)
     pose.world(a.rig as *pose.Rig, a.step_before, a.worlds_before)
+    a.worlds_now_due = false
+    a.worlds_before_due = false
     a.ahead = saved[n + 32]
     a.span = saved[n + 33]
     a.lod_moved = core.vec3(saved[n + 34], saved[n + 35], saved[n + 36])

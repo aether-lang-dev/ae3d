@@ -67,6 +67,37 @@ A figure's motion at three levels, the same clip data at each:
 2. **The graph one step in 2, 4 or 8** (`animator.set_every`), each step drawn between its last two evaluations, for the ones further off. Their spring chains are off and their feet unlocked.
 3. **A crowd instance**: a position, a heading and a phase, posed on the GPU from a pose bank baked from the figure's own graph, so a crowd figure is the cheap level of the very motion the full figure plays, not a clip imported a second time.
 
+### Not posed while nothing shows it
+
+<!-- example: examples/docs/lod.ae#rest -->
+```aether
+character.rest_unseen(c, true)                     // its pose left alone while no picture shows it
+```
+
+As Unity's `Animator.cullingMode` and Unreal's `VisibilityBasedAnimTickOption`: a figure that no picture of the frame shows has its clocks go on (its states, transitions, events, layers, breath and root motion, and its mover) and no pose sampled, solved or written. Off as made; `animator.rest_unseen` is the same for a figure without a character. What counts as shown is `engine.shows(e, at, radius)`: the window's camera, the views drawn with the frame, the figure's shadow in either, by the sun, the moon or a lamp that casts, and 30 m round a camera while reflections are traced. `radius` (2 m) is a ball that holds the figure and what it carries.
+
+- **Where it is and when does not depend on who looks.** It walks as far, reaches a slot and comes onto its loop at the same step. What its pose decides, it is posed for, seen or not: an arrival, a slot's enter and exit, a start, a stop, a turn, a jump, a fall, a get-up, an act, an aim, a hand on its way to a hold. It rests after half a second with none of those.
+- **The first frame that shows it is whole**, at a cut too: its feet on the ground, its hands on what they hold and its eyes where they look, with nothing left to ease. The frame's cameras are read in the pose phase, after every update, so a cut made in a frame counts for that frame.
+- **A figure with a physical animation is always posed**: its ragdoll's bodies follow its pose, and they are what a shot or a car meets.
+- **What reads the pose gets one.** `animator.pose_now` poses it first. What reads its joints' models directly (an object hung on a hand by the game) calls `animator.whole(a)` before, or finds them where the figure began to rest.
+
+**Measured** (`tests/test_unseen_figures`, 60 steps a second, Windows): twenty standing figures cost 0.187 ms a frame posed and 0.061 at rest. Cut to at once, one that stands, waits or sits is where the posed one is to the last digit; one that walks has its worst joint 20 mm from it and one that has just set off 25 mm, closing over the strides after, because its feet and its arms' swing are built up over the steps before and it is taken through its last three again (`animator.REST_LEAD`). A hand on a hold is on its point.
+
+What the drawing needs of the fixed steps, each figure's joints in its own space for the last two of them, is worked out once a frame in the pose phase, and not for a figure at rest (#2093): in a frame of six steps it was worked out six times and four were thrown away. The profiler has it as `animator: pose kept for the frame`.
+
+### Joints written once a frame
+
+<!-- example: examples/docs/lod.ae#once -->
+```aether
+character.joints_once(c, true)                     // its joints written by the frame, not by every fixed step
+```
+
+A figure's graph goes on at the fixed step, and each step writes its joints, which the engine records and puts between the last two steps for the drawing. A game at 120 steps a second drawn at 20 frames does that six times for a picture. With `joints_once` (#2093) the pose phase writes the frame's own pose once, as Unity and Unreal do, whatever the physics' steps; it is drawn alike, and its graph, its feet and its mover go on at every step as before. Off as made.
+
+Within a step its joints' models are then where the last frame drew them. `animator.pose_shown` and `animator.pose_now` give the step's own pose; a script that reads the models themselves there calls `animator.joints_now(a)` first. A figure with a step after its graph (its physical animation, whose bodies follow the joints) is written by each step all the same.
+
+Twenty people walking at six steps a frame take 2.37 ms a frame with their joints written once, and 3.27 ms with every step writing them (`tests/test_joints_once.ae`, one core, 2026-12-29). Each joint is drawn within 0.000001 mm of where it is otherwise.
+
 ### The budget
 
 <!-- example: examples/docs/lod.ae#budget -->
