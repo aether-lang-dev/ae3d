@@ -230,7 +230,11 @@ both as it starts: a device with fewer than six is drawn as ever, without the
 denoiser's four pictures in its shaders, and is refused the denoiser in words.
 
 Low latency ([rendering.md](rendering.md#low-latency)) takes a restart to
-begin with too, then goes off, on and on with boost live.
+begin with too, then goes off, on and on with boost live. So does frame
+generation ([rendering.md](rendering.md#frame-generation)), which also needs a
+Vulkan present of Mailbox or Immediate: with FIFO the choice is kept and none
+are made. 2x is one frame made for each one drawn; a machine that makes fewer
+than was chosen makes as many as it can.
 
 Allowing a scene effect leaves its actual use up to the scene. Reset
 preserves the selected preset and clears the overrides in one update.
