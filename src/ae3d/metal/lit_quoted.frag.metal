@@ -137,63 +137,6 @@ static_assert(__builtin_offsetof(Eye, ray_reach) == 264, "Eye.ray_reach: std140"
 static_assert(__builtin_offsetof(Eye, ray_frame) == 268, "Eye.ray_frame: std140");
 static_assert(__builtin_offsetof(Eye, film) == 272, "Eye.film: std140");
 
-struct Draw {
-    float4x4 model;
-    float4x4 prev_model;
-    float4x4 light_space;
-    int instanced;
-    int instance_colour;
-    int points;
-    int billboard;
-    int flip_columns;
-    int flip_rows;
-    float lift;
-    int skinned;
-    int impostor;
-    int pick;
-    int vertex_colour;
-    int sway_mode;
-    float4 sway;
-    int meadow;
-    float streak_rest;
-    char ae_pad0[8];
-    float4 streak;
-    float4 meadow_field;
-    float4 meadow_heights;
-    float4 meadow_blade;
-    float4 meadow_lod;
-    float4 meadow_fade;
-    float4 meadow_root;
-    float4 meadow_tip;
-};
-static_assert(sizeof(Draw) == 400, "Draw: std140");
-static_assert(__builtin_offsetof(Draw, model) == 0, "Draw.model: std140");
-static_assert(__builtin_offsetof(Draw, prev_model) == 64, "Draw.prev_model: std140");
-static_assert(__builtin_offsetof(Draw, light_space) == 128, "Draw.light_space: std140");
-static_assert(__builtin_offsetof(Draw, instanced) == 192, "Draw.instanced: std140");
-static_assert(__builtin_offsetof(Draw, instance_colour) == 196, "Draw.instance_colour: std140");
-static_assert(__builtin_offsetof(Draw, points) == 200, "Draw.points: std140");
-static_assert(__builtin_offsetof(Draw, billboard) == 204, "Draw.billboard: std140");
-static_assert(__builtin_offsetof(Draw, flip_columns) == 208, "Draw.flip_columns: std140");
-static_assert(__builtin_offsetof(Draw, flip_rows) == 212, "Draw.flip_rows: std140");
-static_assert(__builtin_offsetof(Draw, lift) == 216, "Draw.lift: std140");
-static_assert(__builtin_offsetof(Draw, skinned) == 220, "Draw.skinned: std140");
-static_assert(__builtin_offsetof(Draw, impostor) == 224, "Draw.impostor: std140");
-static_assert(__builtin_offsetof(Draw, pick) == 228, "Draw.pick: std140");
-static_assert(__builtin_offsetof(Draw, vertex_colour) == 232, "Draw.vertex_colour: std140");
-static_assert(__builtin_offsetof(Draw, sway_mode) == 236, "Draw.sway_mode: std140");
-static_assert(__builtin_offsetof(Draw, sway) == 240, "Draw.sway: std140");
-static_assert(__builtin_offsetof(Draw, meadow) == 256, "Draw.meadow: std140");
-static_assert(__builtin_offsetof(Draw, streak_rest) == 260, "Draw.streak_rest: std140");
-static_assert(__builtin_offsetof(Draw, streak) == 272, "Draw.streak: std140");
-static_assert(__builtin_offsetof(Draw, meadow_field) == 288, "Draw.meadow_field: std140");
-static_assert(__builtin_offsetof(Draw, meadow_heights) == 304, "Draw.meadow_heights: std140");
-static_assert(__builtin_offsetof(Draw, meadow_blade) == 320, "Draw.meadow_blade: std140");
-static_assert(__builtin_offsetof(Draw, meadow_lod) == 336, "Draw.meadow_lod: std140");
-static_assert(__builtin_offsetof(Draw, meadow_fade) == 352, "Draw.meadow_fade: std140");
-static_assert(__builtin_offsetof(Draw, meadow_root) == 368, "Draw.meadow_root: std140");
-static_assert(__builtin_offsetof(Draw, meadow_tip) == 384, "Draw.meadow_tip: std140");
-
 struct DrawMaterial {
     packed_float3 diffuse;
     char ae_pad0[4];
@@ -298,6 +241,59 @@ static_assert(__builtin_offsetof(DrawMaterial, rain) == 300, "DrawMaterial.rain:
 static_assert(__builtin_offsetof(DrawMaterial, reflection_limit) == 304, "DrawMaterial.reflection_limit: std140");
 static_assert(__builtin_offsetof(DrawMaterial, grazing_loss) == 308, "DrawMaterial.grazing_loss: std140");
 
+struct WorldState {
+    WorldLight lights[16];
+    int light_count;
+    char ae_pad0[12];
+    packed_float3 shadow_direction;
+    float cloud_cover;
+    packed_float3 cloud_sun;
+    float time;
+    float wetness;
+    float normal_strength;
+    float occlusion_strength;
+    int gi_off;
+    int rays;
+    float sun_angle;
+    float ray_occlusion;
+    float ray_occlusion_strength;
+    float ray_lamp_radius;
+    int sun_rays;
+    char ae_pad1[8];
+    float4 wind;
+    float4 wind_clock;
+    float4 wind_drift;
+    float4 cloud_shadow;
+    float4 cloud_drift;
+    float4 dry[12];
+    int dry_count;
+    char ae_pad2[12];
+};
+static_assert(sizeof(WorldState) == 1664, "WorldState: std140");
+static_assert(__builtin_offsetof(WorldState, lights) == 0, "WorldState.lights: std140");
+static_assert(__builtin_offsetof(WorldState, light_count) == 1280, "WorldState.light_count: std140");
+static_assert(__builtin_offsetof(WorldState, shadow_direction) == 1296, "WorldState.shadow_direction: std140");
+static_assert(__builtin_offsetof(WorldState, cloud_cover) == 1308, "WorldState.cloud_cover: std140");
+static_assert(__builtin_offsetof(WorldState, cloud_sun) == 1312, "WorldState.cloud_sun: std140");
+static_assert(__builtin_offsetof(WorldState, time) == 1324, "WorldState.time: std140");
+static_assert(__builtin_offsetof(WorldState, wetness) == 1328, "WorldState.wetness: std140");
+static_assert(__builtin_offsetof(WorldState, normal_strength) == 1332, "WorldState.normal_strength: std140");
+static_assert(__builtin_offsetof(WorldState, occlusion_strength) == 1336, "WorldState.occlusion_strength: std140");
+static_assert(__builtin_offsetof(WorldState, gi_off) == 1340, "WorldState.gi_off: std140");
+static_assert(__builtin_offsetof(WorldState, rays) == 1344, "WorldState.rays: std140");
+static_assert(__builtin_offsetof(WorldState, sun_angle) == 1348, "WorldState.sun_angle: std140");
+static_assert(__builtin_offsetof(WorldState, ray_occlusion) == 1352, "WorldState.ray_occlusion: std140");
+static_assert(__builtin_offsetof(WorldState, ray_occlusion_strength) == 1356, "WorldState.ray_occlusion_strength: std140");
+static_assert(__builtin_offsetof(WorldState, ray_lamp_radius) == 1360, "WorldState.ray_lamp_radius: std140");
+static_assert(__builtin_offsetof(WorldState, sun_rays) == 1364, "WorldState.sun_rays: std140");
+static_assert(__builtin_offsetof(WorldState, wind) == 1376, "WorldState.wind: std140");
+static_assert(__builtin_offsetof(WorldState, wind_clock) == 1392, "WorldState.wind_clock: std140");
+static_assert(__builtin_offsetof(WorldState, wind_drift) == 1408, "WorldState.wind_drift: std140");
+static_assert(__builtin_offsetof(WorldState, cloud_shadow) == 1424, "WorldState.cloud_shadow: std140");
+static_assert(__builtin_offsetof(WorldState, cloud_drift) == 1440, "WorldState.cloud_drift: std140");
+static_assert(__builtin_offsetof(WorldState, dry) == 1456, "WorldState.dry: std140");
+static_assert(__builtin_offsetof(WorldState, dry_count) == 1648, "WorldState.dry_count: std140");
+
 struct ShadowCascades {
     int on;
     char ae_pad0[12];
@@ -369,59 +365,6 @@ static_assert(__builtin_offsetof(Surface, caustics_speed) == 100, "Surface.caust
 static_assert(__builtin_offsetof(Surface, caustics_water_level) == 104, "Surface.caustics_water_level: std140");
 static_assert(__builtin_offsetof(Surface, caustics_depth) == 108, "Surface.caustics_depth: std140");
 
-struct WorldState {
-    WorldLight lights[16];
-    int light_count;
-    char ae_pad0[12];
-    packed_float3 shadow_direction;
-    float cloud_cover;
-    packed_float3 cloud_sun;
-    float time;
-    float wetness;
-    float normal_strength;
-    float occlusion_strength;
-    int gi_off;
-    int rays;
-    float sun_angle;
-    float ray_occlusion;
-    float ray_occlusion_strength;
-    float ray_lamp_radius;
-    int sun_rays;
-    char ae_pad1[8];
-    float4 wind;
-    float4 wind_clock;
-    float4 wind_drift;
-    float4 cloud_shadow;
-    float4 cloud_drift;
-    float4 dry[12];
-    int dry_count;
-    char ae_pad2[12];
-};
-static_assert(sizeof(WorldState) == 1664, "WorldState: std140");
-static_assert(__builtin_offsetof(WorldState, lights) == 0, "WorldState.lights: std140");
-static_assert(__builtin_offsetof(WorldState, light_count) == 1280, "WorldState.light_count: std140");
-static_assert(__builtin_offsetof(WorldState, shadow_direction) == 1296, "WorldState.shadow_direction: std140");
-static_assert(__builtin_offsetof(WorldState, cloud_cover) == 1308, "WorldState.cloud_cover: std140");
-static_assert(__builtin_offsetof(WorldState, cloud_sun) == 1312, "WorldState.cloud_sun: std140");
-static_assert(__builtin_offsetof(WorldState, time) == 1324, "WorldState.time: std140");
-static_assert(__builtin_offsetof(WorldState, wetness) == 1328, "WorldState.wetness: std140");
-static_assert(__builtin_offsetof(WorldState, normal_strength) == 1332, "WorldState.normal_strength: std140");
-static_assert(__builtin_offsetof(WorldState, occlusion_strength) == 1336, "WorldState.occlusion_strength: std140");
-static_assert(__builtin_offsetof(WorldState, gi_off) == 1340, "WorldState.gi_off: std140");
-static_assert(__builtin_offsetof(WorldState, rays) == 1344, "WorldState.rays: std140");
-static_assert(__builtin_offsetof(WorldState, sun_angle) == 1348, "WorldState.sun_angle: std140");
-static_assert(__builtin_offsetof(WorldState, ray_occlusion) == 1352, "WorldState.ray_occlusion: std140");
-static_assert(__builtin_offsetof(WorldState, ray_occlusion_strength) == 1356, "WorldState.ray_occlusion_strength: std140");
-static_assert(__builtin_offsetof(WorldState, ray_lamp_radius) == 1360, "WorldState.ray_lamp_radius: std140");
-static_assert(__builtin_offsetof(WorldState, sun_rays) == 1364, "WorldState.sun_rays: std140");
-static_assert(__builtin_offsetof(WorldState, wind) == 1376, "WorldState.wind: std140");
-static_assert(__builtin_offsetof(WorldState, wind_clock) == 1392, "WorldState.wind_clock: std140");
-static_assert(__builtin_offsetof(WorldState, wind_drift) == 1408, "WorldState.wind_drift: std140");
-static_assert(__builtin_offsetof(WorldState, cloud_shadow) == 1424, "WorldState.cloud_shadow: std140");
-static_assert(__builtin_offsetof(WorldState, cloud_drift) == 1440, "WorldState.cloud_drift: std140");
-static_assert(__builtin_offsetof(WorldState, dry) == 1456, "WorldState.dry: std140");
-static_assert(__builtin_offsetof(WorldState, dry_count) == 1648, "WorldState.dry_count: std140");
-
 struct Grid {
     float4 dims;
     float4 depth;
@@ -460,6 +403,71 @@ static_assert(__builtin_offsetof(Weather, fog_radiance) == 16, "Weather.fog_radi
 static_assert(__builtin_offsetof(Weather, fog_intensity) == 28, "Weather.fog_intensity: std140");
 static_assert(__builtin_offsetof(Weather, fog_height) == 32, "Weather.fog_height: std140");
 
+struct Draw {
+    float4x4 model;
+    float4x4 prev_model;
+    float4x4 light_space;
+    int instanced;
+    int instance_colour;
+    int points;
+    int billboard;
+    int flip_columns;
+    int flip_rows;
+    float lift;
+    int skinned;
+    int impostor;
+    int pick;
+    int vertex_colour;
+    int sway_mode;
+    float4 sway;
+    int meadow;
+    float streak_rest;
+    int last_places;
+    char ae_pad0[4];
+    float4 streak;
+    float4 drift_low;
+    float4 drift_size;
+    float4 drift_way;
+    float4 meadow_field;
+    float4 meadow_heights;
+    float4 meadow_blade;
+    float4 meadow_lod;
+    float4 meadow_fade;
+    float4 meadow_root;
+    float4 meadow_tip;
+};
+static_assert(sizeof(Draw) == 448, "Draw: std140");
+static_assert(__builtin_offsetof(Draw, model) == 0, "Draw.model: std140");
+static_assert(__builtin_offsetof(Draw, prev_model) == 64, "Draw.prev_model: std140");
+static_assert(__builtin_offsetof(Draw, light_space) == 128, "Draw.light_space: std140");
+static_assert(__builtin_offsetof(Draw, instanced) == 192, "Draw.instanced: std140");
+static_assert(__builtin_offsetof(Draw, instance_colour) == 196, "Draw.instance_colour: std140");
+static_assert(__builtin_offsetof(Draw, points) == 200, "Draw.points: std140");
+static_assert(__builtin_offsetof(Draw, billboard) == 204, "Draw.billboard: std140");
+static_assert(__builtin_offsetof(Draw, flip_columns) == 208, "Draw.flip_columns: std140");
+static_assert(__builtin_offsetof(Draw, flip_rows) == 212, "Draw.flip_rows: std140");
+static_assert(__builtin_offsetof(Draw, lift) == 216, "Draw.lift: std140");
+static_assert(__builtin_offsetof(Draw, skinned) == 220, "Draw.skinned: std140");
+static_assert(__builtin_offsetof(Draw, impostor) == 224, "Draw.impostor: std140");
+static_assert(__builtin_offsetof(Draw, pick) == 228, "Draw.pick: std140");
+static_assert(__builtin_offsetof(Draw, vertex_colour) == 232, "Draw.vertex_colour: std140");
+static_assert(__builtin_offsetof(Draw, sway_mode) == 236, "Draw.sway_mode: std140");
+static_assert(__builtin_offsetof(Draw, sway) == 240, "Draw.sway: std140");
+static_assert(__builtin_offsetof(Draw, meadow) == 256, "Draw.meadow: std140");
+static_assert(__builtin_offsetof(Draw, streak_rest) == 260, "Draw.streak_rest: std140");
+static_assert(__builtin_offsetof(Draw, last_places) == 264, "Draw.last_places: std140");
+static_assert(__builtin_offsetof(Draw, streak) == 272, "Draw.streak: std140");
+static_assert(__builtin_offsetof(Draw, drift_low) == 288, "Draw.drift_low: std140");
+static_assert(__builtin_offsetof(Draw, drift_size) == 304, "Draw.drift_size: std140");
+static_assert(__builtin_offsetof(Draw, drift_way) == 320, "Draw.drift_way: std140");
+static_assert(__builtin_offsetof(Draw, meadow_field) == 336, "Draw.meadow_field: std140");
+static_assert(__builtin_offsetof(Draw, meadow_heights) == 352, "Draw.meadow_heights: std140");
+static_assert(__builtin_offsetof(Draw, meadow_blade) == 368, "Draw.meadow_blade: std140");
+static_assert(__builtin_offsetof(Draw, meadow_lod) == 384, "Draw.meadow_lod: std140");
+static_assert(__builtin_offsetof(Draw, meadow_fade) == 400, "Draw.meadow_fade: std140");
+static_assert(__builtin_offsetof(Draw, meadow_root) == 416, "Draw.meadow_root: std140");
+static_assert(__builtin_offsetof(Draw, meadow_tip) == 432, "Draw.meadow_tip: std140");
+
 struct Damage {
     int on;
     char ae_pad0[12];
@@ -482,8 +490,11 @@ struct Reflections {
     float4 at[8];
     float4 low[8];
     float4 high[8];
+    float4 air_low;
+    float4 air_cell;
+    float4 air_colour;
 };
-static_assert(sizeof(Reflections) == 400, "Reflections: std140");
+static_assert(sizeof(Reflections) == 448, "Reflections: std140");
 static_assert(__builtin_offsetof(Reflections, count) == 0, "Reflections.count: std140");
 static_assert(__builtin_offsetof(Reflections, reach) == 4, "Reflections.reach: std140");
 static_assert(__builtin_offsetof(Reflections, rough_limit) == 8, "Reflections.rough_limit: std140");
@@ -491,6 +502,9 @@ static_assert(__builtin_offsetof(Reflections, lamp_limit) == 12, "Reflections.la
 static_assert(__builtin_offsetof(Reflections, at) == 16, "Reflections.at: std140");
 static_assert(__builtin_offsetof(Reflections, low) == 144, "Reflections.low: std140");
 static_assert(__builtin_offsetof(Reflections, high) == 272, "Reflections.high: std140");
+static_assert(__builtin_offsetof(Reflections, air_low) == 400, "Reflections.air_low: std140");
+static_assert(__builtin_offsetof(Reflections, air_cell) == 416, "Reflections.air_cell: std140");
+static_assert(__builtin_offsetof(Reflections, air_colour) == 432, "Reflections.air_colour: std140");
 
 struct DrawBlock {
     Draw draw;
@@ -500,13 +514,13 @@ struct DrawBlock {
     Wounds wounds;
     Damage damage;
 };
-static_assert(sizeof(DrawBlock) == 2704, "DrawBlock: std140");
+static_assert(sizeof(DrawBlock) == 2752, "DrawBlock: std140");
 static_assert(__builtin_offsetof(DrawBlock, draw) == 0, "DrawBlock.draw: std140");
-static_assert(__builtin_offsetof(DrawBlock, material) == 400, "DrawBlock.material: std140");
-static_assert(__builtin_offsetof(DrawBlock, shading) == 720, "DrawBlock.shading: std140");
-static_assert(__builtin_offsetof(DrawBlock, cut) == 832, "DrawBlock.cut: std140");
-static_assert(__builtin_offsetof(DrawBlock, wounds) == 960, "DrawBlock.wounds: std140");
-static_assert(__builtin_offsetof(DrawBlock, damage) == 2592, "DrawBlock.damage: std140");
+static_assert(__builtin_offsetof(DrawBlock, material) == 448, "DrawBlock.material: std140");
+static_assert(__builtin_offsetof(DrawBlock, shading) == 768, "DrawBlock.shading: std140");
+static_assert(__builtin_offsetof(DrawBlock, cut) == 880, "DrawBlock.cut: std140");
+static_assert(__builtin_offsetof(DrawBlock, wounds) == 1008, "DrawBlock.wounds: std140");
+static_assert(__builtin_offsetof(DrawBlock, damage) == 2640, "DrawBlock.damage: std140");
 
 struct CameraBlock {
     Eye eye;
@@ -515,7 +529,7 @@ struct CameraBlock {
     char ae_pad0[96];
     Reflections reflections;
 };
-static_assert(sizeof(CameraBlock) == 1232, "CameraBlock: std140");
+static_assert(sizeof(CameraBlock) == 1280, "CameraBlock: std140");
 static_assert(__builtin_offsetof(CameraBlock, eye) == 0, "CameraBlock.eye: std140");
 static_assert(__builtin_offsetof(CameraBlock, cascades) == 288, "CameraBlock.cascades: std140");
 static_assert(__builtin_offsetof(CameraBlock, grid) == 608, "CameraBlock.grid: std140");
@@ -637,6 +651,14 @@ struct HookSurface {
     float4 data;
 };
 
+struct HookShadow {
+    float3 position;
+    float3 face;
+    float3 moved;
+    float3 normal;
+    float4 data;
+};
+
 struct ae_lit_in {
     float4 ae_frag_coord [[position]];
     float2 fragTexCoord [[user(locn0)]];
@@ -738,11 +760,135 @@ static float2 ae3d_shaders_lit_velocity(float4 now, float4 prev, float2 nudge) {
     return uv_now - uv_prev;
 }
 
-static float ae3d_shaders_lit_cascade_lit(int c, float3 surface, float3 to_light, float slope, constant ShadowCascades& cascades, float3 FragPos, texture2d<float> shadow_map, sampler ae_smp_shadow_map, constant Surface& shading) {
+static HookSurface ae3d_shaders_lit_surface_hook(HookSurface s) {
+    return s;
+}
+
+static bool ae3d_shaders_depth_camera_behind(float d, float surface, float tolerance) {
+    if ((0.0) == 0.0) {
+        return d < surface - tolerance;
+    }
+    return d > surface + tolerance;
+}
+
+static bool ae3d_shaders_depth_camera_sky(float d) {
+    if ((0.0) == 0.0) {
+        return d <= 0.0;
+    }
+    return d >= 0.99999;
+}
+
+static float4 ae3d_shaders_depth_camera_unproject(float2 uv, float depth, constant Eye& eye) {
+    return (eye.inv_view_projection * float4(float3(uv.x * 2.0 - 1.0, uv.y * 2.0 - 1.0, depth), 1.0));
+}
+
+static float3 ae3d_shaders_lit_surface_step(float2 at, float2 way, float d, float3 behind, constant Eye& eye, texture2d<float> scene_depth, sampler ae_smp_scene_depth) {
+    float side = 1.0;
+    float ahead = scene_depth.sample(ae_smp_scene_depth, ((at + way) / eye.screen_size)).x - d;
+    float slope = ahead;
+    float back = scene_depth.sample(ae_smp_scene_depth, ((at - way) / eye.screen_size)).x - d;
+    if (abs(back) < abs(slope)) {
+        side = 0.0 - 1.0;
+        slope = back;
+    }
+    float beyond = scene_depth.sample(ae_smp_scene_depth, ((at + way * (side * 2.0)) / eye.screen_size)).x - d;
+    if (abs(beyond - slope * 2.0) > abs(slope) * 0.5) {
+        side = 0.0 - side;
+        slope = ahead + back - slope;
+        beyond = scene_depth.sample(ae_smp_scene_depth, ((at + way * (side * 2.0)) / eye.screen_size)).x - d;
+        if (abs(beyond - slope * 2.0) > abs(slope) * 0.5) {
+            slope = 0.0;
+        }
+    }
+    float4 next = ae3d_shaders_depth_camera_unproject((at + way * side) / eye.screen_size, d + slope, eye);
+    return (next.xyz / next.w - behind) * side;
+}
+
+static float ae3d_shaders_lit_soft_fade(constant DrawMaterial& material, constant Eye& eye, texture2d<float> scene_depth, sampler ae_smp_scene_depth, float3 FragPos, float4 ae_frag_coord) {
+    if (material.soft <= 0.0 || eye.depth_on != 1) {
+        return 1.0;
+    }
+    float2 at = ae_frag_coord.xy;
+    float2 middle = at;
+    float d = scene_depth.sample(ae_smp_scene_depth, (at / eye.screen_size)).x;
+    float2 half_block = (float2(clamp(abs(dfdx(at.x)), 1.0, 4.0), clamp(abs(dfdy(at.y)), 1.0, 4.0)) - float2(1.0)) * 0.5;
+    if (half_block.x + half_block.y > 0.0) {
+        for (int i = 0; i < 4; i += 1) {
+            float2 corner = middle + half_block * float2(float((i & 1)) * 2.0 - 1.0, float((i >> 1)) * 2.0 - 1.0);
+            float depth = scene_depth.sample(ae_smp_scene_depth, (corner / eye.screen_size)).x;
+            if (i == 0 || ae3d_shaders_depth_camera_behind(depth, d, 0.0)) {
+                d = depth;
+                at = corner;
+            }
+        }
+    }
+    if (ae3d_shaders_depth_camera_sky(d)) {
+        return 1.0;
+    }
+    float4 world = ae3d_shaders_depth_camera_unproject(at / eye.screen_size, d, eye);
+    float3 behind = world.xyz / world.w;
+    float gap = distance(eye.position, behind) - distance(eye.position, FragPos);
+    if (gap < 0.0) {
+        for (int i = 0; i < 4; i += 1) {
+            float2 corner = middle + (half_block + float2(1.0)) * float2(float((i & 1)) * 2.0 - 1.0, float((i >> 1)) * 2.0 - 1.0);
+            float depth = scene_depth.sample(ae_smp_scene_depth, (corner / eye.screen_size)).x;
+            if (ae3d_shaders_depth_camera_behind(depth, d, 0.0)) {
+                d = depth;
+                at = corner;
+            }
+        }
+        if (ae3d_shaders_depth_camera_sky(d)) {
+            return 1.0;
+        }
+        world = ae3d_shaders_depth_camera_unproject(at / eye.screen_size, d, eye);
+        behind = world.xyz / world.w;
+        gap = distance(eye.position, behind) - distance(eye.position, FragPos);
+    }
+    if (gap >= material.soft * 8.0 && gap > 100.0) {
+        return 1.0;
+    }
+    float3 across = cross(ae3d_shaders_lit_surface_step(at, float2(1.0, 0.0), d, behind, eye, scene_depth, ae_smp_scene_depth), ae3d_shaders_lit_surface_step(at, float2(0.0, 1.0), d, behind, eye, scene_depth, ae_smp_scene_depth));
+    float size = dot(across, across);
+    if (size <= 0.0) {
+        return clamp(gap / material.soft, 0.0, 1.0);
+    }
+    float3 to_foot = across * (dot(behind - FragPos, across) / size);
+    float out_ = sqrt(dot(to_foot, to_foot));
+    if (out_ * 3.0 >= min(gap, material.soft)) {
+        return clamp(gap / material.soft, 0.0, 1.0);
+    }
+    float4 right = ae3d_shaders_depth_camera_unproject((at + float2(1.0, 0.0)) / eye.screen_size, d, eye);
+    float4 up = ae3d_shaders_depth_camera_unproject((at + float2(0.0, 1.0)) / eye.screen_size, d, eye);
+    float3 pixel_x = right.xyz / right.w - behind;
+    float3 pixel_y = up.xyz / up.w - behind;
+    float3 facing = cross(pixel_x, pixel_y);
+    float3 foot = FragPos + to_foot - eye.position;
+    float share = dot(foot, facing) / dot(behind - eye.position, facing);
+    if (share > 0.0) {
+        float3 off = foot / share - (behind - eye.position);
+        float2 there = at + float2(dot(off, pixel_x) / dot(pixel_x, pixel_x), dot(off, pixel_y) / dot(pixel_y, pixel_y));
+        if (there.x > 0.0 && there.y > 0.0 && there.x < eye.screen_size.x && there.y < eye.screen_size.y) {
+            there = floor(there) + float2(0.5);
+            d = scene_depth.sample(ae_smp_scene_depth, (there / eye.screen_size)).x;
+            if (ae3d_shaders_depth_camera_sky(d)) {
+                return clamp(gap / material.soft, 0.0, 1.0);
+            }
+            float4 seen = ae3d_shaders_depth_camera_unproject(there / eye.screen_size, d, eye);
+            float3 ray = seen.xyz / seen.w - eye.position;
+            share = dot(behind - eye.position, across) / dot(ray, across);
+            if (share < 1.0) {
+                out_ = distance(foot + eye.position + ray * (1.0 - max(share, 0.0)), FragPos);
+            }
+        }
+    }
+    return clamp(min(gap, out_ * 3.0) / material.soft, 0.0, 1.0);
+}
+
+static float ae3d_shaders_lit_cascade_lit(int c, float3 surface, float3 to_light, float slope, float3 frag_pos, constant ShadowCascades& cascades, texture2d<float> shadow_map, sampler ae_smp_shadow_map, constant Surface& shading) {
     float texel_metres = cascades.texel_world[c];
     float radius = max(shading.shadow_softness, 1.0);
     float3 off = surface * texel_metres * (1.0 + slope) + to_light * texel_metres * radius;
-    float4 light_space = (cascades.matrices[c] * float4(FragPos + off, 1.0));
+    float4 light_space = (cascades.matrices[c] * float4(frag_pos + off, 1.0));
     float3 projected = light_space.xyz / light_space.w;
     float2 pxy = projected.xy * 0.5 + float2(0.5);
     float pz = projected.z;
@@ -768,12 +914,12 @@ static float ae3d_shaders_lit_cascade_lit(int c, float3 surface, float3 to_light
     return lit / 9.0;
 }
 
-static float ae3d_shaders_lit_shadow_factor(float3 normal, constant WorldState& world, constant Eye& eye, float3 FragPos, constant ShadowCascades& cascades, constant Surface& shading, texture2d<float> shadow_map, sampler ae_smp_shadow_map) {
+static float ae3d_shaders_lit_shadow_factor(float3 normal, float3 frag_pos, constant WorldState& world, constant Eye& eye, constant ShadowCascades& cascades, constant Surface& shading, texture2d<float> shadow_map, sampler ae_smp_shadow_map) {
     float3 surface = normalize(normal);
     float3 to_light = normalize(-world.shadow_direction);
     float facing = max(dot(surface, to_light), 0.0);
     float slope = min(sqrt(1.0 - facing * facing) / max(facing, 0.02), 32.0);
-    float depth = dot(eye.depth_plane.xyz, FragPos) + eye.depth_plane.w;
+    float depth = dot(eye.depth_plane.xyz, frag_pos) + eye.depth_plane.w;
     int c = -1;
     for (int i = 0; i < 4; i += 1) {
         if (i < cascades.count && depth <= cascades.splits[i]) {
@@ -784,13 +930,13 @@ static float ae3d_shaders_lit_shadow_factor(float3 normal, constant WorldState& 
     if (c < 0) {
         return 1.0;
     }
-    float lit = ae3d_shaders_lit_cascade_lit(c, surface, to_light, slope, cascades, FragPos, shadow_map, ae_smp_shadow_map, shading);
+    float lit = ae3d_shaders_lit_cascade_lit(c, surface, to_light, slope, frag_pos, cascades, shadow_map, ae_smp_shadow_map, shading);
     if (c + 1 < cascades.count) {
         float start = c == 0 ? 0.0 : cascades.splits[(c - 1)];
         float band = (cascades.splits[c] - start) * 0.1;
         float into = (cascades.splits[c] - depth) / max(band, 0.0001);
         if (into < 1.0) {
-            lit = mix(ae3d_shaders_lit_cascade_lit(c + 1, surface, to_light, slope, cascades, FragPos, shadow_map, ae_smp_shadow_map, shading), lit, into);
+            lit = mix(ae3d_shaders_lit_cascade_lit(c + 1, surface, to_light, slope, frag_pos, cascades, shadow_map, ae_smp_shadow_map, shading), lit, into);
         }
     }
     return mix(shading.shadow_intensity, 1.0, lit);
@@ -800,11 +946,11 @@ static float ae3d_shaders_lit_lamp_distance(float depth, float near, float far) 
     return near * far / (far - depth * (far - near));
 }
 
-static float ae3d_shaders_lit_lamp_shadow(int slot, float3 surface, constant Grid& grid, const device float4* cluster_lights, float3 FragPos, texture2d<float> lamp_shadow_map, sampler ae_smp_lamp_shadow_map, constant Surface& shading) {
+static float ae3d_shaders_lit_lamp_shadow(int slot, float3 surface, float3 frag_pos, constant Grid& grid, const device float4* cluster_lights, texture2d<float> lamp_shadow_map, sampler ae_smp_lamp_shadow_map, constant Surface& shading) {
     int base = grid.lamp_base + slot * 26;
     float4 head = cluster_lights[base];
     float4 more = cluster_lights[(base + 1)];
-    float3 v = FragPos - head.xyz;
+    float3 v = frag_pos - head.xyz;
     float far = head.w;
     float strength = more.x;
     float near = more.y;
@@ -830,7 +976,7 @@ static float ae3d_shaders_lit_lamp_shadow(int slot, float3 surface, constant Gri
     float texel_world = 2.0 * along / (float2(float(lamp_shadow_map.get_width()), float(lamp_shadow_map.get_height())).x / 8.0);
     int m = base + 2 + face * 4;
     float4x4 face_matrix = float4x4(cluster_lights[m], cluster_lights[(m + 1)], cluster_lights[(m + 2)], cluster_lights[(m + 3)]);
-    float4 light_space = (face_matrix * float4(FragPos + surface * texel_world * (1.0 + slope), 1.0));
+    float4 light_space = (face_matrix * float4(frag_pos + surface * texel_world * (1.0 + slope), 1.0));
     float3 projected = light_space.xyz / light_space.w;
     float2 pxy = clamp(projected.xy * 0.5 + float2(0.5), float2(0.0), float2(1.0));
     float mine = ae3d_shaders_lit_lamp_distance(projected.z, near, far);
@@ -852,11 +998,6 @@ static float ae3d_shaders_lit_lamp_shadow(int slot, float3 surface, constant Gri
         }
     }
     return mix(1.0, mix(shading.shadow_intensity, 1.0, lit / 9.0), strength);
-}
-
-static float ae3d_shaders_lit_cloud_coverage_from(float2 weather, float cover) {
-    float threshold = 1.0 - cover * (0.45 + 1.1 * weather.y);
-    return smoothstep(threshold, threshold + 0.5, weather.x) * 0.9;
 }
 
 static float ae3d_shaders_lit_cloud_hash(float3 p) {
@@ -886,6 +1027,24 @@ static float ae3d_shaders_lit_cloud_noise2(float2 x, float period, float seed) {
     float c = ae3d_shaders_lit_cloud_hash(float3(i0.x, i1.y, seed));
     float d = ae3d_shaders_lit_cloud_hash(float3(i1.x, i1.y, seed));
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+static float ae3d_shaders_lit_ground_cloud_shadow(float3 world_pos, float2 drift, constant WorldState& world) {
+    if (world.cloud_shadow.x <= 0.0 || world.cloud_sun.y <= 0.05) {
+        return 1.0;
+    }
+    float3 sun = normalize(world.cloud_sun);
+    float2 at = world_pos.xz - sun.xz * (world_pos.y / sun.y);
+    float2 uv = (at - drift) / world.cloud_shadow.x;
+    float n = ae3d_shaders_lit_cloud_noise2(uv, 4096.0, 61.0) * 0.6 + ae3d_shaders_lit_cloud_noise2(uv * 2.0, 8192.0, 62.0) * 0.3 + ae3d_shaders_lit_cloud_noise2(uv * 4.0, 16384.0, 63.0) * 0.1;
+    float edge = 1.0 - world.cloud_shadow.y;
+    float soft = max(world.cloud_shadow.z, 0.01) * 0.5;
+    return 1.0 - world.cloud_shadow.w * smoothstep(edge - soft, edge + soft, n);
+}
+
+static float ae3d_shaders_lit_cloud_coverage_from(float2 weather, float cover) {
+    float threshold = 1.0 - cover * (0.45 + 1.1 * weather.y);
+    return smoothstep(threshold, threshold + 0.5, weather.x) * 0.9;
 }
 
 static float2 ae3d_shaders_lit_cloud_weather_at(float2 uv) {
@@ -931,25 +1090,17 @@ static float3 ae3d_shaders_lit_kelvin_to_rgb(float kelvin_in) {
     }
 }
 
-static float3 ae3d_shaders_lit_blade_light(WorldLight l, float3 n, float3 view_dir, float3 FragPos, constant DrawMaterial& material) {
-    float3 to_light = float3(0.0);
-    float attenuation = 1.0;
-    if (l.kind == 1) {
-        to_light = normalize(l.direction);
-    } else {
-        float3 gap = l.position - FragPos;
-        float dist = length(gap);
-        to_light = gap / max(dist, 0.0001);
-        attenuation = 1.0 / (l.constant_ + l.linear * dist + l.quadratic * dist * dist);
+static float3 ae3d_shaders_lit_scattered_light(WorldLight l, float3 FragPos) {
+    float reaches = 1.0;
+    if (l.kind != 1) {
+        float3 away = FragPos - l.position;
+        float dist = length(away);
+        reaches = 1.0 / (l.constant_ + l.linear * dist + l.quadratic * dist * dist);
         if (l.kind == 2) {
-            attenuation = attenuation * smoothstep(l.cos_outer, l.cos_inner, dot(-to_light, normalize(l.direction)));
+            reaches = reaches * smoothstep(l.cos_outer, l.cos_inner, dot(away / max(dist, 0.0001), normalize(l.direction)));
         }
     }
-    float facing = dot(n, to_light);
-    float wrap = clamp((facing + 0.4) / 1.4, 0.0, 1.0);
-    float far_wrap = clamp((0.4 - facing) / 1.4, 0.0, 1.0);
-    float through = pow(clamp(dot(view_dir, -to_light), 0.0, 1.0), 4.0) * 0.35 + far_wrap * material.diffuse_transmission.w;
-    return l.colour * ae3d_shaders_lit_kelvin_to_rgb(l.temperature) * (l.intensity * attenuation * (wrap + through));
+    return l.colour * ae3d_shaders_lit_kelvin_to_rgb(l.temperature) * (l.intensity * reaches * (0.5 / 3.14159265359));
 }
 
 static int ae3d_shaders_lit_cluster_of(float3 p, constant Grid& grid, constant Eye& eye) {
@@ -1018,6 +1169,27 @@ static float3 ae3d_shaders_lit_fog_light(float3 toward, constant Weather& weathe
     float height = max(ahead.y, 0.02);
     float wide = 0.2 * min((height - 0.02) / 0.14, 1.0);
     return mix(weather.fog_radiance, ae3d_shaders_lit_sky_reflection(normalize(float3(ahead.x, height, ahead.z)), wide, sky_light, ae_smp_sky_light), weather.fog_height.w);
+}
+
+static float3 ae3d_shaders_lit_blade_light(WorldLight l, float3 n, float3 view_dir, float3 FragPos, constant DrawMaterial& material) {
+    float3 to_light = float3(0.0);
+    float attenuation = 1.0;
+    if (l.kind == 1) {
+        to_light = normalize(l.direction);
+    } else {
+        float3 gap = l.position - FragPos;
+        float dist = length(gap);
+        to_light = gap / max(dist, 0.0001);
+        attenuation = 1.0 / (l.constant_ + l.linear * dist + l.quadratic * dist * dist);
+        if (l.kind == 2) {
+            attenuation = attenuation * smoothstep(l.cos_outer, l.cos_inner, dot(-to_light, normalize(l.direction)));
+        }
+    }
+    float facing = dot(n, to_light);
+    float wrap = clamp((facing + 0.4) / 1.4, 0.0, 1.0);
+    float far_wrap = clamp((0.4 - facing) / 1.4, 0.0, 1.0);
+    float through = pow(clamp(dot(view_dir, -to_light), 0.0, 1.0), 4.0) * 0.35 + far_wrap * material.diffuse_transmission.w;
+    return l.colour * ae3d_shaders_lit_kelvin_to_rgb(l.temperature) * (l.intensity * attenuation * (wrap + through));
 }
 
 static float ae3d_shaders_lit_height_at(int layered, float4 w, float2 uv, float2 dx, float2 dy, texture2d<float> surface_map, sampler ae_smp_surface_map, texture2d_array<float> layer_maps, sampler ae_smp_layer_maps, constant DrawMaterial& material) {
@@ -1309,57 +1481,6 @@ static float3 ae3d_shaders_lit_black_body(float kelvin) {
     return pow(float3(1.0, g, b), float3(2.2));
 }
 
-static bool ae3d_shaders_depth_camera_sky(float d) {
-    if ((0.0) == 0.0) {
-        return d <= 0.0;
-    }
-    return d >= 0.99999;
-}
-
-static float4 ae3d_shaders_depth_camera_unproject(float2 uv, float depth, constant Eye& eye) {
-    return (eye.inv_view_projection * float4(float3(uv.x * 2.0 - 1.0, uv.y * 2.0 - 1.0, depth), 1.0));
-}
-
-static float3 ae3d_shaders_lit_scene_behind(float2 off, constant Eye& eye, texture2d<float> scene_depth, sampler ae_smp_scene_depth, float4 ae_frag_coord) {
-    float2 suv = (ae_frag_coord.xy + off) / eye.screen_size;
-    float4 world = ae3d_shaders_depth_camera_unproject(suv, scene_depth.sample(ae_smp_scene_depth, suv).x, eye);
-    return world.xyz / world.w;
-}
-
-static float ae3d_shaders_lit_soft_fade(constant DrawMaterial& material, constant Eye& eye, texture2d<float> scene_depth, sampler ae_smp_scene_depth, float3 FragPos, float4 ae_frag_coord) {
-    if (material.soft <= 0.0 || eye.depth_on != 1) {
-        return 1.0;
-    }
-    float2 suv = ae_frag_coord.xy / eye.screen_size;
-    float d = scene_depth.sample(ae_smp_scene_depth, suv).x;
-    if (ae3d_shaders_depth_camera_sky(d)) {
-        return 1.0;
-    }
-    float4 world = ae3d_shaders_depth_camera_unproject(suv, d, eye);
-    float3 behind = world.xyz / world.w;
-    float gap = distance(eye.position, behind) - distance(eye.position, FragPos);
-    if (gap >= material.soft * 8.0 && gap > 100.0) {
-        return 1.0;
-    }
-    float3 right = ae3d_shaders_lit_scene_behind(float2(1.0, 0.0), eye, scene_depth, ae_smp_scene_depth, ae_frag_coord) - behind;
-    float3 left = behind - ae3d_shaders_lit_scene_behind(float2(0.0 - 1.0, 0.0), eye, scene_depth, ae_smp_scene_depth, ae_frag_coord);
-    float3 up = ae3d_shaders_lit_scene_behind(float2(0.0, 1.0), eye, scene_depth, ae_smp_scene_depth, ae_frag_coord) - behind;
-    float3 down = behind - ae3d_shaders_lit_scene_behind(float2(0.0, 0.0 - 1.0), eye, scene_depth, ae_smp_scene_depth, ae_frag_coord);
-    if (dot(left, left) < dot(right, right)) {
-        right = left;
-    }
-    if (dot(down, down) < dot(up, up)) {
-        up = down;
-    }
-    float3 across = cross(right, up);
-    float size = sqrt(dot(across, across));
-    float out_ = gap;
-    if (size > 0.0) {
-        out_ = abs(dot(behind - FragPos, across)) / size;
-    }
-    return clamp(min(gap, out_ * 3.0) / material.soft, 0.0, 1.0);
-}
-
 static Frame ae3d_shaders_lit_cotangent_frame(float3 normal, float3 position, float2 uv) {
     float3 dpx = dfdx(position);
     float3 dpy = dfdy(position);
@@ -1567,8 +1688,8 @@ static DecalSurface ae3d_shaders_lit_lay_decals(float3 dpdx, float3 dpdy, float3
     return DecalSurface{laid_albedo, laid_normal, laid_rough};
 }
 
-static HookSurface ae3d_shaders_lit_surface_hook(HookSurface s) {
-    return s;
+static HookShadow ae3d_shaders_lit_shadow_hook(HookShadow k) {
+    return k;
 }
 
 static float3 ae3d_shaders_lit_f0_under_coat(float3 f0) {
@@ -1659,19 +1780,6 @@ static float3 ae3d_shaders_lit_grain_normal(float3 n, float3 v, Grain grain, flo
     float left = 1.0 - grain.strength * (1.0 - rough);
     float kept = left * left * left * left;
     return normalize(facing * (1.0 - kept) + n * kept);
-}
-
-static float ae3d_shaders_lit_ground_cloud_shadow(float3 world_pos, float2 drift, constant WorldState& world) {
-    if (world.cloud_shadow.x <= 0.0 || world.cloud_sun.y <= 0.05) {
-        return 1.0;
-    }
-    float3 sun = normalize(world.cloud_sun);
-    float2 at = world_pos.xz - sun.xz * (world_pos.y / sun.y);
-    float2 uv = (at - drift) / world.cloud_shadow.x;
-    float n = ae3d_shaders_lit_cloud_noise2(uv, 4096.0, 61.0) * 0.6 + ae3d_shaders_lit_cloud_noise2(uv * 2.0, 8192.0, 62.0) * 0.3 + ae3d_shaders_lit_cloud_noise2(uv * 4.0, 16384.0, 63.0) * 0.1;
-    float edge = 1.0 - world.cloud_shadow.y;
-    float soft = max(world.cloud_shadow.z, 0.01) * 0.5;
-    return 1.0 - world.cloud_shadow.w * smoothstep(edge - soft, edge + soft, n);
 }
 
 static float ae3d_shaders_lit_parallax_shadow(int layered, float4 w, Parallax at, float2 dx, float2 dy, float3 normal, float3 to_light, float3 dpx, float3 dpy, texture2d<float> surface_map, sampler ae_smp_surface_map, texture2d_array<float> layer_maps, sampler ae_smp_layer_maps, constant DrawMaterial& material) {
@@ -1792,7 +1900,7 @@ static float3 ae3d_shaders_lit_apply_energy_conservation(float3 diffuse, float3 
     return total;
 }
 
-static DirectLight ae3d_shaders_lit_direct_light(WorldLight l, float3 norm, float3 view_dir, float3 albedo, float3 f0, float f90, float ndotv, float adjusted_roughness, float wet_mirror, float metallic, float roughness, float coat, float coat_rough, float3 coat_n, float3 lobe, float3 grain, bool cloud, float3 FragPos, constant DrawMaterial& material, constant Surface& shading) {
+static DirectLight ae3d_shaders_lit_direct_light(WorldLight l, float3 norm, float3 view_dir, float3 albedo, float3 f0, float f90, float ndotv, float adjusted_roughness, float wet_mirror, float metallic, float roughness, float coat, float coat_rough, float3 coat_n, float3 lobe, float3 grain, float3 FragPos, constant DrawMaterial& material, constant Surface& shading) {
     float3 adjusted_colour = l.colour * ae3d_shaders_lit_kelvin_to_rgb(l.temperature);
     float3 light_dir = float3(0.0);
     float attenuation = 1.0;
@@ -1810,9 +1918,6 @@ static DirectLight ae3d_shaders_lit_direct_light(WorldLight l, float3 norm, floa
     }
     float3 halfway = normalize(light_dir + view_dir);
     float3 radiance = adjusted_colour * l.intensity * attenuation;
-    if (cloud) {
-        return DirectLight{albedo * radiance * (0.5 / 3.14159265359), float3(0.0), float3(0.0)};
-    }
     float ndotl_raw = dot(norm, light_dir);
     float hdotv = clamp(dot(halfway, view_dir), 0.001, 1.0);
     float ndotl = max(ndotl_raw, 0.0);
@@ -2072,20 +2177,20 @@ fragment ae_lit_frag_out ae_lit_fragment(
     constant CameraBlock& ae_set1 [[buffer(1)]],
     constant WorldBlock& ae_set2 [[buffer(4)]],
     texture2d<float> colour_map [[texture(0)]], sampler ae_smp_colour_map [[sampler(0)]],
+    texture2d<float> scene_depth [[texture(2)]], sampler ae_smp_scene_depth [[sampler(2)]],
     texture2d<float> shadow_map [[texture(7)]], sampler ae_smp_shadow_map [[sampler(7)]],
     texture2d<float> lamp_shadow_map [[texture(8)]], sampler ae_smp_lamp_shadow_map [[sampler(8)]],
     texture2d<float> sky_irradiance [[texture(13)]], sampler ae_smp_sky_irradiance [[sampler(13)]],
+    texture2d<float> emissive_map [[texture(4)]], sampler ae_smp_emissive_map [[sampler(4)]],
     texture2d<float> sky_light [[texture(11)]], sampler ae_smp_sky_light [[sampler(11)]],
     texture2d<float> surface_map [[texture(5)]], sampler ae_smp_surface_map [[sampler(5)]],
     texture2d_array<float> layer_maps [[texture(6)]], sampler ae_smp_layer_maps [[sampler(6)]],
-    texture2d<float> scene_depth [[texture(2)]], sampler ae_smp_scene_depth [[sampler(2)]],
     texture2d<float> normal_map [[texture(1)]], sampler ae_smp_normal_map [[sampler(1)]],
     texture2d<float> damage_mask [[texture(3)]], sampler ae_smp_damage_mask [[sampler(3)]],
     texture2d_array<float> decal_maps [[texture(10)]], sampler ae_smp_decal_maps [[sampler(10)]],
     texture2d<float> occlusion_map [[texture(9)]], sampler ae_smp_occlusion_map [[sampler(9)]],
     texture2d<float> brdf_lut [[texture(12)]], sampler ae_smp_brdf_lut [[sampler(12)]],
     texture2d_array<float> reflection_maps [[texture(14)]], sampler ae_smp_reflection_maps [[sampler(14)]],
-    texture2d<float> emissive_map [[texture(4)]], sampler ae_smp_emissive_map [[sampler(4)]],
     const device float4* cluster_lights [[buffer(2)]],
     const device float* cluster_words [[buffer(3)]]) {
     ae_lit_frag_out ae_out;
@@ -2127,6 +2232,88 @@ fragment ae_lit_frag_out ae_lit_fragment(
         discard_fragment();
     }
     float2 moved = ae3d_shaders_lit_velocity(ClipNow, ClipPrev, eye.jitter);
+    if (material.blend != 0 && material.soft != 0.0 && material.fire <= 0.0 && material.exposure <= 10.0) {
+        float4 mist_tex = colour_map.sample(ae_smp_colour_map, fragTexCoord);
+        if (FlipNext.z >= 0.0) {
+            mist_tex = mix(mist_tex, colour_map.sample(ae_smp_colour_map, FlipNext.xy), FlipNext.z);
+        }
+        float3 mist_up = float3(0.0, 1.0, 0.0);
+        HookSurface mist = ae3d_shaders_lit_surface_hook(HookSurface{material.diffuse * mist_tex.rgb * InstanceColor, mist_up, 1.0, 0.0, 1.0, float3(0.0), mist_tex.w, FragPos, fragTexCoord, InstanceColor, eye.position, world.wind_clock.x, HookData});
+        float mist_cover = mist.alpha * material.alpha * ParticleAlpha;
+        if (mist_cover < 0.00196) {
+            discard_fragment();
+        }
+        mist_cover = mist_cover * ae3d_shaders_lit_soft_fade(material, eye, scene_depth, ae_smp_scene_depth, FragPos, ae_frag_coord);
+        if (eye.capture == 1) {
+            ae_out.out_colour = float4(mist.albedo, mist_cover);
+            ae_out.out_velocity = float4(moved, 0.0, 0.0);
+            return ae_out;
+        }
+        if (eye.capture == 2) {
+            ae_out.out_colour = float4(mist_up * 0.5 + float3(0.5), 1.0);
+            ae_out.out_velocity = float4(moved, 0.0, 0.0);
+            return ae_out;
+        }
+        if (eye.capture == 3) {
+            float2 mist_shown = moved * eye.screen_size / 200.0 + float2(0.5);
+            ae_out.out_colour = float4(float3(mist_shown.x, mist_shown.y, 0.0), 1.0);
+            ae_out.out_velocity = float4(moved, 0.0, 0.0);
+            return ae_out;
+        }
+        float mist_open = 1.0;
+        if (cascades.on != 0 && shading.shadows != 0) {
+            mist_open = ae3d_shaders_lit_shadow_factor(-world.shadow_direction, FragPos, world, eye, cascades, shading, shadow_map, ae_smp_shadow_map);
+        }
+        if (grid.key_lamp >= 0 && grid.lamp_base >= 0 && shading.shadows != 0) {
+            mist_open = ae3d_shaders_lit_lamp_shadow(grid.key_lamp, mist_up, FragPos, grid, cluster_lights, lamp_shadow_map, ae_smp_lamp_shadow_map, shading);
+        }
+        float mist_sunlit = world.cloud_shadow.x > 0.0 ? ae3d_shaders_lit_ground_cloud_shadow(FragPos, float2(world.cloud_drift.x, world.cloud_drift.y), world) : ae3d_shaders_lit_cloud_shadow(FragPos, float2(world.cloud_drift.z, world.cloud_drift.w), world);
+        float3 mist_lo = float3(0.0);
+        for (int mist_gi = 0; mist_gi < 16; mist_gi += 1) {
+            if (mist_gi >= world.light_count) {
+                break;
+            }
+            float3 mist_one = ae3d_shaders_lit_scattered_light(world.lights[mist_gi], FragPos);
+            mist_lo = mist_lo + (mist_gi == 0 ? mist_one * (mist_open * mist_sunlit) : mist_one);
+        }
+        if (grid.dims.w > 0.5) {
+            int mist_cell = ae3d_shaders_lit_cluster_of(FragPos, grid, eye);
+            int mist_from = int((cluster_words[(mist_cell * 2)] + 0.5));
+            int mist_count = int((cluster_words[(mist_cell * 2 + 1)] + 0.5));
+            for (int mist_gk = 0; mist_gk < mist_count; mist_gk += 1) {
+                ClusterLamp mist_cl = ae3d_shaders_lit_clustered_light(int((cluster_words[(mist_from + mist_gk)] + 0.5)), cluster_lights);
+                float mist_far = distance(mist_cl.light.position, FragPos);
+                if (mist_far >= mist_cl.reach) {
+                    continue;
+                }
+                float3 mist_lamp = ae3d_shaders_lit_scattered_light(mist_cl.light, FragPos) * (1.0 - smoothstep(0.75 * mist_cl.reach, mist_cl.reach, mist_far));
+                if (shading.shadows != 0 && mist_cl.slot >= 0 && grid.lamp_base >= 0 && dot(mist_lamp, float3(0.333)) > 0.002) {
+                    mist_lamp = mist_lamp * ae3d_shaders_lit_lamp_shadow(mist_cl.slot, mist_up, FragPos, grid, cluster_lights, lamp_shadow_map, ae_smp_lamp_shadow_map, shading);
+                }
+                mist_lo = mist_lo + mist_lamp;
+            }
+        }
+        float3 mist_sky = world.gi_off != 0 ? float3(0.0) : sky_irradiance.sample(ae_smp_sky_irradiance, ae3d_shaders_lit_oct_uv(mist_up, 16.0)).rgb;
+        float3 mist_glow = material.emissive;
+        if (material.emissive_map > 1) {
+            mist_glow = HookData.xyz;
+        }
+        if (material.emissive_map == 1 || material.emissive_map == 3) {
+            mist_glow = mist_glow * emissive_map.sample(ae_smp_emissive_map, fragTexCoord).rgb;
+        }
+        float3 mist_colour = mist.albedo * (mist_lo + mist_sky * mist.occlusion / 3.14159265) * material.exposure + mist_glow + mist.emissive;
+        if (weather.fog != 0) {
+            float mist_reach = length(FragPos - eye.position);
+            if (weather.fog_height.y > 0.0) {
+                mist_reach = mist_reach * ae3d_shaders_lit_fog_height_share(weather, eye, FragPos);
+            }
+            float mist_haze = smoothstep(weather.fog_start, weather.fog_end, mist_reach) * weather.fog_intensity;
+            mist_colour = mix(mist_colour, ae3d_shaders_lit_fog_light(FragPos - eye.position, weather, sky_light, ae_smp_sky_light), clamp(mist_haze, 0.0, 1.0));
+        }
+        ae_out.out_colour = float4(mist_colour, mist_cover);
+        ae_out.out_velocity = float4(moved, 0.0, 0.0);
+        return ae_out;
+    }
     if (draw.meadow != 0) {
         float3 blade_n = normalize(Normal);
         float3 blade_view = normalize(eye.position - FragPos);
@@ -2143,10 +2330,10 @@ fragment ae_lit_frag_out ae_lit_fragment(
         }
         float blade_shaded = 1.0;
         if (cascades.on != 0 && shading.shadows != 0) {
-            blade_shaded = ae3d_shaders_lit_shadow_factor(float3(0.0, 1.0, 0.0), world, eye, FragPos, cascades, shading, shadow_map, ae_smp_shadow_map);
+            blade_shaded = ae3d_shaders_lit_shadow_factor(float3(0.0, 1.0, 0.0), FragPos, world, eye, cascades, shading, shadow_map, ae_smp_shadow_map);
         }
         if (grid.key_lamp >= 0 && grid.lamp_base >= 0 && shading.shadows != 0) {
-            blade_shaded = ae3d_shaders_lit_lamp_shadow(grid.key_lamp, float3(0.0, 1.0, 0.0), grid, cluster_lights, FragPos, lamp_shadow_map, ae_smp_lamp_shadow_map, shading);
+            blade_shaded = ae3d_shaders_lit_lamp_shadow(grid.key_lamp, float3(0.0, 1.0, 0.0), FragPos, grid, cluster_lights, lamp_shadow_map, ae_smp_lamp_shadow_map, shading);
         }
         float blade_sunlit = ae3d_shaders_lit_cloud_shadow(FragPos, float2(world.cloud_drift.z, world.cloud_drift.w), world);
         float3 blade_lo = float3(0.0);
@@ -2176,7 +2363,7 @@ fragment ae_lit_frag_out ae_lit_fragment(
                 }
                 float3 blade_lamp = ae3d_shaders_lit_blade_light(blade_cl.light, blade_n, blade_view, FragPos, material) * (1.0 - smoothstep(0.75 * blade_cl.reach, blade_cl.reach, sqrt(blade_far2)));
                 if (blade_cl.slot >= 0 && grid.lamp_base >= 0 && shading.shadows != 0 && dot(blade_lamp, float3(0.333)) > 0.002) {
-                    blade_lamp = blade_lamp * ae3d_shaders_lit_lamp_shadow(blade_cl.slot, float3(0.0, 1.0, 0.0), grid, cluster_lights, FragPos, lamp_shadow_map, ae_smp_lamp_shadow_map, shading);
+                    blade_lamp = blade_lamp * ae3d_shaders_lit_lamp_shadow(blade_cl.slot, float3(0.0, 1.0, 0.0), FragPos, grid, cluster_lights, lamp_shadow_map, ae_smp_lamp_shadow_map, shading);
                 }
                 blade_lo = blade_lo + blade_lamp;
             }
@@ -2263,10 +2450,6 @@ fragment ae_lit_frag_out ae_lit_fragment(
         return ae_out;
     }
     float3 norm = normalize(Normal);
-    bool cloud = material.blend != 0 && material.soft > 0.0;
-    if (cloud) {
-        norm = float3(0.0, 1.0, 0.0);
-    }
     float3 coat_n = norm;
     float coat = material.clearcoat;
     float coat_rough = material.clearcoat_roughness;
@@ -2429,6 +2612,9 @@ fragment ae_lit_frag_out ae_lit_fragment(
     HookSurface own = ae3d_shaders_lit_surface_hook(HookSurface{albedo6, norm, rough, metal_, baked, float3(0.0), tex_colour.w, FragPos, uv, InstanceColor, eye.position, world.wind_clock.x, HookData});
     float own_alpha = tex_colour.w;
     float3 own_light = float3(0.0);
+    HookShadow looked_up = ae3d_shaders_lit_shadow_hook(HookShadow{FragPos, Normal, own.position, own.normal, own.data});
+    float3 shadow_at = FragPos;
+    float3 shadow_face = Normal;
     if (inside == 0) {
         albedo6 = own.albedo;
         norm = own.normal;
@@ -2437,6 +2623,8 @@ fragment ae_lit_frag_out ae_lit_fragment(
         baked = own.occlusion;
         own_alpha = own.alpha;
         own_light = own.emissive;
+        shadow_at = looked_up.position;
+        shadow_face = looked_up.face;
     }
     if (draw.points != 0 && material.blend == 1 && own_alpha * material.alpha * ParticleAlpha < 0.00196) {
         discard_fragment();
@@ -2486,6 +2674,9 @@ fragment ae_lit_frag_out ae_lit_fragment(
     float adjusted = adjusted0;
     float level_ = clamp(norm.y, 0.0, 1.0);
     float wet = world.wetness * level_ * level_;
+    if (draw.points != 0 && material.blend != 0) {
+        wet = 0.0;
+    }
     if (damage.on == 2) {
         wet = damaged.x;
     }
@@ -2511,20 +2702,20 @@ fragment ae_lit_frag_out ae_lit_fragment(
     float3 about = ae3d_shaders_lit_grain_normal(norm, view_dir, grain, adjusted);
     float shaded0 = 1.0;
     if (cascades.on != 0 && shading.shadows != 0) {
-        shaded0 = ae3d_shaders_lit_shadow_factor(Normal, world, eye, FragPos, cascades, shading, shadow_map, ae_smp_shadow_map);
+        shaded0 = ae3d_shaders_lit_shadow_factor(shadow_face, shadow_at, world, eye, cascades, shading, shadow_map, ae_smp_shadow_map);
     }
     float shaded = shaded0;
     if (grid.key_lamp >= 0 && grid.lamp_base >= 0 && shading.shadows != 0) {
-        shaded = ae3d_shaders_lit_lamp_shadow(grid.key_lamp, normalize(Normal), grid, cluster_lights, FragPos, lamp_shadow_map, ae_smp_lamp_shadow_map, shading);
+        shaded = ae3d_shaders_lit_lamp_shadow(grid.key_lamp, normalize(shadow_face), shadow_at, grid, cluster_lights, lamp_shadow_map, ae_smp_lamp_shadow_map, shading);
     }
     float shaded_back = shaded;
     if (material.diffuse_transmission.w > 0.0 && shading.shadows != 0) {
         shaded_back = 1.0;
         if (cascades.on != 0) {
-            shaded_back = ae3d_shaders_lit_shadow_factor(-Normal, world, eye, FragPos, cascades, shading, shadow_map, ae_smp_shadow_map);
+            shaded_back = ae3d_shaders_lit_shadow_factor(-shadow_face, shadow_at, world, eye, cascades, shading, shadow_map, ae_smp_shadow_map);
         }
         if (grid.key_lamp >= 0 && grid.lamp_base >= 0) {
-            shaded_back = ae3d_shaders_lit_lamp_shadow(grid.key_lamp, normalize(-Normal), grid, cluster_lights, FragPos, lamp_shadow_map, ae_smp_lamp_shadow_map, shading);
+            shaded_back = ae3d_shaders_lit_lamp_shadow(grid.key_lamp, normalize(-shadow_face), shadow_at, grid, cluster_lights, lamp_shadow_map, ae_smp_lamp_shadow_map, shading);
         }
     }
     float sunlit = world.cloud_shadow.x > 0.0 ? ae3d_shaders_lit_ground_cloud_shadow(FragPos, float2(world.cloud_drift.x, world.cloud_drift.y), world) : ae3d_shaders_lit_cloud_shadow(FragPos, float2(world.cloud_drift.z, world.cloud_drift.w), world);
@@ -2545,7 +2736,7 @@ fragment ae_lit_frag_out ae_lit_fragment(
                 continue;
             }
         }
-        DirectLight dl = ae3d_shaders_lit_direct_light(world.lights[i], norm, view_dir, albedo, f0, f90, ndotv, adjusted, wet_mirror, metal_, rough, coat, coat_rough, coat_n, lobe, grain.along, cloud, FragPos, material, shading);
+        DirectLight dl = ae3d_shaders_lit_direct_light(world.lights[i], norm, view_dir, albedo, f0, f90, ndotv, adjusted, wet_mirror, metal_, rough, coat, coat_rough, coat_n, lobe, grain.along, FragPos, material, shading);
         lo = lo + (i == 0 ? (dl.lit * shaded + dl.through * shaded_back) * sunlit : dl.lit + dl.through) + dl.back_fill;
     }
     if (material.glitter > 0.0 && world.light_count > 0 && world.lights[0].kind == 1) {
@@ -2567,12 +2758,12 @@ fragment ae_lit_frag_out ae_lit_fragment(
                 continue;
             }
             float fade_out = 1.0 - smoothstep(0.75 * cl.reach, cl.reach, sqrt(far2));
-            DirectLight ldl = ae3d_shaders_lit_direct_light(lamp, norm, view_dir, albedo, f0, f90, ndotv, adjusted, wet_mirror, metal_, rough, coat, coat_rough, coat_n, lobe, grain.along, cloud, FragPos, material, shading);
+            DirectLight ldl = ae3d_shaders_lit_direct_light(lamp, norm, view_dir, albedo, f0, f90, ndotv, adjusted, wet_mirror, metal_, rough, coat, coat_rough, coat_n, lobe, grain.along, FragPos, material, shading);
             float3 lit = (ldl.lit + ldl.through) * fade_out;
             lo = lo + ldl.back_fill * fade_out;
             float shade = 1.0;
             if (cl.slot >= 0 && grid.lamp_base >= 0 && shading.shadows != 0 && dot(lit, float3(0.333)) > 0.002) {
-                shade = ae3d_shaders_lit_lamp_shadow(cl.slot, normalize(Normal), grid, cluster_lights, FragPos, lamp_shadow_map, ae_smp_lamp_shadow_map, shading);
+                shade = ae3d_shaders_lit_lamp_shadow(cl.slot, normalize(Normal), FragPos, grid, cluster_lights, lamp_shadow_map, ae_smp_lamp_shadow_map, shading);
             }
             lo = lo + lit * shade;
         }

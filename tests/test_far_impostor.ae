@@ -1,0 +1,569 @@
+// What stands in for a still model far off (ae3d.impostor,
+// docs/rendering.md "Impostors of still models", #1371): a tree read from a
+// glTF file this test writes, baked, and drawn in its place.
+//
+// Without a device:
+//   - every direction over the horizon has its place among the views and
+//     comes back from it, its three nearest views' shares add up to one,
+//     and a view's own direction is that view's alone;
+//   - baked beside the frames (bake_begin) it is what it is baked at once,
+//     byte for byte;
+//   - written and read back, its numbers and its pictures are what they were;
+//   - files of another version, a picture missing or of another size are
+//     refused with the reason, and without a stand-in no part is changed;
+//   - the hooks' SPIR-V in the repository is the hooks' own
+//     (tools/impostor_spirv.ae).
+// On Vulkan (left out without a driver), at the distance where what it gets
+// wrong is a pixel:
+//   - from the side and from above, dry and wet, the sun high beside the
+//     camera and low behind the tree, it covers what the tree covers and has
+//     its colour, over the whole tree and block by block, within the bounds
+//     below; and leant by a gale as the tree is;
+//   - a field of the trees passed at 80 m/s, drawn with the stand-ins and
+//     with the trees alone from the same places: in no frame does any part
+//     of the picture step away from what the trees alone would show.
+
+import std.fs
+import std.list
+import std.mem
+import std.os
+import std.string
+import ae3d.core
+import ae3d.gltf
+import ae3d.impostor
+import ae3d.impostorspirv
+import ae3d.jobs
+import ae3d.lithooks
+import ae3d.loader
+import ae3d.picture
+import ae3d.platform
+import ae3d.png
+import ae3d.shaderlib (vec2, vec3, min)
+import ae3d.vulkan
+import tests.lib.leaftree
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern memcpy(dst: ptr, src: ptr, n: long) -> ptr
+extern fabs(x: float) -> float
+extern exit(code: int)
+
+const SIDE = 160                 // the frame, each way
+const AWAY = 200.0               // metres from the tree where it is compared
+const COPIES = 64
+const BLOCK = 8
+const STILL = 16                 // frames until the picture has settled
+const ROAD_FRAMES = 60
+const SPEED = 80.0
+const NAMED = "test://far-tree"
+
+// The bounds: of the tree's pixels, how many more or fewer; of 255, how far
+// the mean colour over the tree's box; the root mean square over blocks of
+// BLOCK pixels; and how far a block of 16 may step from the trees' own
+// picture between two frames of the drive.
+const COVER_BOUND = 0.06
+const MEAN_BOUND = 4.0
+const BLOCK_BOUND = 10.0
+const STEP_BOUND = 8.0
+
+var g_checks = 0
+var g_failures = 0
+
+check(name: string, ok: bool) {
+    g_checks = g_checks + 1
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        g_failures = g_failures + 1
+        println("  FAIL ${name}")
+    }
+}
+
+same_bytes(a: ptr, b: ptr, n: int) -> bool {
+    i = 0
+    while i < n {
+        if mem.get_byte(a, i) != mem.get_byte(b, i) { return false }
+        i = i + 1
+    }
+    return true
+}
+
+views_checks() {
+    println("the views")
+    n = impostor.VIEWS as float
+    worst = 0.0
+    shares = 0.0
+    lowest = 1.0
+    k = 0
+    while k < 400 {
+        up = ((k * 37) % 400) as float / 400.0
+        turn = (k as float) * 2.399963
+        flat = core.sqrt_of(1.0 - up * up)
+        d = vec3(flat * core.cos_of(turn), up, flat * core.sin_of(turn))
+        back = impostor.hemi_dir(impostor.hemi_grid(d))
+        away = fabs(back.x - d.x) + fabs(back.y - d.y) + fabs(back.z - d.z)
+        if away > worst { worst = away }
+        near = impostor.hemi_views(d, n)
+        sum = near.share.x + near.share.y + near.share.z
+        if fabs(sum - 1.0) > shares { shares = fabs(sum - 1.0) }
+        low = min(near.share.x, min(near.share.y, near.share.z))
+        if low < lowest { lowest = low }
+        k = k + 1
+    }
+    check("a direction comes back from its place on the grid (${worst} off at most)", worst < 0.00001)
+    check("its three views' shares add up to one and none is below nothing (${shares}, ${lowest})", shares < 0.00001 && lowest > 0.0 - 0.00001)
+    alone = 0
+    k = 0
+    while k < impostor.VIEWS * impostor.VIEWS {
+        cell = vec2((k % impostor.VIEWS) as float, (k / impostor.VIEWS) as float)
+        near = impostor.hemi_views(impostor.hemi_dir(vec2(cell.x / (n - 1.0), cell.y / (n - 1.0))), n)
+        mine = 0.0
+        if near.a.x == cell.x && near.a.y == cell.y { mine = mine + near.share.x }
+        if near.b.x == cell.x && near.b.y == cell.y { mine = mine + near.share.y }
+        if near.c.x == cell.x && near.c.y == cell.y { mine = mine + near.share.z }
+        if mine > 0.999 { alone = alone + 1 }
+        k = k + 1
+    }
+    check("a view's own direction is that view's alone (${alone} of ${impostor.VIEWS * impostor.VIEWS})", alone == impostor.VIEWS * impostor.VIEWS)
+}
+
+at(p: ptr, i: int, c: int) -> int { return mem.get_byte(p, i * 4 + c) }
+
+apart(a: ptr, b: ptr, i: int) -> int {
+    d = 0
+    c = 0
+    while c < 3 {
+        e = at(a, i, c) - at(b, i, c)
+        if e < 0 { e = 0 - e }
+        d = d + e
+        c = c + 1
+    }
+    return d
+}
+
+shot(b: *Backend, cam: *Camera, light: *Light, frames: int) -> ptr {
+    i = 0
+    while i < frames {
+        core.backend_render(b, cam, light)
+        i = i + 1
+    }
+    out = calloc(SIDE * SIDE, 4)
+    memcpy(out, core.backend_frame_pixels(b), (SIDE * SIDE * 4) as long)
+    return out
+}
+
+show(parts: ptr, on: bool) {
+    i = 0
+    while i < list.size(parts) {
+        (list.get_raw(parts, i) as *Model).visible = on
+        i = i + 1
+    }
+}
+
+// The stand-in's picture `b` against the model's `a`, `back` the frame with
+// neither.
+judge(name: string, a: ptr, b: ptr, back: ptr) {
+    x0 = SIDE
+    x1 = 0 - 1
+    y0 = SIDE
+    y1 = 0 - 1
+    n = 0
+    m = 0
+    i = 0
+    while i < SIDE * SIDE {
+        if apart(a, back, i) > 60 {
+            n = n + 1
+            x = i % SIDE
+            y = i / SIDE
+            if x < x0 { x0 = x }
+            if x > x1 { x1 = x }
+            if y < y0 { y0 = y }
+            if y > y1 { y1 = y }
+        }
+        if apart(b, back, i) > 60 { m = m + 1 }
+        i = i + 1
+    }
+    check("${name}: the tree is in the frame (${n} pixels)", n > 1500)
+    if n == 0 { return }
+    cover = (m as float) / (n as float) - 1.0
+    worst = 0.0
+    means = ""
+    c = 0
+    while c < 3 {
+        d = 0
+        y = y0
+        while y <= y1 {
+            x = x0
+            while x <= x1 {
+                d = d + at(b, y * SIDE + x, c) - at(a, y * SIDE + x, c)
+                x = x + 1
+            }
+            y = y + 1
+        }
+        mean = (d as float) / (((x1 - x0 + 1) * (y1 - y0 + 1)) as float)
+        means = "${means} ${mean}"
+        if fabs(mean) > worst { worst = fabs(mean) }
+        c = c + 1
+    }
+    sq = 0.0
+    k = 0
+    y = y0
+    while y + BLOCK <= y1 + 1 {
+        x = x0
+        while x + BLOCK <= x1 + 1 {
+            d = 0
+            j = 0
+            while j < BLOCK * BLOCK {
+                i = (y + j / BLOCK) * SIDE + x + j % BLOCK
+                d = d + at(a, i, 1) - at(b, i, 1)
+                j = j + 1
+            }
+            f = (d as float) / ((BLOCK * BLOCK) as float)
+            sq = sq + f * f
+            k = k + 1
+            x = x + BLOCK
+        }
+        y = y + BLOCK
+    }
+    rms = 0.0
+    if k > 0 { rms = core.sqrt_of(sq / (k as float)) }
+    check("${name}: it covers what the tree covers (${cover * 100.0} % more)", fabs(cover) < COVER_BOUND)
+    check("${name}: and has its colour over the whole (${means} of 255)", worst < MEAN_BOUND)
+    check("${name}: and block by block (${rms} of 255)", rms < BLOCK_BOUND)
+}
+
+// AE3D_SHOTS=dir: the two side by side, for a look.
+keep_pair(name: string, a: ptr, b: ptr) {
+    dir = os.getenv("AE3D_SHOTS")
+    if dir == null || string.length(dir) == 0 { return }
+    wide = calloc(SIDE * 2 * SIDE, 4)
+    y = 0
+    while y < SIDE {
+        memcpy(wide + y * SIDE * 8, a + y * SIDE * 4, (SIDE * 4) as long)
+        memcpy(wide + y * SIDE * 8 + SIDE * 4, b + y * SIDE * 4, (SIDE * 4) as long)
+        y = y + 1
+    }
+    _w = png.write("${dir}/far_impostor_${name}.png", wide, SIDE * 2, SIDE)
+    free(wide)
+}
+
+place(parts: ptr, xyz: float[], yaw: float[]) {
+    i = 0
+    while i < list.size(parts) {
+        m = list.get_raw(parts, i) as *Model
+        if !m.is_instanced { core.model_enable_instancing(m, COPIES) }
+        core.model_set_instance_positions_yaw(m, xyz as ptr, yaw as ptr, COPIES)
+        core.model_update_matrix(m)
+        core.model_recalculate_bounds(m)
+        i = i + 1
+    }
+}
+
+clear(parts: ptr) {
+    i = 0
+    while i < list.size(parts) {
+        core.model_clear_instance_lods(list.get_raw(parts, i) as *Model)
+        i = i + 1
+    }
+}
+
+// At the switch distance: one tree of the wood in the frame, the others past
+// the camera's far plane.
+alike(b: *Backend, r: *VKRenderer, parts: ptr, far: *Model, imp: *Impostor) {
+    xyz = calloc(COPIES * 3, 8) as float[]
+    yaw = calloc(COPIES, 8) as float[]
+    i = 1
+    while i < COPIES {
+        xyz[i * 3] = ((i % 8) as float) * 20.0 - 70.0
+        xyz[i * 3 + 2] = 0.0 - 3000.0 - ((i / 8) as float) * 20.0
+        i = i + 1
+    }
+    yaw[0] = 0.7
+    place(parts, xyz, yaw)
+    cam = core.camera_new(SIDE, SIDE)
+    core.camera_set_far(cam, 1500.0)
+    // The lens through which its error at AWAY is a pixel.
+    core.camera_set_fov(cam, 2.0 * 57.29578 * core.atan2_of(impostor.error(imp) * (SIDE as float) * 0.5, AWAY))
+    middle = core.vec3(imp.centre.x, imp.centre.y, imp.centre.z)
+    v = 0
+    while v < 9 {
+        above = (v & 1) == 1
+        wet = (v & 2) == 2
+        low = (v & 4) == 4
+        name = "side"
+        eye = core.vec3(0.0, imp.centre.y, AWAY)
+        if above {
+            name = "above"
+            eye = core.vec3(0.0, imp.centre.y + AWAY * 0.7660444, AWAY * 0.6427876)
+        }
+        light = core.light_sun(core.vec3(0.4, 0.8, 0.3))
+        if low {
+            light = core.light_sun(core.vec3(0.0 - 0.7, 0.35, 0.0 - 0.6))
+            name = "${name}_low_sun"
+        }
+        if wet { name = "${name}_wet" }
+        vulkan.renderer_set_wetness(r, 0.0)
+        if wet { vulkan.renderer_set_wetness(r, 1.0) }
+        if v == 8 {
+            name = "side_in_a_gale"
+            core.wind_set(1.0, 0.0, 20.0, 0.0)
+            core.wind_set_clock(3.0)
+        }
+        core.camera_set_position(cam, eye)
+        core.camera_look_at(cam, middle)
+        clear(parts)
+        show(parts, false)
+        back = shot(b, cam, light, STILL)
+        show(parts, true)
+        mesh = shot(b, cam, light, STILL)
+        _s = impostor.stand_in(parts, far, AWAY * 0.1)
+        there = shot(b, cam, light, STILL)
+        if core.model_instance_lod_copies(list.get_raw(parts, 0) as *Model, 1) != COPIES { check("${name}: every copy is at the stand-in", false) }
+        judge(name, mesh, there, back)
+        keep_pair(name, mesh, there)
+        free(back)
+        free(mesh)
+        free(there)
+        core.light_free(light)
+        v = v + 1
+    }
+    vulkan.renderer_set_wetness(r, 0.0)
+    core.wind_set(1.0, 0.0, 0.0, 0.0)
+    clear(parts)
+    core.camera_free(cam)
+    free(xyz as ptr)
+    free(yaw as ptr)
+}
+
+// The drive's frames, one after another in one block; how many copies were
+// at the stand-in at its start and at its end, and the most clusters
+// changing in one frame.
+var g_first = 0
+var g_last = 0
+var g_most = 0
+drive(b: *Backend, cam: *Camera, light: *Light, wood: *Model, frames: ptr) {
+    g_most = 0
+    k = 0 - STILL
+    while k < ROAD_FRAMES {
+        // Standing at the start until the picture has settled.
+        along = 0.0
+        if k > 0 { along = SPEED / 60.0 * (k as float) }
+        platform.set_scene_clock(1000.0 + ((k + STILL) as float) / 60.0)
+        core.camera_set_position(cam, core.vec3(0.0, 1.6, 130.0 - along))
+        core.camera_look_at(cam, core.vec3(0.0, 6.0, 0.0 - 70.0 - along))
+        core.backend_render(b, cam, light)
+        if k >= 0 { memcpy(frames + k * SIDE * SIDE * 4, core.backend_frame_pixels(b), (SIDE * SIDE * 4) as long) }
+        if k == 0 { g_first = core.model_instance_lod_copies(wood, 1) }
+        if core.instance_lod_fades(wood) > g_most { g_most = core.instance_lod_fades(wood) }
+        k = k + 1
+    }
+    g_last = core.model_instance_lod_copies(wood, 1)
+}
+
+no_step(b: *Backend, parts: ptr, far: *Model) {
+    xyz = calloc(COPIES * 3, 8) as float[]
+    yaw = calloc(COPIES, 8) as float[]
+    i = 0
+    while i < COPIES {
+        side = ((i % 8) as float) * 16.0 - 64.0
+        if side >= 0.0 { side = side + 16.0 }
+        xyz[i * 3] = side + ((i * 7) % 5) as float
+        xyz[i * 3 + 2] = 0.0 - ((i / 8) as float) * 18.0 + ((i * 11) % 7) as float
+        yaw[i] = (i as float) * 1.7
+        i = i + 1
+    }
+    place(parts, xyz, yaw)
+    clear(parts)
+    cam = core.camera_new(SIDE, SIDE)
+    core.camera_set_far(cam, 1500.0)
+    light = core.light_sun(core.vec3(0.4, 0.8, 0.3))
+    bytes = SIDE * SIDE * 4
+    whole = calloc(ROAD_FRAMES, bytes)
+    mixed = calloc(ROAD_FRAMES, bytes)
+    wood = list.get_raw(parts, 0) as *Model
+    drive(b, cam, light, wood, whole)
+    _s = impostor.stand_in(parts, far, 120.0)
+    drive(b, cam, light, wood, mixed)
+    println("    ${g_first} of ${COPIES} at the stand-in to begin with, ${g_last} at the end, ${g_most} clusters changing at once at most")
+    check("the drive crosses the switch", g_first > g_last && g_first > 0 && g_most > 0)
+    // A block's mean less the trees' own: how far it moves from one frame
+    // to the next.
+    worst = 0.0
+    in_frame = 0
+    wide = 16
+    y = 0
+    while y + wide <= SIDE {
+        x = 0
+        while x + wide <= SIDE {
+            before = 0.0
+            k = 0
+            while k < ROAD_FRAMES {
+                d = 0
+                j = 0
+                while j < wide * wide {
+                    i = k * SIDE * SIDE + (y + j / wide) * SIDE + x + j % wide
+                    d = d + at(mixed, i, 1) - at(whole, i, 1)
+                    j = j + 1
+                }
+                now = (d as float) / ((wide * wide) as float)
+                if k > 0 && fabs(now - before) > worst {
+                    worst = fabs(now - before)
+                    in_frame = k
+                }
+                before = now
+                k = k + 1
+            }
+            x = x + wide
+        }
+        y = y + wide
+    }
+    check("no part of the picture steps from the trees' own (${worst} of 255 at most, in frame ${in_frame})", worst < STEP_BOUND)
+    clear(parts)
+    free(whole)
+    free(mixed)
+    core.camera_free(cam)
+    core.light_free(light)
+    free(xyz as ptr)
+    free(yaw as ptr)
+}
+
+// The files as a program may find them: baked by another version, one of the
+// pictures not there or from another bake.
+refusals(parts: ptr, imp: *Impostor, stem: string) {
+    text, _err = fs.read("${stem}.json")
+    old = string.replace_all(text, "\"version\":${impostor.VERSION}", "\"version\":${impostor.VERSION - 1}")
+    odd = "build/far_impostor/odd"
+    colour, surface = impostor.name_atlases(odd)
+    _a = fs.write("${odd}.json", old)
+    none_old = impostor.load(odd)
+    check("files of the version before are refused (${impostor.last_error()})", old != text && none_old == null &&
+          string.contains(impostor.last_error(), "bake it again") == 1)
+    _b = fs.write("${odd}.json", text)
+    _c = fs.delete(colour)
+    _d = fs.delete(surface)
+    check("and those without their pictures", impostor.load(odd) == null && string.contains(impostor.last_error(), "odd.png") == 1)
+    small = calloc(16 * 16, 4)
+    _e = png.write(colour, small, 16, 16)
+    _f = png.write(surface, small, 16, 16)
+    free(small)
+    none_small = impostor.load(odd)
+    check("and those with another's (${impostor.last_error()})", none_small == null && string.contains(impostor.last_error(), "(16;") == 1)
+    check("no stand-in is made without its textures", impostor.model(imp, 0, 0, impostorspirv.impostor()) == null)
+    check("and without one no part is hidden", !impostor.stand_in(parts, null, 100.0) &&
+          core.model_instance_lod_count(list.get_raw(parts, 0) as *Model) == 0 && core.model_instance_lod_count(list.get_raw(parts, 1) as *Model) == 0)
+}
+
+main() {
+    println("far_impostor: a still model's stand-in far off")
+    jobs.start(4)
+    views_checks()
+
+    println("the bake")
+    _m = fs.mkdir_p("build/far_impostor")
+    wrote = leaftree.write("build/far_impostor/tree", "tree")
+    check("the tree is written as glTF (${wrote})", wrote == "")
+    scene = gltf.load("build/far_impostor/tree.gltf")
+    check("and read (${gltf.last_error()})", scene != null)
+    if scene == null { exit(1) }
+    parts = list.new()
+    k = 0
+    while k < gltf.primitive_count(scene) {
+        m = core.model_clone(gltf.primitive(scene, k))
+        m.position = core.vec3(0.0, 0.0, 0.0)
+        core.model_set_sway(m, core.SWAY_TREE, 1.0, 17.0)
+        list.add_raw(parts, m as ptr)
+        k = k + 1
+    }
+    check("its wood and its leaves", list.size(parts) == 2)
+    imp = impostor.bake(parts)
+    check("it is baked (${impostor.last_error()})", imp != null)
+    if imp == null { exit(1) }
+    side = impostor.atlas_size(imp)
+    println("    ${side} x ${side}, ${impostor.bytes(imp)} bytes on the device, ${impostor.error(imp)} m of error, a pixel at ${impostor.distance(imp, 45.0, 1080.0)} m")
+    check("its two atlases are within the 6.5 MB a kind of model has", impostor.bytes(imp) <= 6500000 as long)
+    beside = impostor.bake_begin(parts, impostor.VIEWS, impostor.CELL)
+    other = impostor.bake_wait(beside)
+    check("baked beside the frames it is the same", other != null &&
+          same_bytes(impostor.albedo_pixels(imp), impostor.albedo_pixels(other), side * side * 4) &&
+          same_bytes(impostor.surface_pixels(imp), impostor.surface_pixels(other), side * side * 4))
+    impostor.free_of(other)
+    saved = impostor.save(imp, "build/far_impostor/tree_far")
+    check("it is written (${saved})", saved == "")
+    read = impostor.load("build/far_impostor/tree_far")
+    check("and read back", read != null && read.views == imp.views && read.cell == imp.cell && fabs(read.error - imp.error) < 0.000001 &&
+          fabs(read.centre.y - imp.centre.y) < 0.000001 && fabs(read.axes.x - imp.axes.x) < 0.000001 && fabs(read.through - imp.through) < 0.000001)
+    impostor.free_of(read)
+    colour, surface = impostor.name_atlases("build/far_impostor/tree_far")
+    a = picture.load(colour)
+    s = picture.load(surface)
+    check("its pictures as they were, the way up a picture is read", a != null && s != null &&
+          same_bytes(picture.pixels(a), impostor.albedo_pixels(imp), side * side * 4) &&
+          same_bytes(picture.pixels(s), impostor.surface_pixels(imp), side * side * 4))
+    if a != null { picture.dispose(a) }
+    if s != null { picture.dispose(s) }
+    refusals(parts, imp, "build/far_impostor/tree_far")
+
+    hooks = impostor.hooks_of(imp)
+    check("the hooks are made (${lithooks.hooks_error(hooks)})", lithooks.hooks_error(hooks) == "")
+    check("and the SPIR-V is theirs (tools/impostor_spirv.ae)", lithooks.hash(hooks) == impostorspirv.impostor().hash)
+    lithooks.hooks_free(hooks)
+
+    if platform.backend_on(platform.API_VULKAN) && vulkan.available() {
+        r = vulkan.renderer_new()
+        vulkan.renderer_set_gi(r, core.GI_SKY)
+        pass = vulkan.backend(r)
+        if core.backend_init(&pass, null, SIDE, SIDE) {
+            println("drawn")
+            core.set_frustum_culling(true)
+            core.backend_set_shadows(&pass, true)
+            core.backend_set_clear_color(&pass, 0.5, 0.6, 0.8)
+            vulkan.renderer_set_taa(r, true)
+            ground = loader.quad(4000.0, 4000.0)
+            core.model_matte(ground, 0.35, 0.42, 0.25)
+            core.model_update_matrix(ground)
+            core.model_recalculate_bounds(ground)
+            core.backend_add_model(&pass, ground)
+            far = impostor.model(imp, vulkan.renderer_load_texture(r, colour), vulkan.renderer_load_data_texture(r, surface), impostorspirv.impostor())
+            check("the stand-in takes its hooks", core.model_has_lit_hooks(far))
+            xyz = calloc(COPIES * 3, 8) as float[]
+            yaw = calloc(COPIES, 8) as float[]
+            place(parts, xyz, yaw)
+            free(xyz as ptr)
+            free(yaw as ptr)
+            k = 0
+            while k < list.size(parts) {
+                core.backend_add_model(&pass, list.get_raw(parts, k) as *Model)
+                k = k + 1
+            }
+            alike(&pass, r, parts, far, imp)
+            no_step(&pass, parts, far)
+            k = 0
+            while k < list.size(parts) {
+                core.backend_remove_model(&pass, list.get_raw(parts, k) as *Model)
+                k = k + 1
+            }
+            core.backend_remove_model(&pass, ground)
+            core.model_free(ground)
+            impostor.dispose(far)
+            core.backend_cleanup(&pass)
+        } else {
+            println("  vulkan: SKIP Vulkan would not start (${vulkan.last_error()})")
+        }
+        vulkan.renderer_free(r)
+    } else {
+        println("  vulkan: SKIP no Vulkan here")
+    }
+    impostor.free_of(imp)
+    k = 0
+    while k < list.size(parts) {
+        core.model_free(list.get_raw(parts, k) as *Model)
+        k = k + 1
+    }
+    list.free(parts)
+    gltf.scene_destroy(scene)
+    if g_failures > 0 {
+        println("far_impostor: ${g_failures} of ${g_checks} checks FAILED")
+        exit(1)
+    }
+    println("far_impostor: all checks passed (${g_checks})")
+}

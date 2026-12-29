@@ -60,6 +60,33 @@ works in both directions: below or above the engine's.
 | engine cutoff 0.6, the material's own 0.25 | 0.44 (the probes', as under an engine cutoff of 0.25) |
 | engine cutoff 0.02, the material's own 0.6 | 11.2 |
 
+What a traced reflection shows is seen through the air before it (#1958).
+The scene's fog lies over the ray's way as over the eye's, so a thing lost
+in the fog is lost in the wet road under it too. Soft particles
+(`core.model_set_soft`: smoke, spray, dust) are in no structure a ray meets;
+`ae3d.airgrid` lays them into three grids of 48 by 48 columns, one in another
+round the eye, their columns 2, 4 and 8 m a side: they go 188 m to each side
+of the eye, however short the mirrors' rays are. A cloud between a road and a
+car hides the car in the road and is seen there itself. A column holds how
+much its smoke stops, at what height it stands and how deep it is; where it
+is spread over more than 4 m it is held as two, so spray on a road under a
+tall plume stays on the road. The ray is marched through the finest grid it
+fits in, a column to a step and at most 16 of them, which is up to 32 m of
+the finest and 128 m of the widest. The grid is coarse: it says how thick the
+air is there, not the outline of a puff. It is laid once a frame, and again
+for a view whose eye is more than 16 m from the one it was laid round. Past
+4096 particles in it some stand for the others. Particles the device moves
+(`particles.gpu`) are not in it, nor is the volumetric fog.
+
+Smoke in a mirror is lit where most of what hides stands: by the sky from
+above, which under a roof is what the irradiance probes hold there (with
+`core.GI_SKY` there are none, and it is the open sky); by the key light, with
+a ray toward it; and by as many lamps as light the surfaces in the mirror
+(`engine.set_reflection_lamps`, none by default and four at most), with a ray
+toward the brightest alone. So at night smoke by a lamp is dark in the wet road
+until a program asks for lamps there, and the clouds' drifting shadow is not on
+it (#2002).
+
 What a ray hits is shaded by the material of the group it hits, and by the
 mesh's own normals between the corners of the triangle, so a car's body,
 glass and wheels are each themselves in a mirror and a round shape of few

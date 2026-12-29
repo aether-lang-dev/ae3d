@@ -46,7 +46,7 @@ exports (
     mesh_norm_x, mesh_norm_y, mesh_norm_z, mesh_u, mesh_v, mesh_index_at, mesh_recalc_normals,
     BoundingSphere, mesh_world_sphere, mesh_local_sphere,
     mesh_world_bounds, mesh_local_bounds,
-    mesh_dirty, mesh_clear_dirty, mesh_vertex_data, mesh_index_data,
+    mesh_dirty, mesh_clear_dirty, mesh_held, mesh_last_places, mesh_last_free, mesh_vertex_data, mesh_index_data,
     mesh_surface_area, mesh_uv_area, mesh_distinct_planes, mesh_extent, mesh_decimate, mesh_decimate_runs, mesh_simplify, mesh_simplify_runs,
     inst_create, inst_destroy, inst_enable_points, inst_is_points, inst_point_data,
     inst_resize, inst_count, inst_set_count, inst_set_trs, inst_set_positions,
@@ -54,7 +54,7 @@ exports (
     inst_has_phases, inst_phase_data, inst_set_phases, inst_set_phase, inst_set_matrix,
     inst_enable_alphas, inst_has_alphas, inst_alpha_data, inst_set_alpha,
     inst_enable_data, inst_has_data, inst_data, inst_set_data, inst_set_datas,
-    inst_remove, inst_enable_colors, inst_has_colors, inst_set_color, inst_compute_bounds, CopyShape, inst_copy_sphere, inst_compute_copy_bounds, inst_fit_copy_bounds, inst_copies_reach,
+    inst_remove, inst_enable_colors, inst_has_colors, inst_set_color, inst_compute_bounds, CopyShape, inst_copy_sphere, inst_widest_point, inst_compute_copy_bounds, inst_fit_copy_bounds, inst_copies_reach,
     inst_bound_x, inst_bound_y, inst_bound_z, inst_bound_radius, inst_matrix_data,
     inst_color_data,
     InstClusters, inst_refit_ordered, inst_cluster, inst_unclustered, inst_clusters, inst_place_of, inst_gather, CLUSTER_TARGET,
@@ -149,6 +149,15 @@ struct GeoMesh {
     jointed: int
     coloured: int
     splatted: int
+    // Where its vertices were in the frame a renderer drew last,
+    // f32[last_count * 4], kept by the first of them moved after it
+    // (keep_last) until the next one is over (mesh_last_free): what their
+    // motion vectors are measured from (#2007). Null for a mesh nobody moves
+    // the vertices of.
+    last: ptr
+    last_count: int
+    held: int                      // a renderer has it, and its vertices are still the same ones
+    moved: int                     // a vertex moved since that frame
 }
 
 // An instance stream: each instance's matrix and, as asked for, its colour,
@@ -254,6 +263,7 @@ mesh_destroy(handle: ptr) {
     if m.indices != null { free(m.indices) }
     if m.skin != null { free(m.skin) }
     if m.uv1 != null { free(m.uv1) }
+    if m.last != null { free(m.last) }
     free(handle)
 }
 
@@ -346,6 +356,7 @@ mesh_push_vertex(handle: ptr, px: float, py: float, pz: float, u: float, v: floa
     s_row[8] = 1.0
     m.dirty = 1
     m.local_known = 0
+    m.held = 0
     index = m.vertex_count
     m.vertex_count = m.vertex_count + 1
     return index
@@ -374,6 +385,7 @@ mesh_append_raw(handle: ptr, vertices: ptr, vertex_count: int, indices: ptr, ind
     }
     m.dirty = 1
     m.local_known = 0
+    m.held = 0
     return 1
 }
 
@@ -386,6 +398,7 @@ mesh_clear(handle: ptr) {
     m.index_count = 0
     m.dirty = 1
     m.local_known = 0
+    m.held = 0
 }
 
 mesh_push_index(handle: ptr, index: int) -> int {
@@ -676,10 +689,73 @@ mesh_v(handle: ptr, i: int) -> float { return vertex_float(handle, i, 4, 0.0) }
 mesh_norm_y(handle: ptr, i: int) -> float { return vertex_float(handle, i, 6, 0.0) }
 mesh_norm_z(handle: ptr, i: int) -> float { return vertex_float(handle, i, 7, 0.0) }
 
+// Every vertex's place as a renderer has it, kept before the first of them
+// moves (#2007). Without the memory for it the mesh is drawn as if its
+// vertices had always been where they are now.
+keep_last(m: *GeoMesh) {
+    m.moved = 1
+    if m.last_count != m.vertex_count {
+        if m.last != null { free(m.last) }
+        m.last = malloc(span(m.vertex_count, 16))
+        m.last_count = m.vertex_count
+    }
+    if m.last == null {
+        m.last_count = 0
+        return
+    }
+    from = (m.vertices as f32[])[0..m.vertex_count * VERTEX_FLOATS]
+    into = (m.last as f32[])[0..m.vertex_count * 4]
+    i = 0
+    while i < m.vertex_count {
+        row = from[i * VERTEX_FLOATS..i * VERTEX_FLOATS + 3]
+        kept = into[i * 4..i * 4 + 4]
+        kept[0] = row[0]
+        kept[1] = row[1]
+        kept[2] = row[2]
+        kept[3] = 1.0
+        i = i + 1
+    }
+}
+
+// A renderer has the mesh as it is now: it is not dirty. Whether its vertices
+// moved in this frame, the first of them since mesh_last_free ended the one
+// before: where they were then is in mesh_last_places. The frame may be drawn
+// by several cameras, the mesh taken again for each and moved in between. One
+// whose vertices were made anew meanwhile (cleared, added to) has none: they
+// are not the same ones.
+mesh_held(handle: ptr) -> bool {
+    if handle == null { return false }
+    m = handle as *GeoMesh
+    m.dirty = 0
+    if m.held != 0 && m.moved != 0 && m.last != null && m.last_count == m.vertex_count { return true }
+    m.held = 1
+    mesh_last_free(handle)
+    return false
+}
+
+// Where the vertices were before they last moved, four floats each (x, y, z
+// and 1), or null.
+mesh_last_places(handle: ptr) -> ptr {
+    if handle == null { return null }
+    return (handle as *GeoMesh).last
+}
+
+// The frame is over: where the vertices are now is where the next of them to
+// move moves from.
+mesh_last_free(handle: ptr) {
+    if handle == null { return }
+    m = handle as *GeoMesh
+    m.moved = 0
+    if m.last != null { free(m.last) }
+    m.last = null
+    m.last_count = 0
+}
+
 set_three(handle: ptr, i: int, k: int, a: float, b: float, c: float) {
     at = slot_of(handle, i)
     if at < 0 { return }
     m = handle as *GeoMesh
+    if k == 0 && m.held != 0 && m.moved == 0 { keep_last(m) }
     s = (m.vertices as f32[])[0..m.vertex_capacity * VERTEX_FLOATS]
     s[at + k] = a
     s[at + k + 1] = b
@@ -2081,7 +2157,8 @@ inst_count(handle: ptr) -> int {
 // count to 0, writes its copies and then raises the count to how many it
 // wrote (filling a level's dressing once) had every write dropped, and drew
 // nothing -- or a refilled stream drew last frame's count of this frame's
-// copies. Only the setters; inst_remove shifts the drawn copies alone.
+// copies. The setters of a whole stream's places, sizes, colours and phases
+// too; inst_remove shifts the drawn copies alone.
 inst_set_count(handle: ptr, count: int) {
     if handle == null { return }
     n = handle as *GeoInstances
@@ -2168,7 +2245,7 @@ inst_set_positions(handle: ptr, xyz: ptr, count: int, sx: float, sy: float, sz: 
     if handle == null || xyz == null || count <= 0 { return }
     n = handle as *GeoInstances
     limit = count
-    if n.count < limit { limit = n.count }
+    if n.capacity < limit { limit = n.capacity }
     src = (xyz as float[])[0..count * 3]
     if n.is_points != 0 {
         p = (n.points as f32[])[0..n.capacity * POINT_FLOATS]
@@ -2280,7 +2357,7 @@ inst_set_positions_yaw(handle: ptr, xyz: ptr, yaw: ptr, count: int, sx: float, s
     if handle == null || xyz == null || yaw == null || count <= 0 { return }
     n = handle as *GeoInstances
     limit = count
-    if n.count < limit { limit = n.count }
+    if n.capacity < limit { limit = n.capacity }
     pass = YawPass { matrices: n.matrices, xyz: xyz, yaw: yaw, sx: sx, sy: sy, sz: sz }
     run_blocks(limit, 8192, (&geometry_yaw_rows_for_pool) as ptr, (&pass) as ptr)
 }
@@ -2289,7 +2366,7 @@ inst_set_colors(handle: ptr, rgb: ptr, count: int) {
     if handle == null || rgb == null || count <= 0 { return }
     n = handle as *GeoInstances
     limit = count
-    if n.count < limit { limit = n.count }
+    if n.capacity < limit { limit = n.capacity }
     src = (rgb as float[])[0..count * 3]
     if n.is_points != 0 {
         p = (n.points as f32[])[0..n.capacity * POINT_FLOATS]
@@ -2357,7 +2434,7 @@ inst_set_point_scales(handle: ptr, scales: ptr, count: int) {
     n = handle as *GeoInstances
     if n.is_points == 0 { return }
     limit = count
-    if n.count < limit { limit = n.count }
+    if n.capacity < limit { limit = n.capacity }
     src = (scales as float[])[0..count]
     p = (n.points as f32[])[0..n.capacity * POINT_FLOATS]
     i = 0
@@ -2403,7 +2480,7 @@ inst_set_phases(handle: ptr, phases: ptr, count: int) {
     if handle == null || phases == null || count <= 0 { return }
     n = handle as *GeoInstances
     limit = count
-    if n.count < limit { limit = n.count }
+    if n.capacity < limit { limit = n.capacity }
     src = (phases as float[])[0..count]
     if n.is_points != 0 {
         p = (n.points as f32[])[0..n.capacity * POINT_FLOATS]
@@ -2727,6 +2804,26 @@ inst_copy_sphere(handle: ptr, i: int, shape: *CopyShape) -> BoundingSphere {
     n = handle as *GeoInstances
     if n == null || i < 0 || i >= n.count { return BoundingSphere { x: 0.0, y: 0.0, z: 0.0, radius: 0.0 } }
     return copy_sphere(n, i, shape)
+}
+
+// The size of the largest point of a stream, as long as it is stretched: how
+// much further than a point of size 1 any of them reaches.
+inst_widest_point(handle: ptr) -> float {
+    if handle == null { return 1.0 }
+    n = handle as *GeoInstances
+    if n.is_points == 0 || n.count <= 0 { return 1.0 }
+    p = (n.points as f32[])[0..n.count * POINT_FLOATS]
+    widest = 0.0
+    i = 0
+    while i < n.count {
+        size = p[i * POINT_FLOATS + 3] as float
+        if size < 0.0 { size = 0.0 - size }
+        long_by = p[i * POINT_FLOATS + 11] as float
+        if long_by > 1.0 { size = size * long_by }
+        if size > widest { widest = size }
+        i = i + 1
+    }
+    return widest
 }
 
 // The sphere holding every copy whole: each copy's own (copy_sphere), as

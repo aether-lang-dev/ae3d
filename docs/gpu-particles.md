@@ -127,7 +127,12 @@ way: `position`, `direction` (and its cone), `rate`, `life`, `speed`,
 (`colour_over_life`, alias of `add_color_key`), `spin`, `stretch`, `seed`,
 `set_area` (a disc), `ground`, `burst`, and the look: `blend` (opaque, alpha,
 added), `glow`, `soft`, `texture` and its flipbook, `set_fire`, `set_heat`,
-`set_smoke`, `set_light`, `set_haze`. `set_trail` is the CPU path's only: an
+`set_smoke`, `set_books` (the texture's frames are several flipbooks one after
+the other, and each particle plays one), `set_light`, `set_haze`, and two of
+the builder's: `size_vary(share)`, each its own size, up to that share larger
+or smaller, and `wind(share)`, carried by the world's wind (`engine.set_wind`)
+and its gusts, the same gust field the grass and trees sway in. Drag is what
+carries them: a particle with no drag feels no wind (#1948). `set_trail` is the CPU path's only: an
 emitter on the kernels is born where it is.
 
 What the kernels' path adds:
@@ -144,9 +149,7 @@ What the kernels' path adds:
 | `along_ribbon(ribbon, lift)` | Along an `ae3d.ribbons` ribbon as it lies, over its ground. |
 | `outward(on)` | Thrown along the shape's normal where born (a ball's radius, a face's normal), in the cone about it. |
 | `size_over_life(t, metres)` | A size curve, up to 8 keys; with none, `size`'s start and end. |
-| `size_vary(share)` | Each its own size, up to that share larger or smaller. |
 | `turbulence(strength, scale)`, `turbulence_speed(m/s)` | Curl noise: a flow with no sources or sinks, so the particles swirl and never bunch up. |
-| `wind(share)` | Carried by the world's wind (`engine.set_wind`) and its gusts, the same gust field the grass and trees sway in. Drag is what carries them: a particle with no drag feels no wind. |
 | `attractor(x, y, z, reach, strength)` | Pulled toward a point (pushed away below 0), falling off to nothing at its reach. |
 | `swirl(x, y, z, reach, strength)` | Pushed round the upright line through a point. |
 | `pushers(strength)` | Pushed away by the world's pushers ([pushers.md](pushers.md)): a walker through the snow, a car through the smoke. |
