@@ -1,0 +1,254 @@
+// ci: engine-optimised -- the cluster builder needs release code. The suite checks pictures and counts.
+// A mesh drawn as clusters is in the opaque depth prepass, at the cut its lit
+// draw takes (#2121). Occlusion is worked out from the prepass's depth: with
+// such a mesh left out it saw what lies under the skin, and laid that part's
+// occlusion on the skin as a dark block of the part's own outline.
+//
+//   - a closed egg of 20,000 triangles with a box 30 mm under its top: with
+//     occlusion by ray, by the screen and with none, the picture is the one
+//     with the egg drawn whole;
+//   - the depth replay makes as many draws as with the meshes drawn whole;
+//   - eggs of two materials drawn as instances, and one with holes cut by its
+//     picture's alpha: the same picture with the prepass and without it.
+//
+// AE3D_PROBE_PNG, a folder, takes the pictures. Headless; SKIP without Vulkan
+// or without a device that draws a cut.
+
+import std.mem
+import std.os
+import ae3d.core
+import ae3d.vulkan
+import ae3d.loader
+import ae3d.picture
+import ae3d.png
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern exit(code: int)
+
+const WIDTH = 480
+const HEIGHT = 270
+const CELLS = 100
+
+var g_failures = 0
+
+check(name: string, ok: bool) {
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        println("  FAIL ${name}")
+        g_failures = g_failures + 1
+    }
+}
+
+// A closed egg 1.4 by 0.8 by 2 m, its top at 0.9 m.
+egg() -> *Model {
+    m = core.model_new()
+    for (j = 0; j <= CELLS; j++) {
+        for (i = 0; i <= CELLS; i++) {
+            down = core.PI * (j as float) / (CELLS as float)
+            round = 2.0 * core.PI * (i as float) / (CELLS as float)
+            x = core.sin_of(down) * core.cos_of(round)
+            y = core.cos_of(down)
+            z = core.sin_of(down) * core.sin_of(round)
+            _v = core.mesh_push_vertex(core.model_mesh(m), core.vec3(0.7 * x, 0.5 + 0.4 * y, z),
+                                       4.0 * (i as float) / (CELLS as float), 4.0 * (j as float) / (CELLS as float),
+                                       core.v3_normalize(core.vec3(x / 0.7, y / 0.4, z)))
+        }
+    }
+    for (j = 0; j < CELLS; j++) {
+        for (i = 0; i < CELLS; i++) {
+            a = j * (CELLS + 1) + i
+            core.mesh_push_triangle(core.model_mesh(m), a, a + 1, a + CELLS + 2)
+            core.mesh_push_triangle(core.model_mesh(m), a, a + CELLS + 2, a + CELLS + 1)
+        }
+    }
+    return m
+}
+
+add(backend: *Backend, m: *Model) -> *Model {
+    core.model_recalculate_bounds(m)
+    core.backend_add_model(backend, m)
+    return m
+}
+
+// The mean of `frames` frames after as many to settle, as bytes: occlusion by
+// ray has a grain of its own each frame, and what is asked is where it lies.
+settled(backend: *Backend, cam: *Camera, light: *Light, name: string, frames: int) -> ptr {
+    for _i in 0..frames { core.backend_render(backend, cam, light) }
+    sums = calloc(WIDTH * HEIGHT * 4, 4)
+    s = (sums as int[])[0..WIDTH * HEIGHT * 4]
+    for _k in 0..frames {
+        core.backend_render(backend, cam, light)
+        pixels = core.backend_frame_pixels(backend)
+        if pixels == null {
+            println("FAIL cluster_prepass: no frame to compare (${vulkan.last_error()})")
+            exit(1)
+        }
+        for i in 0..WIDTH * HEIGHT * 4 { s[i] = s[i] + mem.get_byte(pixels, i) }
+    }
+    out = calloc(WIDTH * HEIGHT, 4)
+    for i in 0..WIDTH * HEIGHT * 4 { mem.set_byte(out, i, s[i] / frames) }
+    free(sums)
+    folder = core.text(os.getenv("AE3D_PROBE_PNG"))
+    if folder != "" { _w = png.write("${folder}/cluster_prepass_${name}.png", out, WIDTH, HEIGHT) }
+    return out
+}
+
+// The pixels where a channel of the two is more than `by` apart.
+differing(a: ptr, b: ptr, by: int) -> int {
+    n = 0
+    for i in 0..WIDTH * HEIGHT {
+        apart = false
+        for c in 0..3 {
+            d = mem.get_byte(a, i * 4 + c) - mem.get_byte(b, i * 4 + c)
+            if d > by || d < 0 - by { apart = true }
+        }
+        if apart { n = n + 1 }
+    }
+    return n
+}
+
+shown(a: ptr) -> int {
+    n = 0
+    for i in 0..WIDTH * HEIGHT {
+        if mem.get_byte(a, i * 4) + mem.get_byte(a, i * 4 + 1) + mem.get_byte(a, i * 4 + 2) > 60 { n = n + 1 }
+    }
+    return n
+}
+
+// The view with every mesh whole, then with the cut: the pixels apart, and
+// whether the replay made as many draws.
+whole_and_cut(r: *VKRenderer, backend: *Backend, cam: *Camera, sun: *Light, name: string, frames: int) -> (int, bool) {
+    vulkan.renderer_set_clusters(r, core.CLUSTERS_OFF)
+    whole = settled(backend, cam, sun, "${name}_whole", frames)
+    whole_draws = r.depth_counts.draws
+    vulkan.renderer_set_clusters(r, core.CLUSTERS_ON)
+    cut = settled(backend, cam, sun, "${name}_cut", frames)
+    cut_draws = r.depth_counts.draws
+    n = differing(whole, cut, 6)
+    println("    ${name}: ${n} of ${shown(whole)} pixels apart, ${whole_draws} draws of the replay whole and ${cut_draws} by the cut")
+    free(whole)
+    free(cut)
+    return n, whole_draws == cut_draws
+}
+
+main() {
+    println("cluster_prepass: what is drawn as clusters is in the depth the occlusion reads")
+    if !vulkan.available() {
+        println("cluster_prepass: SKIP no Vulkan driver (${vulkan.last_error()})")
+        return
+    }
+    r = vulkan.renderer_new()
+    backend = vulkan.backend(r)
+    if !core.backend_init(&backend, null, WIDTH, HEIGHT) {
+        println("cluster_prepass: SKIP Vulkan would not start (${vulkan.last_error()})")
+        vulkan.renderer_free(r)
+        return
+    }
+    vulkan.renderer_set_prepass(r, true)
+    vulkan.renderer_set_clusters(r, core.CLUSTERS_ON)
+    if !vulkan.renderer_prepass(r) || !vulkan.renderer_clusters(r) {
+        println("cluster_prepass: SKIP the device has no prepass or draws no cluster cut")
+        core.backend_cleanup(&backend)
+        vulkan.renderer_free(r)
+        return
+    }
+    vulkan.renderer_set_gi(r, core.GI_SKY)
+
+    ground = add(&backend, loader.cube(1.0))
+    core.model_set_position(ground, 0.0, 0.0 - 0.5, 0.0)
+    core.model_set_scale(ground, 60.0, 1.0, 60.0)
+    core.model_matte(ground, 0.3, 0.3, 0.3)
+    skin = add(&backend, egg())
+    core.model_matte(skin, 0.3, 0.55, 0.4)
+    box = add(&backend, loader.cube(1.0))
+    core.model_set_position(box, 0.0, 0.79, 0.0)
+    core.model_set_scale(box, 0.2, 0.16, 0.25)
+    core.model_matte(box, 0.3, 0.3, 0.3)
+
+    // To the side: three eggs of two materials as instances, a box under the
+    // top of each, and one egg with holes in it.
+    many = add(&backend, egg())
+    core.model_matte(many, 0.5, 0.45, 0.3)
+    other = core.model_own_material(many, core.material_clone(many.material))
+    other.diffuse = core.vec3(0.3, 0.35, 0.6)
+    half = core.mesh_index_count(many.mesh) / 2
+    core.model_add_group(many, many.material, 0, half)
+    core.model_add_group(many, other, half, half)
+    core.model_enable_instancing(many, 3)
+    for k in 0..3 {
+        core.model_set_instance_position(many, k, core.vec3(20.0 + (k as float) * 1.6, 0.0, 0.0))
+        under = add(&backend, loader.cube(1.0))
+        core.model_set_position(under, 20.0 + (k as float) * 1.6, 0.79, 0.0)
+        core.model_set_scale(under, 0.2, 0.16, 0.25)
+        core.model_matte(under, 0.3, 0.3, 0.3)
+    }
+    core.model_set_instance_draw_count(many, 3)
+    texels = calloc(16 * 16, 4)
+    for i in 0..256 {
+        alpha = 1.0
+        if (i % 16) / 4 % 2 == 0 && i / 64 % 2 == 0 { alpha = 0.0 }
+        png.rgba_set(texels, i, 0.8, 0.7, 0.5, alpha)
+    }
+    _p = picture.register_rgba("cluster_prepass#holes", texels, 16, 16)
+    free(texels)
+    holed = add(&backend, egg())
+    core.model_set_position(holed, 24.8, 0.0, 0.0)
+    core.model_matte(holed, 1.0, 1.0, 1.0)
+    core.model_set_texture(holed, "cluster_prepass#holes")
+    core.model_set_cutout(holed, 0.5)
+
+    sun = core.light_sun(core.vec3(0.3, 1.0, 0.4))
+    cam = core.camera_new(WIDTH, HEIGHT)
+    core.camera_set_position(cam, core.vec3(0.0, 2.6, 0.0 - 4.0))
+    core.camera_look_at(cam, core.vec3(0.0, 0.8, 0.0))
+    core.camera_set_fov(cam, 16.0)
+
+    counts = calloc(3, 4)
+    for _i in 0..4 { core.backend_render(&backend, cam, sun) }
+    asked = vulkan.renderer_cut_census(r, counts)
+    c = (counts as int[])[0..3]
+    check("the eggs are drawn as clusters (${c[0]} meshes, ${c[1]} clusters)", asked && c[0] == 3 && c[1] > 0)
+    free(counts)
+
+    vulkan.renderer_set_ssao(r, false, 3.0, 1.0)
+    apart, same = whole_and_cut(r, &backend, cam, sun, "none", 2)
+    check("with no occlusion the egg is the one drawn whole (${apart} pixels)", apart < 60)
+    check("and the replay takes it", same)
+
+    vulkan.renderer_set_ssao(r, true, 3.0, 1.0)
+    vulkan.renderer_set_ray_occlusion(r, false)
+    apart, same = whole_and_cut(r, &backend, cam, sun, "screen", 4)
+    check("the screen's occlusion on it is the whole egg's (${apart} pixels)", apart < 60 && same)
+
+    if vulkan.renderer_ray_query(r) {
+        vulkan.renderer_set_ray_occlusion(r, true)
+        apart, same = whole_and_cut(r, &backend, cam, sun, "ray", 12)
+        check("occlusion by ray shows nothing of the box under it (${apart} pixels)", apart < 60 && same)
+        vulkan.renderer_set_ray_occlusion(r, false)
+    } else { println("    SKIP occlusion by ray: the device does not trace rays") }
+
+    core.camera_set_position(cam, core.vec3(22.4, 3.0, 0.0 - 7.0))
+    core.camera_look_at(cam, core.vec3(22.4, 0.5, 0.0))
+    core.camera_set_fov(cam, 40.0)
+    apart, same = whole_and_cut(r, &backend, cam, sun, "row", 4)
+    check("instances of two materials and an egg with holes: occlusion is the whole meshes' (${apart} pixels)", apart < 150 && same)
+
+    vulkan.renderer_set_ssao(r, false, 3.0, 1.0)
+    before = settled(&backend, cam, sun, "row_replay", 2)
+    vulkan.renderer_set_prepass(r, false)
+    without = settled(&backend, cam, sun, "row_no_replay", 2)
+    n = differing(before, without, 2)
+    check("the cut over its own depth is the cut without it (${n} pixels)", n < 60)
+    free(before)
+    free(without)
+
+    core.backend_cleanup(&backend)
+    vulkan.renderer_free(r)
+    if g_failures > 0 {
+        println("cluster_prepass: ${g_failures} FAILED")
+        exit(1)
+    }
+    println("cluster_prepass: all checks passed")
+}
