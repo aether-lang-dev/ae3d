@@ -128,7 +128,8 @@ struct Eye {
     float ray_reach;
     int ray_frame;
     int film;
-    char ae_pad1[12];
+    int wide_lights;
+    char ae_pad1[8];
 };
 static_assert(sizeof(Eye) == 288, "Eye: std140");
 static_assert(__builtin_offsetof(Eye, view_projection) == 0, "Eye.view_projection: std140");
@@ -145,6 +146,7 @@ static_assert(__builtin_offsetof(Eye, capture) == 260, "Eye.capture: std140");
 static_assert(__builtin_offsetof(Eye, ray_reach) == 264, "Eye.ray_reach: std140");
 static_assert(__builtin_offsetof(Eye, ray_frame) == 268, "Eye.ray_frame: std140");
 static_assert(__builtin_offsetof(Eye, film) == 272, "Eye.film: std140");
+static_assert(__builtin_offsetof(Eye, wide_lights) == 276, "Eye.wide_lights: std140");
 
 struct DrawMaterial {
     packed_float3 diffuse;
@@ -3435,7 +3437,15 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
     }
     float f90 = 1.0 - (material.grazing_loss + (1.0 - material.grazing_loss) * (1.0 - told.w)) * (1.0 - metal_) * (1.0 - wet_mirror);
     float3 again = ae3d_shaders_lit_sent_on(f0, ndotv, adjusted, shading, brdf_lut, ae_smp_brdf_lut);
-    float2 lobe = ae3d_shaders_lit_grain_lobe(adjusted, brush, aniso.x, grain.strength);
+    float by_lights = adjusted;
+    float coat_by_lights = coat_rough;
+    float3 again_by_lights = again;
+    if (eye.wide_lights != 0) {
+        by_lights = 1.0;
+        coat_by_lights = 1.0;
+        again_by_lights = ae3d_shaders_lit_sent_on(f0, ndotv, 1.0, shading, brdf_lut, ae_smp_brdf_lut);
+    }
+    float2 lobe = ae3d_shaders_lit_grain_lobe(by_lights, brush, aniso.x, grain.strength);
     float3 about = ae3d_shaders_lit_grain_normal(norm, view_dir, grain, adjusted);
     float shaded0 = 1.0;
     if (cascades.on != 0 && shading.shadows != 0) {
@@ -3480,10 +3490,10 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
                 continue;
             }
         }
-        DirectLight dl = ae3d_shaders_lit_direct_light(world.lights[i], norm, view_dir, albedo, f0, f90, ndotv, adjusted, metal_, again, coat, coat_rough, coat_n, lobe, grain.along, FragPos, shading, material);
+        DirectLight dl = ae3d_shaders_lit_direct_light(world.lights[i], norm, view_dir, albedo, f0, f90, ndotv, by_lights, metal_, again_by_lights, coat, coat_by_lights, coat_n, lobe, grain.along, FragPos, shading, material);
         lo = lo + (i == 0 ? (dl.lit * shaded + dl.through * shaded_back) * sunlit : dl.lit + dl.through);
     }
-    if (material.glitter > 0.0 && world.light_count > 0 && world.lights[0].kind == 1) {
+    if (material.glitter > 0.0 && eye.wide_lights == 0 && world.light_count > 0 && world.lights[0].kind == 1) {
         lo = lo + ae3d_shaders_lit_glitter(norm, view_dir, world.lights[0], FragPos, material) * sunlit * shaded;
     }
     if (grid.dims.w > 0.5) {
@@ -3524,7 +3534,7 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
                 continue;
             }
             float fade_out = 1.0 - smoothstep(0.75 * cl.reach, cl.reach, sqrt(far2));
-            DirectLight ldl = ae3d_shaders_lit_direct_light(lamp, norm, view_dir, albedo, f0, f90, ndotv, adjusted, metal_, again, coat, coat_rough, coat_n, lobe, grain.along, FragPos, shading, material);
+            DirectLight ldl = ae3d_shaders_lit_direct_light(lamp, norm, view_dir, albedo, f0, f90, ndotv, by_lights, metal_, again_by_lights, coat, coat_by_lights, coat_n, lobe, grain.along, FragPos, shading, material);
             float3 lit = (ldl.lit + ldl.through) * fade_out;
             float shade = 1.0;
             if (shading.shadows != 0 && dot(lit, float3(0.333)) > 0.002) {

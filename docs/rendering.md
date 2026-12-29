@@ -1119,7 +1119,12 @@ hall's around it. The sky in its faces is drawn without the sun's disc, as
 the sky's own capture is: the key light is the sun, and its highlight is the
 lit pass's own. Drawn into a face, a sun of a few texels at up to 512 times
 the frame's white was spread over the box by the probe's filtered levels, and
-a car carried with its probe read white (#1539).
+a car carried with its probe read white (#1539). For the same reason a light's
+highlight in a face is a fully rough surface's (#2070): where a wet road or a
+polished floor flashes depends on where the eye is, and a flash taken at the
+probe's point would be laid on everything in the box. The light is kept and
+spread, as Unreal draws its reflection captures; what the window shows of the
+road is not changed. A shader of your own reads it as `eye.wide_lights`.
 
 A probe that moves with what it is about, the car a race follows, is
 refreshed: `engine.reflection_probe_set_refresh(e, id, faces)` draws
@@ -2187,8 +2192,9 @@ drops for the air the pane sweeps, so a few fall on it at rest and it is
 sprayed at speed. A drop hangs until gravity, the wind over the pane or the
 pull of a corner is harder than its edge holds (Furmidge's balance: 2.3 mm of
 radius on clean glass upright and still, a third of that at speed), then runs,
-leaves beads and a wet line, takes in what it meets and washes the dirt under
-it. The wind is the camera's own speed against the world's; `set_air` states
+takes in what it meets and washes the dirt under it. The wet line behind it
+draws together into a thread that parts into beads, so at speed the glass is
+dotted along the wind. The wind is the camera's own speed against the world's; `set_air` states
 another, and `set_gusts` how far it strays, which is what sets off the drops
 that hang on the edge of letting go.
 
@@ -3613,6 +3619,13 @@ sky nothing is cast, and the key light's shadow maps are not drawn. A light that
 shines from under the clouds sets `under_clouds` on itself and keeps all of its
 light, as the weather's lightning does (`tests/test_overcast_sun.ae`).
 
+A closed sky is about three times as bright overhead as at the horizon (the
+CIE's overcast sky), so the ground gets its light from above and a wet road
+mirrors a low, even brightness. Above, the same frame with a sky brightest at
+its horizon:
+
+![A wet road under rain: a sky brightest at the horizon, and one brightest overhead](images/wet-road-overcast.jpg)
+
 A program that simulates the water on its ground, because its grip goes by it,
 gives it to the weather:
 
@@ -4307,9 +4320,30 @@ refits each frame the figure is selected. It consumes one slot in the
 existing skinned figure budget. Models outside the budget still cast
 into the shadow maps.
 
-Use an opaque, single-material mesh. Material groups, cutouts, morphs,
-an incompatible skin or a static mesh visible in ray reflections keep
-the original geometry. The full mesh stays resident for these cases.
+Use an opaque model. One with a cutout or a transparent material, morphs or
+an incompatible skin keeps the original geometry. The full mesh stays
+resident for these cases. A model of several materials gives the probes
+their mean, as it does without a proxy. With ray reflections on a static model is in the
+structure twice, its proxy for the rays above and its own mesh for the
+mirrors, which read its normals and UVs (#1993).
+
+An instanced model's copies need no proxy for their distance. Each is met
+at the level the camera draws it at (`core.model_add_instance_lod`), by
+every kind of ray, and one hidden past its last distance is not met. So a
+shadow agrees with the surface it falls on. A mirror loses nothing by it:
+the way from the eye over the glass to a copy is at least as long as the way
+straight to it, so no copy shows larger in a flat or bulging mirror than the
+picture draws it. A stand-in (`core.model_add_instance_stand_in`), a picture
+turned to the camera, is met as the mesh that casts its shadow.
+
+![Balls of 6,000 triangles in distance levels of 120 and 30 over a smooth floor, drawn as far as 60 m: on the left the rays met all of them at full detail, on the right as they are drawn](images/ray-levels.jpg)
+
+Over 9,600 standing copies of 20,000 triangles with two levels, at 1920x1080
+on an RTX 4070 Ti, the shadow, occlusion and mirror rays take 0.14 ms where
+they took 0.16 at full detail, and 0.09 with a proxy of 120 triangles, whose
+second set of records adds 0.02 ms to the structure. The camera going by at
+20 m/s has 40 records of 9,601 written a frame.
+
 A custom proxy costs extra GPU memory. The original mesh's vertex
 readback is unavailable while the ray pass poses only its proxy.
 
