@@ -450,7 +450,7 @@ Each pixel follows its ray into the three pictures by their depth and mixes
 what it finds by how near each view is, so the picture turns without a step
 as the camera goes round. This is the octahedral impostor
 [Arycama's notes on impostors](https://arycama.github.io/2024/10/05/Imposters.html)
-describe, with three things of its own:
+describe, with four things of its own:
 
 - **The light is the scene's.** The hook gives the lit shader an albedo, a
   normal, a roughness and a place, and the shader does the rest, so the sun,
@@ -463,8 +463,14 @@ describe, with three things of its own:
   unnormalised means: how short one is says how far they were spread, and
   each texel's normal is taken that far from the mean, the same way each
   frame. Solid surfaces keep their mean.
-- **Thin things stay.** Where a texel is smaller than a pixel the share it
-  covers is kept as a share of the pixels, by a grain that is not the fade's.
+- **Thin things stay.** The share a texel covers is kept as a share of the
+  pixels, by a grain that is not the fade's. The grain is moved on by where
+  the copy stands, so a tree behind another fills the holes of the one before
+  it as its model would, and a copse six deep hides the sky as six rows do.
+- **A tall model is not smeared.** A pine's cell is a square of texels three
+  times as high as they are wide, and a pixel over it is read at the mip of
+  its shorter side, in up to four places along the longer one, as an
+  anisotropic filter reads a floor.
 
 **The change** is made by the copies' distance levels
 ([below](#distance-levels-for-an-instanced-models-still-copies)):
@@ -489,8 +495,10 @@ before goes on there.
 `tests/test_far_impostor.ae` bakes a tree from a glTF file and holds the
 stand-in to it at that distance: from the side and from above, dry and wet,
 under a high sun and a low one, what it covers, its colour over the whole and
-block by block; and along a drive at 80 m/s across the change, that no part
-of the picture steps from what the trees alone would show.
+block by block; that a copse one, two and six rows deep takes as much of the
+sky's light as its trees' own triangles, seen eight times nearer, and is as
+dark; and along a drive at 80 m/s across the change, that no part of the
+picture steps from what the trees alone would show.
 `benchmarks/bench_far_scenery.ae` measures a wood along a road with and
 without them.
 
