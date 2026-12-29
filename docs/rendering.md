@@ -2187,8 +2187,9 @@ drops for the air the pane sweeps, so a few fall on it at rest and it is
 sprayed at speed. A drop hangs until gravity, the wind over the pane or the
 pull of a corner is harder than its edge holds (Furmidge's balance: 2.3 mm of
 radius on clean glass upright and still, a third of that at speed), then runs,
-leaves beads and a wet line, takes in what it meets and washes the dirt under
-it. The wind is the camera's own speed against the world's; `set_air` states
+takes in what it meets and washes the dirt under it. The wet line behind it
+draws together into a thread that parts into beads, so at speed the glass is
+dotted along the wind. The wind is the camera's own speed against the world's; `set_air` states
 another, and `set_gusts` how far it strays, which is what sets off the drops
 that hang on the edge of letting go.
 
@@ -3516,6 +3517,13 @@ sky's own light, which is read from the sky they are drawn on. Under a closed
 sky nothing is cast, and the key light's shadow maps are not drawn. A light that
 shines from under the clouds sets `under_clouds` on itself and keeps all of its
 light, as the weather's lightning does (`tests/test_overcast_sun.ae`).
+
+A closed sky is about three times as bright overhead as at the horizon (the
+CIE's overcast sky), so the ground gets its light from above and a wet road
+mirrors a low, even brightness. Above, the same frame with a sky brightest at
+its horizon:
+
+![A wet road under rain: a sky brightest at the horizon, and one brightest overhead](images/wet-road-overcast.jpg)
 
 A program that simulates the water on its ground, because its grip goes by it,
 gives it to the weather:
