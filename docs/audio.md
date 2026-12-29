@@ -721,9 +721,50 @@ its own law and not pitched:
 ```aether
 road = car.road_wave(192000)   // 4 s: a shorter loop is heard to repeat
 level = car.road_level(27.8, spec_mass, 110.0)
-car.surface_sound(c, 0, road, 192000, 48000, 27.8, level, car.ROAD_LAW, false)
+car.surface_sound(c, 0, road, 192000, 48000, 27.8, level, car.ROAD_LAW, false, car.ROAD_LOAD)
 free(road)
 ```
+
+The last value is how many dB louder the ground is for each tenfold of the
+load its tyres carry over the car's weight. The report has 7 dB(A) a tenfold
+of a vehicle's weight, which `car.ROAD_LOAD` is. A car pressed down by its
+wings or through a dip is then heard to be, and one light over a crest goes
+quiet. Left out, the load does not come into it.
+
+### A road that gets wet (#1942)
+
+A ground can have a second sound over its own, with its own loop, level and
+law of speed, and a share from 0 to 1 that the game moves:
+
+```aether
+water = car.wet_road_wave(192000)
+car.surface_layer(c, 0, water, 192000, 48000, 27.8, car.wet_road_level(27.8, spec_mass, 110.0))
+free(water)
+// every frame, or as it changes
+car.surface_layer_share(c, 0, engine.wetness(e))
+```
+
+None of it is heard until a share is given. The share is how much of the
+ground it covers, so it is heard as the root of it, as power adds. It is
+eased as a wheel's coming onto a ground is. For water it is the share of the
+road under a film, which is what `engine.wetness` is. A damp road with no
+film on it sounds as it does dry (IMAGINE D11, 2006, section 4.3.5). The
+ground's own sound goes on under it, as it was.
+
+`car.wet_road_wave` and `car.wet_road_level` are what LR 601 heard on wet
+roads less what it heard on the same roads dry:
+
+- its spectrum has nothing to speak of under 800 Hz, its most at 2 to
+  2.5 kHz, and is 8 dB under that at 12.5 kHz (figures 17 and 18);
+- its level rises 24 dB a tenfold of speed (`car.WET_LAW`), where a dry
+  road's rises 30. It is 11 dB(A) over the dry road at 40 km/h and 6.5 at
+  100 in the report (table 4), and 10.2 and 7.8 here, laid over the dry
+  road's law above. So the wetness is heard most at low speed.
+
+The layer is not only for water: snow or leaves on a road are the same call
+with another loop. `car.surface_heard` and `car.surface_source` take
+`car.GROUND_OVER` for it. `tests/test_road_sound` holds the mix with it and
+without it.
 
 ### Shifts, the limiter and backfires
 
