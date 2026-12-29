@@ -54,7 +54,9 @@ struct Draw {
     int last_places;
     int shelter;
     float shelter_fall;
-    char ae_pad0[12];
+    float point_pixel;
+    float lens_spread;
+    float lens_focus;
     float4 streak;
     float4 drift_low;
     float4 drift_size;
@@ -89,6 +91,9 @@ static_assert(__builtin_offsetof(Draw, streak_rest) == 260, "Draw.streak_rest: s
 static_assert(__builtin_offsetof(Draw, last_places) == 264, "Draw.last_places: std140");
 static_assert(__builtin_offsetof(Draw, shelter) == 268, "Draw.shelter: std140");
 static_assert(__builtin_offsetof(Draw, shelter_fall) == 272, "Draw.shelter_fall: std140");
+static_assert(__builtin_offsetof(Draw, point_pixel) == 276, "Draw.point_pixel: std140");
+static_assert(__builtin_offsetof(Draw, lens_spread) == 280, "Draw.lens_spread: std140");
+static_assert(__builtin_offsetof(Draw, lens_focus) == 284, "Draw.lens_focus: std140");
 static_assert(__builtin_offsetof(Draw, streak) == 288, "Draw.streak: std140");
 static_assert(__builtin_offsetof(Draw, drift_low) == 304, "Draw.drift_low: std140");
 static_assert(__builtin_offsetof(Draw, drift_size) == 320, "Draw.drift_size: std140");
@@ -569,7 +574,11 @@ static float2 ae3d_shaders_lit_dry_kept(float3 a, float3 b, constant WorldState&
     return kept;
 }
 
-static StreakPlace ae3d_shaders_lit_streak_place(int which, float3 point, float widest, float own, float lands, constant Draw& draw, constant Eye& eye, constant WorldState& world) {
+static float ae3d_shaders_lit_point_least(constant Draw& draw) {
+    return draw.point_pixel > 0.0 ? draw.point_pixel * 2.34 : 0.0025;
+}
+
+static StreakPlace ae3d_shaders_lit_streak_place(int which, float3 point, float widest, float own, float2 lens, float lands, constant Draw& draw, constant Eye& eye, constant WorldState& world) {
     float3 whole = draw.streak.xyz;
     float3 a = point - whole * 0.5;
     float2 open_air = ae3d_shaders_lit_dry_kept(a, point + whole * 0.5, world);
@@ -578,7 +587,8 @@ static StreakPlace ae3d_shaders_lit_streak_place(int which, float3 point, float 
     float3 along = whole * max(kept.y - kept.x, 0.0);
     float3 middle = from + along * 0.5;
     float t = clamp(dot(eye.position - from, along) / max(dot(along, along), 0.000001), 0.0, 1.0);
-    float nearest = length(eye.position - from - along * t);
+    float3 near_end = from + along * t;
+    float nearest = length(eye.position - near_end);
     float3 to_eye = eye.position - middle;
     float3 forward = to_eye / max(length(to_eye), 0.0001);
     float3 across = whole - forward * dot(whole, forward);
@@ -587,22 +597,26 @@ static StreakPlace ae3d_shaders_lit_streak_place(int which, float3 point, float 
     float3 upright = dot(side, side) > 0.000001 ? normalize(cross(forward, side)) : float3(0.0, 0.0, 1.0);
     float3 up = seen_long > 0.0001 ? across / seen_long : upright;
     float3 right = cross(up, forward);
-    float wide = clamp(nearest * 0.0025, min(own, widest), widest);
+    float least = ae3d_shaders_lit_point_least(draw);
+    float sharp = clamp(nearest * least, min(own, widest), widest);
     float fade = draw.streak.w > 0.0 ? clamp(nearest / draw.streak.w - 1.0, 0.0, 1.0) : 1.0;
-    float share = min((draw.streak_rest + wide) / (seen_long + wide), 1.0);
-    float slight = clamp((0.0025 - widest / max(nearest, 0.0001)) / 0.0015, 0.0, 1.0);
-    float thin = pow(share, 0.5 - 0.5 * slight);
+    float share = min((draw.streak_rest + sharp) / (seen_long + sharp), 1.0);
+    float slight = clamp((least - widest / max(nearest, 0.0001)) / (least * 0.6), 0.0, 1.0);
+    float thin = max(share, 0.04 + 0.06 * slight);
     float many = share / thin;
     uint turn = uint(which) * uint(-1640531527);
     float place = float((turn >> 8u)) / 16777216.0;
     float drawn = clamp((many * 1.15 - place) / (many * 0.15), 0.0, 1.0);
-    float seen = kept.y > kept.x ? fade * thin * drawn : 0.0;
-    float shown = seen > 0.0 ? 1.0 : 0.0;
+    float off = lens.x * (dot(eye.depth_plane.xyz, near_end) + eye.depth_plane.w - lens.y);
+    float wide = off * off > 0.0 ? sqrt(sharp * sharp + off * off) : sharp;
+    float spread = sharp * (seen_long + sharp) / (wide * (seen_long + wide));
+    float seen = kept.y > kept.x ? fade * thin * drawn * spread : 0.0;
+    float shown = seen > 0.002 ? 1.0 : 0.0;
     return StreakPlace{float4x4(float4(right * (wide * shown), 0.0), float4((along + up * wide) * shown, 0.0), float4(forward * (wide * shown), 0.0), float4(middle, 1.0)), seen};
 }
 
-static float ae3d_shaders_lit_splash_left(float3 p, constant Draw& draw, texture2d<float> shelter_map, sampler ae_smp_shelter_map, constant Overhead& overhead) {
-    int k = (draw.shelter - 1) * 4;
+static float ae3d_shaders_lit_splash_left(float3 p, int tile, texture2d<float> shelter_map, sampler ae_smp_shelter_map, constant Overhead& overhead) {
+    int k = (tile - 1) * 4;
     float4 r0 = overhead.rows[k];
     float4 r1 = overhead.rows[k + 1];
     float4 r2 = overhead.rows[k + 2];
@@ -639,12 +653,28 @@ static float ae3d_shaders_lit_splash_left(float3 p, constant Draw& draw, texture
     return mix(mix(e00, e10, sx), mix(e01, e11, sx), sy) * r3.w - dot(r2.xyz, p) - r2.w;
 }
 
+static uint ae3d_shaders_lit_splash_turn(int which) {
+    return uint(which) * uint(-1640531527);
+}
+
+static float ae3d_shaders_lit_splash_kind(int which) {
+    uint h = ae3d_shaders_lit_splash_turn(which) * uint(-1028477379);
+    h = h ^ h >> 15u;
+    return float((h * uint(-2048144777) >> 8u)) / 16777216.0;
+}
+
+static bool ae3d_shaders_lit_splash_is_ring(int which, constant Draw& draw) {
+    return fract(ae3d_shaders_lit_splash_kind(which) * 256.0) < draw.streak.w;
+}
+
 static StreakPlace ae3d_shaders_lit_splash_place(int which, float3 point, float across, float tall, constant Draw& draw, constant Eye& eye, constant WorldState& world, texture2d<float> shelter_map, sampler ae_smp_shelter_map, constant Overhead& overhead) {
     StreakPlace nowhere = StreakPlace{float4x4(float4(0.0), float4(0.0), float4(0.0), float4(eye.position, 1.0)), 0.0};
     if (draw.shelter <= 0) {
         return nowhere;
     }
-    float3 way = overhead.rows[(draw.shelter - 1) * 4 + 2].xyz;
+    int sheds = draw.shelter / 16;
+    int tile = draw.shelter - sheds * 16;
+    float3 way = overhead.rows[(tile - 1) * 4 + 2].xyz;
     if (way.y > -0.05) {
         return nowhere;
     }
@@ -652,9 +682,14 @@ static StreakPlace ae3d_shaders_lit_splash_place(int which, float3 point, float 
     float2 corner = float2(draw.drift_low.x - lean.x * eye.position.y, draw.drift_low.z - lean.y * eye.position.y);
     float2 at = float2(corner.x + draw.drift_size.x * fract((point.x - corner.x) / draw.drift_size.x), corner.y + draw.drift_size.z * fract((point.z - corner.y) / draw.drift_size.z));
     float3 over = float3(at.x + lean.x * eye.position.y, eye.position.y, at.y + lean.y * eye.position.y);
-    float left = ae3d_shaders_lit_splash_left(over, draw, shelter_map, ae_smp_shelter_map, overhead);
+    float left = ae3d_shaders_lit_splash_left(over, tile, shelter_map, ae_smp_shelter_map, overhead);
     if (left > 900000.0) {
         return nowhere;
+    }
+    if (sheds > 0) {
+        if (ae3d_shaders_lit_shelter_left(over, sheds, shelter_map, ae_smp_shelter_map, overhead) - ae3d_shaders_lit_shelter_left(over, tile, shelter_map, ae_smp_shelter_map, overhead) > 0.01) {
+            return nowhere;
+        }
     }
     float3 land = over + way * left;
     float2 kept = ae3d_shaders_lit_dry_kept(land, land + float3(0.0, 0.02, 0.0), world);
@@ -668,18 +703,44 @@ static StreakPlace ae3d_shaders_lit_splash_place(int which, float3 point, float 
     float3 side = cross(float3(0.0, 1.0, 0.0), forward);
     float3 right = dot(side, side) > 0.000001 ? normalize(side) : float3(1.0, 0.0, 0.0);
     float3 up = normalize(mix(float3(0.0, 1.0, 0.0), cross(forward, right), forward.y * forward.y));
-    float grown = max(off * 0.0025 / max(across, 0.0001), 1.0);
+    float grown = max(off * ae3d_shaders_lit_point_least(draw) / max(across, 0.0001), 1.0);
     float reach = min(draw.drift_size.x, draw.drift_size.z) * 0.5;
     float inside = clamp((reach - length(land - draw.drift_low.xyz - draw.drift_size.xyz * 0.5)) / (reach * 0.3), 0.0, 1.0);
     float many = inside / (grown * grown);
-    uint turn = uint(which) * uint(-1640531527);
-    float place = float((turn >> 8u)) / 16777216.0;
+    float place = float((ae3d_shaders_lit_splash_turn(which) >> 8u)) / 16777216.0;
     float drawn = clamp((many * 1.15 - place) / max(many * 0.15, 0.000001), 0.0, 1.0);
-    float seen = drawn * (1.0 - age * age);
-    float shown = seen > 0.0 ? grown : 0.0;
-    float wide = across * shown * (0.7 + 0.6 * fract(place * 64.0)) * (0.35 + 0.65 * sqrt(age));
-    float high = tall * shown * (0.7 + 0.6 * fract(place * 4096.0)) * (0.2 + 3.2 * age * (1.0 - age));
-    return StreakPlace{float4x4(float4(right * wide, 0.0), float4(up * high, 0.0), float4(forward * wide, 0.0), float4(land + up * (high * 0.5), 1.0)), seen};
+    float own = 0.35 - 0.32 * log(1.0 - 0.96 * fract(place * 64.0));
+    bool ring = ae3d_shaders_lit_splash_is_ring(which, draw);
+    float wide0 = across * grown * own * (0.35 + 0.65 * sqrt(age));
+    float high0 = tall * grown * own * (0.75 + 0.5 * fract(place * 4096.0)) * (0.2 + 3.2 * age * (1.0 - age));
+    float wide = ring ? across * grown * own * (0.2 + 1.8 * age) : wide0;
+    float high = ring ? wide : high0;
+    float3 stands = ring ? cross(right, float3(0.0, 1.0, 0.0)) : up;
+    float3 foot = ring ? float3(0.0, 0.005 + 0.001 * off, 0.0) : up * (high0 * 0.5);
+    float3 past = draw.streak.xyz - forward * dot(draw.streak.xyz, forward);
+    float gone = length(past);
+    float3 dir = gone > 0.0001 ? past / gone : float3(0.0);
+    float r_along = dot(right, dir);
+    float u_along = dot(stands, dir);
+    float extent = max(abs(r_along) * wide + abs(u_along) * high, 0.0001);
+    float drawn_out = gone > 0.0001 ? gone / extent : 0.0;
+    float spread = 1.0 / (1.0 + drawn_out);
+    float seen = drawn * (1.0 - age * age) * spread * clamp((spread - 0.06) / 0.09, 0.0, 1.0);
+    float shown = seen > 0.002 ? 1.0 : 0.0;
+    return StreakPlace{float4x4(float4((right + dir * (r_along * drawn_out)) * (wide * shown), 0.0), float4((stands + dir * (u_along * drawn_out)) * (high * shown), 0.0), float4(forward * (wide * shown), 0.0), float4(land + foot, 1.0)), seen};
+}
+
+static float2 ae3d_shaders_lit_splash_uv(int which, float2 inTexCoord, constant Draw& draw) {
+    if (draw.flip_columns <= 0 || draw.flip_rows <= 0) {
+        return inTexCoord;
+    }
+    float kind = ae3d_shaders_lit_splash_kind(which);
+    int last = draw.flip_columns * draw.flip_rows - 1;
+    int any = min(int((kind * float(last))), last - 1);
+    int frame = ae3d_shaders_lit_splash_is_ring(which, draw) ? last : any;
+    float u = fract(kind * 4096.0) < 0.5 ? inTexCoord.x : 1.0 - inTexCoord.x;
+    int row = frame / draw.flip_columns;
+    return float2((float((frame - row * draw.flip_columns)) + u) / float(draw.flip_columns), 1.0 - (float(row) + 1.0 - inTexCoord.y) / float(draw.flip_rows));
 }
 
 static float ae3d_shaders_lit_row_float(int f, const device float4* skin_rows) {
@@ -1033,11 +1094,13 @@ vertex ae_lit_vertex_out ae_lit_vertex_vertex(
         }
         model_matrix = float4x4(draw.model[0] * point.w, draw.model[1] * point.w, draw.model[2] * point.w, float4(point.xyz, 1.0));
         if (draw.billboard == 3) {
-            StreakPlace placed = ae3d_shaders_lit_streak_place(int(ae_instance_id), point.xyz, length(draw.model[0].xyz) * point.w, length(draw.model[1].xyz) * point.w, lands, draw, eye, world);
+            StreakPlace placed = ae3d_shaders_lit_streak_place(int(ae_instance_id), point.xyz, length(draw.model[0].xyz) * point.w, length(draw.model[1].xyz) * point.w, float2(draw.lens_spread, draw.lens_focus), lands, draw, eye, world);
             model_matrix = placed.frame;
             particle_alpha = particle_alpha * placed.alpha;
         } else if (draw.billboard == 4) {
             StreakPlace splash = ae3d_shaders_lit_splash_place(int(ae_instance_id), point.xyz, length(draw.model[0].xyz) * point.w, length(draw.model[1].xyz) * point.w, draw, eye, world, shelter_map, ae_smp_shelter_map, overhead);
+            tex_coord = ae3d_shaders_lit_splash_uv(int(ae_instance_id), inTexCoord, draw);
+            flip_next = float3(0.0, 0.0, -1.0);
             model_matrix = splash.frame;
             particle_alpha = particle_alpha * splash.alpha;
         } else if (draw.billboard > 0) {

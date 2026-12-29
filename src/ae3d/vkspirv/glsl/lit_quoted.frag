@@ -207,6 +207,9 @@ struct Draw {
     int last_places;
     int shelter;
     float shelter_fall;
+    float point_pixel;
+    float lens_spread;
+    float lens_focus;
     vec4 streak;
     vec4 drift_low;
     vec4 drift_size;
