@@ -32,6 +32,14 @@
 // The menus' raw reads are latched the same way, so a click shorter than a
 // frame clicks. A gamepad is polled, not called back, and is read as it is.
 //
+// A wheel, pedals, a flight stick -- any joystick, by its own axes and
+// buttons -- binds beside them, to a device by its key (ae3d.joystick,
+// docs/joysticks.md), and `joystick_map` keeps those bindings and the
+// calibrations as one JSON text for the game's settings:
+//
+//     input.bind_joystick_axis(in, "steer", wheel, 0, 1.0)
+//     input.bind_joystick_button(in, "gear_up", wheel, 4)
+//
 // Typed text (#484) is the characters the system made of the keys -- a
 // shifted letter, a layout's own, an accent -- as code points, this frame's
 // (`typed_count`, `typed_char`), what a text field takes; `inject_text`
@@ -43,8 +51,10 @@
 import std.list
 import std.heap
 import std.string
+import std.json
 import ae3d.core
 import ae3d.platform
+import ae3d.joystick
 
 exports (
     Input, Action,
@@ -59,6 +69,7 @@ exports (
     set_gamepad_enabled, gamepad_present, action_count, action_at, action_named,
     inject_key, inject_mouse, inject_button, inject_pad_axis, inject_cursor, inject_scroll, inject_scroll_precise, inject_scroll_x, inject_clear,
     inject_text, typed_count, typed_char, raw_typed_count, raw_typed_char,
+    joysticks, bind_joystick_axis, bind_joystick_button, unbind_joysticks, joystick_binding_count, joystick_binding, joystick_map, set_joystick_map, JoystickBinding,
     raw_pressed, raw_key, raw_mouse, raw_button, raw_scroll, raw_scroll_x, raw_scroll_precise, set_blocked, blocked, TYPED_MAX
 )
 
@@ -99,10 +110,20 @@ const PAD_AXES = 6
 // percent off centre and a camera that took it drifted.
 const DEADZONE = 0.15
 
+// One of a joystick's axes or buttons on an action: the device by its key,
+// there or not.
+struct JoystickBinding {
+    device: string
+    button: bool        // a button; else an axis
+    which: int
+    scale: float        // an axis's, after its calibration
+}
+
 // One named thing a game asks about. A button-like action is down when any
-// of its keys, mouse buttons or pad buttons is; an axis is the sum of its
-// key pairs (+1/-1), its pad axes (scaled) and its mouse axis, clamped to
-// -1..1 for the sticks and keys and left in pixels for the mouse.
+// of its keys, mouse buttons, pad buttons or joystick buttons is; an axis is
+// the sum of its key pairs (+1/-1), its pad and joystick axes (scaled) and
+// its mouse axis, clamped to -1..1 for the sticks and keys and left in
+// pixels for the mouse.
 struct Action {
     name: string
     keys: ptr           // int[] of key codes (the positive side of an axis)
@@ -117,6 +138,7 @@ struct Action {
     pad_scale: float
     mouse_axis: int     // NONE, MOUSE_X or MOUSE_Y
     mouse_scale: float
+    sticks: ptr         // list of *JoystickBinding, null for none
     // What the last two polls read.
     down: bool
     was_down: bool
@@ -179,6 +201,7 @@ struct Input {
     pending_releases: int[]
     frame_presses: int[]
     frame_releases: int[]
+    joysticks: *Sticks
 }
 
 const TYPED_MAX = 64
@@ -209,6 +232,7 @@ input_new(window: @keep ptr) -> *Input {
     i.pending_releases = (calloc(EDGE_CODES, 4) as int[])[0..EDGE_CODES]
     i.frame_presses = (calloc(EDGE_CODES, 4) as int[])[0..EDGE_CODES]
     i.frame_releases = (calloc(EDGE_CODES, 4) as int[])[0..EDGE_CODES]
+    i.joysticks = joystick.new()
     return i
 }
 
@@ -221,6 +245,7 @@ input_free(i: *Input) {
         k = k + 1
     }
     list.free(i.actions)
+    joystick.free(i.joysticks)
     free(i.injected_keys)
     free(i.injected_mouse)
     free(i.injected_buttons)
@@ -260,6 +285,7 @@ action_free(a: *Action) {
     free(a.negatives)
     free(a.mouse_buttons)
     free(a.buttons)
+    drop_sticks(a)
     heap.free(a)
 }
 
@@ -363,6 +389,279 @@ bind_mouse_axis(i: *Input, name: string, mouse_axis: int, scale: float) {
     a.mouse_scale = scale
 }
 
+// --- joysticks: a wheel, pedals, a flight stick (docs/joysticks.md) ----------
+
+// The devices themselves, as of the last poll: which are plugged in, their
+// axes raw and calibrated, a calibration pass, listening for what to bind
+// (ae3d.joystick).
+joysticks(i: *Input) -> *Sticks { return i.joysticks }
+
+stick_add(i: *Input, name: string, device: string, button: bool, which: int, scale: float) {
+    if which < 0 { return }
+    a = action_for(i, name)
+    if a.sticks == null { a.sticks = list.new() }
+    k = 0
+    while k < list.size(a.sticks) {
+        b = list.get_raw(a.sticks, k) as *JoystickBinding
+        if b.button == button && b.which == which && string.equals(b.device, device) == 1 {
+            b.scale = scale
+            return
+        }
+        k = k + 1
+    }
+    b = heap.new(JoystickBinding)
+    b.device = string.copy(device)
+    b.button = button
+    b.which = which
+    b.scale = scale
+    list.add_raw(a.sticks, b)
+}
+
+// A joystick's axis on the action, by the device's key, scaled after its
+// calibration: two pedals on one axis at 1.0 and -1.0. Any number of them,
+// on any devices; the same one again changes its scale. The device need not
+// be plugged in.
+bind_joystick_axis(i: *Input, name: string, device: string, which: int, scale: float) {
+    stick_add(i, name, device, false, which, scale)
+}
+
+// A joystick's button. A hat's four directions are buttons after its own.
+bind_joystick_button(i: *Input, name: string, device: string, which: int) {
+    stick_add(i, name, device, true, which, 1.0)
+}
+
+// The action's joystick bindings gone, its keys and pad kept: a rebinding.
+unbind_joysticks(i: *Input, name: string) {
+    a = action_named(i, name)
+    if a != null { drop_sticks(a) }
+}
+
+drop_sticks(a: *Action) {
+    if a.sticks == null { return }
+    k = 0
+    while k < list.size(a.sticks) {
+        heap.free(list.get_raw(a.sticks, k) as *JoystickBinding)
+        k = k + 1
+    }
+    list.free(a.sticks)
+    a.sticks = null
+}
+
+joystick_binding_count(i: *Input, name: string) -> int {
+    a = action_named(i, name)
+    if a == null || a.sticks == null { return 0 }
+    return list.size(a.sticks)
+}
+
+joystick_binding(i: *Input, name: string, k: int) -> *JoystickBinding {
+    if k < 0 || k >= joystick_binding_count(i, name) { return null }
+    return list.get_raw(action_named(i, name).sticks, k) as *JoystickBinding
+}
+
+// Every joystick binding and calibration as JSON, by device: what a game
+// keeps with its settings (settings.keep_joysticks). The device's name is
+// there for who reads the file; the key is what counts.
+//
+//     {"devices": {"<key>": {"name": "...",
+//         "axes": [{"axis": 0, "low": -1, "centre": 0, "high": 1, "pedal": false,
+//                   "inverted": false, "deadzone": 0, "power": 1}],
+//         "bindings": [{"action": "steer", "axis": 0, "scale": 1},
+//                      {"action": "gear_up", "button": 4}]}}}
+joystick_map(i: *Input) -> string {
+    devices = json.obj()
+    k = 0
+    while k < joystick.calibration_count(i.joysticks) {
+        c = joystick.calibration_at(i.joysticks, k)
+        cell = json.obj()
+        json.object_set_raw(cell, "axis", json.from_int(c.which as long))
+        json.object_set_raw(cell, "low", json.num(c.low))
+        json.object_set_raw(cell, "centre", json.num(c.centre))
+        json.object_set_raw(cell, "high", json.num(c.high))
+        json.object_set_raw(cell, "pedal", json.boolean(flag_of(c.pedal)))
+        json.object_set_raw(cell, "inverted", json.boolean(flag_of(c.inverted)))
+        json.object_set_raw(cell, "deadzone", json.num(c.deadzone))
+        json.object_set_raw(cell, "power", json.num(c.power))
+        json.array_add_raw(json.object_get_raw(map_device(i, devices, c.key), "axes"), cell)
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(i.actions) {
+        a = list.get_raw(i.actions, k) as *Action
+        j = 0
+        while j < joystick_binding_count(i, a.name) {
+            b = list.get_raw(a.sticks, j) as *JoystickBinding
+            cell = json.obj()
+            json.object_set_raw(cell, "action", json.str(a.name))
+            if b.button {
+                json.object_set_raw(cell, "button", json.from_int(b.which as long))
+            } else {
+                json.object_set_raw(cell, "axis", json.from_int(b.which as long))
+                json.object_set_raw(cell, "scale", json.num(b.scale))
+            }
+            json.array_add_raw(json.object_get_raw(map_device(i, devices, b.device), "bindings"), cell)
+            j = j + 1
+        }
+        k = k + 1
+    }
+    root = json.obj()
+    json.object_set_raw(root, "devices", devices)
+    words = json.stringify_raw(root)
+    json.free(root)
+    return words
+}
+
+flag_of(on: bool) -> int {
+    if on { return 1 }
+    return 0
+}
+
+// The device's part of the map, made on first mention.
+map_device(i: *Input, devices: ptr, key: string) -> ptr {
+    part = json.object_get_raw(devices, key)
+    if part != null { return part }
+    part = json.obj()
+    json.object_set_raw(part, "name", json.str(joystick.name_of(i.joysticks, key)))
+    json.object_set_raw(part, "axes", json.arr())
+    json.object_set_raw(part, "bindings", json.arr())
+    json.object_set_raw(devices, key, part)
+    return json.object_get_raw(devices, key)
+}
+
+// The joystick bindings and calibrations of a map in place of every one
+// there is; keys, mouse and pad stay. False, and nothing changed, for a
+// text that is no such map. An entry in it that makes no sense is left out.
+set_joystick_map(i: *Input, words: string) -> bool {
+    root = json.parse_raw(words)
+    if root == null { return false }
+    if json.type(root) != json.JSON_OBJECT {
+        json.free(root)
+        return false
+    }
+    devices = json.object_get_raw(root, "devices")
+    if devices == null || json.type(devices) != json.JSON_OBJECT {
+        json.free(root)
+        return false
+    }
+    k = 0
+    while k < list.size(i.actions) {
+        drop_sticks(list.get_raw(i.actions, k) as *Action)
+        k = k + 1
+    }
+    joystick.forget_calibrations(i.joysticks)
+    k = 0
+    while k < json.object_size(devices) {
+        key = string.copy(json.object_key_at(devices, k))
+        part = json.object_value_at(devices, k)
+        if json.type(part) == json.JSON_OBJECT { read_device(i, key, part) }
+        k = k + 1
+    }
+    json.free(root)
+    return true
+}
+
+read_device(i: *Input, key: string, part: ptr) {
+    named = json.object_get_raw(part, "name")
+    if named != null && json.type(named) == json.JSON_STRING && joystick.name_of(i.joysticks, key) == "" {
+        joystick.remember(i.joysticks, key, json.get_string_raw(named))
+    }
+    axes = json.object_get_raw(part, "axes")
+    if axes != null && json.type(axes) == json.JSON_ARRAY {
+        k = 0
+        while k < json.array_size(axes) {
+            read_calibration(i.joysticks, key, json.array_get_raw(axes, k))
+            k = k + 1
+        }
+    }
+    bindings = json.object_get_raw(part, "bindings")
+    if bindings != null && json.type(bindings) == json.JSON_ARRAY {
+        k = 0
+        while k < json.array_size(bindings) {
+            read_binding(i, key, json.array_get_raw(bindings, k))
+            k = k + 1
+        }
+    }
+}
+
+read_calibration(sticks: *Sticks, key: string, cell: ptr) {
+    if json.type(cell) != json.JSON_OBJECT { return }
+    which = whole_in(cell, "axis")
+    if which < 0 { return }
+    low = number_in(cell, "low", 0.0 - 1.0)
+    high = number_in(cell, "high", 1.0)
+    inverted = flag_in(cell, "inverted")
+    good = false
+    if flag_in(cell, "pedal") {
+        good = low < high && joystick.set_pedal(sticks, key, which, low, high)
+    } else {
+        good = joystick.set_centred(sticks, key, which, low, number_in(cell, "centre", (low + high) * 0.5), high)
+    }
+    if !good { return }
+    joystick.set_inverted(sticks, key, which, inverted)
+    joystick.set_deadzone(sticks, key, which, number_in(cell, "deadzone", 0.0))
+    joystick.set_power(sticks, key, which, number_in(cell, "power", 1.0))
+}
+
+read_binding(i: *Input, key: string, cell: ptr) {
+    if json.type(cell) != json.JSON_OBJECT { return }
+    named = json.object_get_raw(cell, "action")
+    if named == null || json.type(named) != json.JSON_STRING { return }
+    action = string.copy(json.get_string_raw(named))
+    if action == "" { return }
+    button = whole_in(cell, "button")
+    if button >= 0 {
+        bind_joystick_button(i, action, key, button)
+        return
+    }
+    bind_joystick_axis(i, action, key, whole_in(cell, "axis"), number_in(cell, "scale", 1.0))
+}
+
+number_in(cell: ptr, name: string, otherwise: float) -> float {
+    v = json.object_get_raw(cell, name)
+    if v == null || json.type(v) != json.JSON_NUMBER { return otherwise }
+    return json.get_number(v)
+}
+
+// A number of an axis or a button, -1 for none or a bad one.
+whole_in(cell: ptr, name: string) -> int {
+    v = json.object_get_raw(cell, name)
+    if v == null || json.type(v) != json.JSON_NUMBER { return NONE }
+    return json.get_int(v)
+}
+
+flag_in(cell: ptr, name: string) -> bool {
+    v = json.object_get_raw(cell, name)
+    return v != null && json.type(v) == json.JSON_BOOL && json.get_bool(v) == 1
+}
+
+// What the action's joystick axes say together, and whether one of its
+// joystick buttons is down.
+stick_axes(i: *Input, a: *Action) -> (float, bool) {
+    total = 0.0
+    any = false
+    if a.sticks == null { return total, any }
+    k = 0
+    while k < list.size(a.sticks) {
+        b = list.get_raw(a.sticks, k) as *JoystickBinding
+        if !b.button {
+            total = total + joystick.value(i.joysticks, b.device, b.which) * b.scale
+            any = true
+        }
+        k = k + 1
+    }
+    return total, any
+}
+
+stick_down(i: *Input, a: *Action) -> bool {
+    if a.sticks == null { return false }
+    k = 0
+    while k < list.size(a.sticks) {
+        b = list.get_raw(a.sticks, k) as *JoystickBinding
+        if b.button && joystick.button_down(i.joysticks, b.device, b.which) { return true }
+        k = k + 1
+    }
+    return false
+}
+
 // The action gone with every binding it had.
 unbind(i: *Input, name: string) {
     count = list.size(i.actions)
@@ -378,8 +677,10 @@ unbind(i: *Input, name: string) {
     }
 }
 
-// A replay or a keyboard-only player can ignore the physical pad.
-// Injected buttons and axes still work. Apply before the next poll.
+// A replay or a keyboard-only player can ignore the physical pad, and every
+// joystick with it: to the game they are unplugged. Injected buttons and
+// axes, and joysticks made by hand (joystick.plug), still work. Apply before
+// the next poll.
 set_gamepad_enabled(i: *Input, enabled: bool) { i.gamepad_disabled = !enabled }
 
 gamepad_present(i: *Input) -> bool { return platform.gamepad_present(i.gamepad) }
@@ -556,6 +857,8 @@ poll(i: *Input) {
     i.last_mx = i.mx
     i.last_my = i.my
 
+    joystick.poll(i.joysticks, !i.gamepad_disabled)
+
     count = list.size(i.actions)
     k = 0
     while k < count {
@@ -563,12 +866,15 @@ poll(i: *Input) {
         a.was_down = a.down
         positive = any_down(i, a.keys, a.key_count, 0) ||
                    any_down(i, a.mouse_buttons, a.mouse_count, 1) ||
-                   any_down(i, a.buttons, a.button_count, 2)
+                   any_down(i, a.buttons, a.button_count, 2) ||
+                   stick_down(i, a)
         negative = any_down(i, a.negatives, a.negative_count, 0)
         value = 0.0
         if positive { value = value + 1.0 }
         if negative { value = value - 1.0 }
         if a.pad_axis != NONE { value = value + pad_axis_value(i, a.pad_axis) * a.pad_scale }
+        stick, has_stick = stick_axes(i, a)
+        value = value + stick
         if a.mouse_axis == MOUSE_X { value = value + i.dx * a.mouse_scale }
         if a.mouse_axis == MOUSE_Y { value = value + i.dy * a.mouse_scale }
         // Keys and sticks add up to at most a full deflection; the mouse is
@@ -578,7 +884,7 @@ poll(i: *Input) {
             if value < 0.0 - 1.0 { value = 0.0 - 1.0 }
         }
         a.value = value
-        a.down = positive || (a.pad_axis != NONE && value > 0.5)
+        a.down = positive || ((a.pad_axis != NONE || has_stick) && value > 0.5)
         a.presses = edges_of(i, a.keys, a.key_count, 0, false) + edges_of(i, a.mouse_buttons, a.mouse_count, 1, false)
         a.releases = edges_of(i, a.keys, a.key_count, 0, true) + edges_of(i, a.mouse_buttons, a.mouse_count, 1, true)
         k = k + 1
@@ -823,7 +1129,7 @@ inject_scroll_x(i: *Input, units: float) {
     i.scroll_pending_x = i.scroll_pending_x + units
 }
 
-// Everything injected released.
+// Everything injected released, the joysticks made by hand unplugged.
 inject_clear(i: *Input) {
     i.cursor_injected = false
     i.scroll_pending = 0.0
@@ -844,4 +1150,5 @@ inject_clear(i: *Input) {
     marks = i.injected_axis_set
     k = 0
     while k < PAD_AXES { marks[k] = 0 ; k = k + 1 }
+    joystick.unplug_all(i.joysticks)
 }
