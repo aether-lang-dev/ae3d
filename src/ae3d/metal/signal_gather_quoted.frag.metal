@@ -154,6 +154,9 @@ fragment ae_signal_gather_frag_out ae_signal_gather_fragment(
     float3 past = float3(0.0, 0.0, 0.0);
     float frames = 0.0;
     float found = 0.0;
+    float2 place = float2(0.0, 0.0);
+    float far = 0.0;
+    float near = 0.0;
     float k = 0.0;
     while (k < 2.0) {
         float own = abs(first - k);
@@ -169,9 +172,11 @@ fragment ae_signal_gather_frag_out ae_signal_gather_fragment(
             want = z;
             loose = want * 0.0625 + slope;
         }
-        float2 corner = at * size - float2(0.5, 0.5);
-        float2 base = floor(corner);
-        float2 part = corner - base;
+        place = at * size - float2(0.5, 0.5);
+        float2 base = floor(place);
+        float2 part = place - base;
+        far = want;
+        near = loose + slope * 2.0;
         past = float3(0.0, 0.0, 0.0);
         frames = 0.0;
         found = 0.0;
@@ -201,11 +206,38 @@ fragment ae_signal_gather_frag_out ae_signal_gather_fragment(
     }
     past = past * (1.0 / found);
     frames = frames / found;
-    float3 wavers = float3(ae3d_shaders_signal_unsure(wide.x, frames), ae3d_shaders_signal_unsure(wide.y, frames), ae3d_shaders_signal_unsure(wide.z, frames));
+    sum = past * frames;
+    n = frames;
+    float2 middle_at = floor(place + float2(0.5, 0.5));
+    float j = 0.0;
+    while (j < 9.0) {
+        float down = floor(j / 3.0);
+        float across = j - down * 3.0;
+        j = j + 1.0;
+        if (across == 1.0 && down == 1.0) {
+            continue;
+        }
+        float2 q = middle_at + float2(across * 2.0 - 2.0, down * 2.0 - 2.0);
+        if (q.x < 0.0 || q.y < 0.0 || q.x > last.x || q.y > last.y) {
+            continue;
+        }
+        float4 was = history.read(uint2(int2(q)), 0);
+        float3 state = ae3d_shaders_upscaletime_read_state(was.w);
+        if (state.y < 0.5 || abs(state.x - far) > near) {
+            continue;
+        }
+        sum = sum + was.rgb * state.y;
+        n = n + state.y;
+    }
+    float3 said = sum * (1.0 / n);
+    float3 wavers = float3(ae3d_shaders_signal_unsure(wide.x, n), ae3d_shaders_signal_unsure(wide.y, n), ae3d_shaders_signal_unsure(wide.z, n));
     reach = float3(sqrt(reach.x * reach.x + wavers.x), sqrt(reach.y * reach.y + wavers.y), sqrt(reach.z * reach.z + wavers.z));
-    float3 held = clamp(past, middle - reach, middle + reach);
-    float off = max(max(abs(past.x - held.x) / reach.x, abs(past.y - held.y) / reach.y), abs(past.z - held.z) / reach.z);
-    frames = frames * (1.0 - clamp(off, 0.0, 1.0));
+    float3 held = clamp(said, middle - reach, middle + reach);
+    float off = max(max(abs(said.x - held.x) / reach.x, abs(said.y - held.y) / reach.y), abs(said.z - held.z) / reach.z);
+    float wrong = clamp(off, 0.0, 1.0);
+    held = clamp(past + held - said, float3(0.0, 0.0, 0.0), float3(1.0, 1.0, 1.0));
+    held = held * (1.0 - wrong) + mean * wrong;
+    frames = frames * (1.0 - wrong);
     float share = 1.0 / (frames + 1.0);
     ae_out.FragColor = float4(held * (1.0 - share) + now * share, ae3d_shaders_upscaletime_keep_state(z, min(floor(frames + 1.5), most), 0.0));
     return ae_out;
