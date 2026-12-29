@@ -25,7 +25,7 @@
 // inside it. A segment between two points of a sphere stays in it, so
 // that finds every landing the rays did. Spray over a road, 96 emitters of
 // up to 384 puffs each, cast a ray for every puff every step, 22.6 ms of
-// fixed update a frame (Paddock's rain race).
+// fixed update a frame (24 cars in the rain).
 
 import std.heap
 import std.list
@@ -46,6 +46,7 @@ import ae3d.vkcompute
 import ae3d.vkframe
 import ae3d.ribbons
 import ae3d.ribbons (Ribbon)
+import ae3d.shaders.lit (cloud_noise2)
 import ae3d.particlekernels
 import ae3d.particlekernels_spirv
 import ae3d.particlekernels_native
@@ -55,7 +56,7 @@ exports (
     set_position, set_direction, set_rate, set_speed, set_lifetime, set_gravity, set_drag,
     set_size, set_color, set_ground, set_seed, on_land,
     set_blend, set_texture, add_color_key, clear_color_keys, set_spin, set_glow, set_fire, set_heat, set_smoke,
-    set_stretch, set_area, set_trail, set_soft, set_light, emitter_light, set_haze, KEYS,
+    set_stretch, set_area, set_trail, set_soft, set_light, emitter_light, set_haze, set_books, KEYS,
     FLAMES, SMOKE, PUFF,
     alive, landed, rays, looks, writes, spawned, particle_position, particle_velocity, emitter_model,
     gpu, device, position, direction, rate, life, speed, gravity, drag, size, colour, seed, spin, stretch, blend, glow, soft,
@@ -132,6 +133,15 @@ struct Emitter {
     // radians a second between spin_low and spin_high.
     angle: ptr                       // float[capacity]
     turning: ptr                     // float[capacity]
+    // Which of the emitter's particles it is, from one: its flipbook of
+    // `books` in the picture (set_books) and its own size (size_vary).
+    number: float[]                  // float[capacity]
+    books: int
+    book_frames: int                 // frames in the whole picture
+    // The share of the wind it is in, by the gust where it is (wind): looked
+    // up as it is born, under 0 until then, and each WIND_EVERY steps after.
+    gust: float[]                    // float[capacity]
+    wind_turn: int
     // Each particle's sphere free of the static world (free_holds): its
     // centre, and its radius, 0 for none, under 0 the steps to wait before
     // looking again after one was not free.
@@ -191,6 +201,11 @@ emitter(e: *Engine, capacity: int) -> *Emitter {
     em.life = calloc(capacity, 8)
     em.angle = calloc(capacity, 8)
     em.turning = calloc(capacity, 8)
+    em.number = (calloc(capacity, 8) as float[])[0..capacity]
+    em.gust = (calloc(capacity, 8) as float[])[0..capacity]
+    em.wind_turn = 0
+    em.books = 1
+    em.book_frames = 1
     em.free_at = (calloc(capacity * 3, 8) as float[])[0..capacity * 3]
     em.free_radius = (calloc(capacity, 8) as float[])[0..capacity]
     em.free_held = (calloc(capacity, 8) as float[])[0..capacity]
@@ -261,6 +276,8 @@ emitter_free(em: *Emitter) {
     free(em.life)
     free(em.angle)
     free(em.turning)
+    free(em.number)
+    free(em.gust)
     free(em.free_at)
     free(em.free_radius)
     free(em.free_held)
@@ -456,6 +473,17 @@ burst(em: *Emitter, n: int) {
 // engine's loop takes every fixed step of a frame and writes once (on_update).
 emitter_step(em: *Emitter, step: float) { if advance(em, step) { upload(em) } }
 
+// Steps between a particle's looks at the gust it is in, on the CPU's path: a
+// gust is 16 m across, which a wind of 10 m/s takes 1.6 s to carry by.
+const WIND_EVERY = 8
+
+// The share of the wind that blows at a place, by the gusts the grass and the
+// trees sway in and the kernels' particles go by.
+fn gust_at(x: float, z: float, gusts: float) -> float {
+    at = vec2((x - core.wind_drift_x()) * 0.0625, (z - core.wind_drift_z()) * 0.0625)
+    return 1.0 - gusts + gusts * 2.0 * cloud_noise2(at, 6144.0, 91.0)
+}
+
 // One step: the rate's particles born, every particle aged, moved and
 // landed, and the dead taken out. Whether there is something to write.
 advance(em: *Emitter, step: float) -> bool {
@@ -500,6 +528,18 @@ advance(em: *Emitter, step: float) -> bool {
     life = (em.life as float[])[0..em.capacity]
     keep = 1.0 - em.drag * step
     if keep < 0.0 { keep = 0.0 }
+    // The air it is in: still, or the wind and its gusts (wind).
+    wx = 0.0
+    wz = 0.0
+    gusts = 0.0
+    if em.kernel != null && (em.kernel as *KernelPart).wind_share > 0.0 {
+        blow = core.wind_strength() * (em.kernel as *KernelPart).wind_share
+        wx = core.wind_direction_x() * blow
+        wz = core.wind_direction_z() * blow
+        gusts = core.wind_gustiness()
+    }
+    windy = wx != 0.0 || wz != 0.0
+    em.wind_turn = (em.wind_turn + 1) % WIND_EVERY
     i = 0
     angle = (em.angle as float[])[0..em.capacity]
     turning = (em.turning as float[])[0..em.capacity]
@@ -519,6 +559,15 @@ advance(em: *Emitter, step: float) -> bool {
             vy = (v_row[1] + em.gravity.y * step) * keep
             vz = (v_row[2] + em.gravity.z * step) * keep
             x_row = x[at..at + 3]
+            if windy {
+                if em.gust[i] < 0.0 || i % WIND_EVERY == em.wind_turn {
+                    em.gust[i] = 1.0
+                    if gusts > 0.0 { em.gust[i] = gust_at(x_row[0], x_row[2], gusts) }
+                }
+                // Drag takes it to the air's speed, not to rest.
+                vx = vx + wx * em.gust[i] * (1.0 - keep)
+                vz = vz + wz * em.gust[i] * (1.0 - keep)
+            }
             from = core.vec3(x_row[0], x_row[1], x_row[2])
             to = core.vec3(from.x + (v_row[0] + vx) * 0.5 * step, from.y + (v_row[1] + vy) * 0.5 * step, from.z + (v_row[2] + vz) * 0.5 * step)
             v_row[0] = vx
@@ -677,6 +726,8 @@ emit_one(em: *Emitter) {
     (em.age as float[])[0..em.capacity][i] = 0.0
     em.free_radius[i] = 0.0
     em.free_held[i] = 0.0
+    em.number[i] = em.spawned_count as float
+    em.gust[i] = 0.0 - 1.0
     (em.life as float[])[0..em.capacity][i] = em.life_low + (em.life_high - em.life_low) * random(em)
     (em.angle as float[])[0..em.capacity][i] = 0.0
     (em.turning as float[])[0..em.capacity][i] = 0.0
@@ -706,6 +757,8 @@ kill(em: *Emitter, i: int) {
         (em.turning as float[])[0..em.capacity][i] = (em.turning as float[])[0..em.capacity][last]
         em.free_radius[i] = em.free_radius[last]
         em.free_held[i] = em.free_held[last]
+        em.number[i] = em.number[last]
+        em.gust[i] = em.gust[last]
         k = 0
         while k < 3 {
             em.free_at[i * 3 + k] = em.free_at[last * 3 + k]
@@ -737,6 +790,8 @@ upload(em: *Emitter) {
     if stretching { eye = cam.position }
     xyz = (em.xyz as float[])[0..em.capacity * 3]
     vel = (em.velocity as float[])[0..em.capacity * 3]
+    vary = 0.0
+    if em.kernel != null { vary = (em.kernel as *KernelPart).size_vary }
     i = 0
     while i < em.count {
         t = 0.0
@@ -744,6 +799,19 @@ upload(em: *Emitter) {
         xyz_row = xyz[i * 3..i * 3 + 3]
         size = em.size_start + (em.size_end - em.size_start) * t
         turn = angle[i]
+        if vary != 0.0 {
+            // Its own, the sizes spread evenly whatever stretch of the
+            // emitter's particles is looked at.
+            own = em.number[i] * 0.6180339887498949
+            size = size * (1.0 + vary * (2.0 * (own - ((own as int) as float)) - 1.0))
+        }
+        // Of several flipbooks in the picture, its own (set_books).
+        played = t
+        if em.books > 1 {
+            frames = em.book_frames / em.books
+            book = (em.number[i] as int) % em.books
+            played = (((book * frames) as float) + t * ((frames - 1) as float)) / ((em.books * frames - 1) as float)
+        }
         along = 0.0
         if stretching {
             // The velocity seen face on, in the quad's own frame as the
@@ -780,7 +848,7 @@ upload(em: *Emitter) {
             row[6] = em.blue as f32
             row[8] = 1.0
         }
-        row[9] = t as f32
+        row[9] = played as f32
         row[10] = turn as f32
         row[11] = along as f32
         i = i + 1
@@ -981,10 +1049,16 @@ clampf(x: float) -> float {
 // the flames' own smoke (SMOKE), which stands on a flat foot and is empty for
 // its first frames: a car's smoke was cut straight along the road and showed
 // only metres behind the tyre (#1554).
+//
+// PUFFS of them, each from a seed of its own, one after the other in the one
+// picture: with one, the same lump stood again and again along a trail
+// (#1949).
+const PUFFS = 4
 set_smoke(em: *Emitter) {
-    if !g_puff_baked { g_puff_baked = flames.bake_puff(PUFF, 11) == 1 }
+    if !g_puff_baked { g_puff_baked = flames.bake_puffs(PUFF, 11, PUFFS) == 1 }
     m = em.model as *Model
-    set_texture(em, PUFF, flames.COLUMNS, flames.ROWS)
+    set_texture(em, PUFF, flames.COLUMNS, flames.ROWS * PUFFS)
+    set_books(em, PUFFS)
     set_blend(em, core.BLEND_ALPHA)
     core.model_set_soft(m, 0.5)
     core.model_set_scale(m, 1.0, 1.0, 1.0)
@@ -996,11 +1070,22 @@ set_smoke(em: *Emitter) {
 set_texture(em: *Emitter, path: string, columns: int, rows: int) {
     m = em.model as *Model
     core.model_set_texture(m, path)
+    em.books = 1
+    em.book_frames = 1
     if columns > 1 || rows > 1 {
         core.model_set_flipbook(m, columns, rows)
+        em.book_frames = columns * rows
     } else {
         core.model_set_flipbook(m, 0, 0)
     }
+}
+
+// The texture's frames are `count` flipbooks one after the other, as many
+// frames in each, and each particle plays one, the next one the next (after
+// set_texture, which makes it one again).
+set_books(em: *Emitter, count: int) {
+    em.books = count
+    if em.books < 1 || em.book_frames % em.books != 0 || em.book_frames == em.books { em.books = 1 }
 }
 
 // A colour and an alpha at share `t` of a particle's life (0 born, 1 gone),
@@ -1277,7 +1362,7 @@ size_over_life(_ctx: ptr, t: float, metres: float) -> bool {
 clear_size_keys(em: *Emitter) { kpart(em).size_key_count = 0 }
 
 // Each particle its own size, up to `share` larger or smaller than the
-// emitter's (0, the default, all alike). Kernels' path.
+// emitter's (0, the default, all alike).
 size_vary(_ctx: ptr, share: float) { kpart(_ctx as *Emitter).size_vary = share }
 
 // Curl-noise turbulence: a swirling flow of `strength` m/s^2, its eddies
@@ -1292,7 +1377,7 @@ turbulence_speed(_ctx: ptr, metres_per_second: float) { kpart(_ctx as *Emitter).
 
 // Carried by the world's wind (engine.set_wind) and its gusts, `share` of
 // its speed (1 all of it, 0 none, the default): the particles' drag is what
-// carries them, so a particle with no drag feels none. Kernels' path.
+// carries them, so a particle with no drag feels none.
 wind(_ctx: ptr, share: float) { kpart(_ctx as *Emitter).wind_share = share }
 
 // Pushed away by the world's pushers (docs/pushers.md), `strength` m/s^2
@@ -1639,7 +1724,7 @@ build_kernels(em: *Emitter) {
                                     0.0, 0.0, 0.0, o, 0.0, o, 0.0, vec2(0.0, 0.0), 0.0, 0.5, o, 0, 0, 0.0, 0, 0.0, 0.0) as ptr
     k.keys_k = particlekernels.keys(state, order, cap, o) as ptr
     k.sort_k = particlekernels.sort(order, 1, 2) as ptr
-    k.emit_k = particlekernels.emit(points, state, order, curves, 0, 0, 0, o, 0.0, 0.0, 0.0, o) as ptr
+    k.emit_k = particlekernels.emit(points, state, order, curves, 0, 0, 0, o, 0.0, 0.0, 0.0, o, 1, 1) as ptr
 }
 
 free_kernels(k: *KernelPart) {
@@ -1909,6 +1994,8 @@ kernel_settings(em: *Emitter) {
     gpu.set_float(m, "size_start", em.size_start)
     gpu.set_float(m, "size_end", em.size_end)
     gpu.set_float(m, "stretch", em.stretch)
+    gpu.set_int(m, "books", em.books)
+    gpu.set_int(m, "frames", em.book_frames / em.books)
     eye = eye_now(em)
     gpu.set_vec3(m, "eye", eye.x, eye.y, eye.z)
     gpu.set_vec3(k.keys_k as *GpuShader, "eye", eye.x, eye.y, eye.z)

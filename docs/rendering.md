@@ -740,7 +740,23 @@ it, on the device, two things the lit shader reads:
 
 A surface's indirect light is its albedo over pi times the irradiance, by
 `(1 - F)` and its metalness, and its F0 times the reflection; the occlusion,
-baked and by ray, scales this term alone. A scene with no sky of its own is
+baked and by ray, scales this term alone.
+
+A sky that moves a little at a time -- clouding over, the hour going by, the
+clouds carried on -- is captured over eight frames on Vulkan (#1953), as UE5's
+sky light with its real time capture is: six bands of the march, cut so that
+each has as much sky in it, then the mips, the irradiance and the levels, all of
+the one sky the first band was drawn from. The light is made beside the one
+shown, which goes to it by even steps over the next eight frames, so no frame
+pays for a whole capture and none shows a step. A sky that is another is
+captured whole in its frame, as the first is: another picture or kind of sky, a
+clock that was set, a value gone by more than a hundredth of itself in one
+frame. Once the sky stands, its light is the one captured whole, to the bit. One
+camera a frame brings the light on, the window's, or a view's where no window is
+drawn: a mirror's view adds no capture of its own. `tests/test_clouds` holds all
+of it. OpenGL captures whole.
+
+A scene with no sky of its own is
 surrounded by its clear colour: a white matte surface under a flat sky shows
 the sky's colour, and a black glossy one four percent of it
 (`tests/test_sky_light`, both backends). A material that turns image-based
@@ -1161,7 +1177,16 @@ matrix's top three rows (`prevBoneRows`), so both palettes fit the vertex
 stage's uniform budget, which two whole ones were over; on Vulkan the
 draw's block is 13,056 bytes, inside the 16,384 every device gives.
 Without it, a limb that swung 20 cm in a frame read as still, and the
-temporal pass smeared it into a ghost of where it had been. Capture channel 3 (`engine.set_capture_channel(e, 3)`,
+temporal pass smeared it into a ghost of where it had been. A mesh whose
+vertices the program moves (`core.mesh_set_position`: a cloth, a dented
+panel, dug ground) goes by them too on Vulkan (#2007): where they were when
+the renderer last took the mesh is kept from the first of them that moves
+(`geometry.mesh_last_places`, 16 bytes a vertex), goes to the device beside
+the draw's block in the rows a skeleton's palettes use, and is let go of the
+first frame none has moved. A mesh nobody writes keeps nothing and sends
+nothing. One made anew (`mesh_clear`, vertices added) has the motion of its
+model alone, since its vertices are not the ones they were; so has one of
+more than two million vertices, and every one on OpenGL. Capture channel 3 (`engine.set_capture_channel(e, 3)`,
 `AE3D_CAPTURE=3`) draws the vector in pixels, a hundred either way across
 the byte and 128 for still, and `tests/test_velocity` holds it against the
 camera's own projection to the pixel. On Vulkan `vkframe.velocity_texture`
@@ -1625,10 +1650,15 @@ light so the fitting it hangs from -- the head, the arm -- does not
 shadow the whole street with a grain. The spot turns by the golden angle
 every frame (`rayFrame`; the projection's jitter was tried for this and is
 a fraction of a pixel, which turned nothing), so the temporal pass folds
-the frames into the lamp's penumbra. `tests/test_ray_shadows` puts the sun
-out and a lamp over the ground beside the ball: the ground past the ball
-goes from 598 with the ball casting nothing to 403, on the map path and by
-ray alike, and the ground under the lamp stays lit on both. The city runs with the
+the frames into the lamp's penumbra. Of the lamps that reach a place, the
+first eight are shared by the four pixels a device draws together, two rays a
+pixel for them all, as the occlusion's are (#1931); from the ninth on each
+pixel sends its own, and with a denoiser it sends one to every lamp.
+`tests/test_ray_shadows` stands ten lamps round a ball and asks for ten
+shadows as dark as one another. It puts the sun out and a lamp over the
+ground beside the ball: the ground past the ball goes from 598 with the ball
+casting nothing to 403, on the map path and by ray alike, and the ground
+under the lamp stays lit on both. The city runs with the
 rays on where the device traces, a light under every lamp head its tiles
 place (twenty-one lamps; the nearest fifteen light a frame), the wet road's
 reflection (`engine.set_ssr`), the occlusion by ray and the temporal pass:
@@ -1791,9 +1821,10 @@ What it does to the frame while it is on:
 
 - The lit shader sends a ray of each surface's lobe (the GGX distribution of
   the normals seen, Heitz 2018), a clear coat's too. The rays to the sun's
-  disc, to a lamp's face and for the occlusion are as many as under DLSS, but
-  each pixel draws its own from white noise: a pattern four pixels share is
-  detail to a denoiser, and stays.
+  disc and for the occlusion are as many as under DLSS, but each pixel draws
+  its own from white noise: a pattern four pixels share is detail to a
+  denoiser, and stays. For the same reason it sends a ray to every lamp that
+  reaches it, where four pixels share them otherwise.
 - The window's scene is drawn with four pictures beside its colour, the
   *guides*: the diffuse albedo, the specular albedo (what the surface returns
   of an even light at this angle, as the split sum has it, its coat over it),
@@ -2862,7 +2893,9 @@ Its frames blend into each other rather than stepping, its quads are twice
 as tall as wide and stand on their point (`core.model_set_billboard_lift`).
 `set_smoke(em)` plays a puff on its own (`flames.bake_puff(name, seed)`: 16
 square frames, dense as it is born, soft all round, thinned to nothing by the
-last), and a soft, blended surface is lit as a cloud: the same with the sun
+last), one of four in turn (`flames.bake_puffs`, `particles.set_books`) so the
+same lump does not stand again and again along a trail (#1949), and a soft,
+blended surface is lit as a cloud: the same with the sun
 behind it as in front (#1554). `set_trail(em, true)` spreads a step's births
 along the way the emitter went in it, so smoke off a car at 60 m/s is a trail,
 not a bead a metre (CPU emitters only). It holds however the emitter is moved:

@@ -50,7 +50,7 @@ exports (
     clusters_reserve, clusters_lights, clusters_words, clusters_buffer, set_decal_maps,
     start, stop, set_layout, view_layout, world_layout, frame_blocks, frame_sets, scene_sets,
     pool, reset, forget_all, forget_texture, forget_aux, texture_destroy, texture_retire,
-    program, set_program, block, set_palette, set_float, set_int, set_vec3, set_mat4, set_mat4v, set_vec4v, set_mat4_floats, set_clip_mat4,
+    program, set_program, block, set_palette, set_last_places, set_float, set_int, set_vec3, set_mat4, set_mat4v, set_vec4v, set_mat4_floats, set_clip_mat4,
     set_inv_viewproj, set_float_array, set_vec3_array, offset, clip_correct, mat4_mul, mat4_invert,
     ring_begin, ring_push, ring_buffer, set_for, allocate, rewrite_shadow, set_sky_light, sky_view, sky_sampler,
     set_occlusion, set_probes, set_reflections,
@@ -149,6 +149,13 @@ var g_palette_room: ptr = null     // int[PROGRAM_COUNT]: bones each holds
 // absent since every upload follows at least one full uniform block.
 var g_palette_base: ptr = null
 var g_palette_bones: ptr = null    // int[PROGRAM_COUNT]: bones staged now
+// Where the vertices of the next draws were last frame (set_last_places,
+// #2007): the caller's, a vec4 each, appended to the ring as the palettes are
+// at the first of those draws, and where they stand in it, in vec4s from its
+// start; 0 before.
+var g_last_places: ptr = null
+var g_last_count = 0
+var g_last_base = 0
 // A draw that is not skinned takes this much of the ring, the block up to its
 // bone palettes, aligned (#726): its binding still spans the whole block, the
 // rest the next draw's, which a shader that poses nothing never reads.
@@ -1221,6 +1228,7 @@ ring_bytes() -> int { return g_ring_bytes }
 
 forget_rows() {
     if g_palette_base != null { memset(g_palette_base, 0, (PROGRAM_COUNT * 4) as long) }
+    g_last_base = 0
 }
 
 ring_begin(frame: int) {
@@ -1268,15 +1276,17 @@ retire_done(frame: int) {
     retired[frame] = 0
 }
 
-// Slot `frame` on a ring twice the size, the one it had kept until the
-// slot's fence passes (draws this frame name it): a new ring of the slot's,
-// which the sets set_for gives from now name (#725). False when no ring
-// could be made, or the slot has outgrown RETIRED_MOST in one frame.
-ring_grow(frame: int) -> bool {
+// Slot `frame` on a ring twice the size, or as many times twice as hold
+// `needed` bytes, the one it had kept until the slot's fence passes (draws
+// this frame name it): a new ring of the slot's, which the sets set_for gives
+// from now name (#725). False when no ring could be made, or the slot has
+// outgrown RETIRED_MOST in one frame.
+ring_grow(frame: int, needed: int) -> bool {
     retired = (g_retired_count as int[])[0..FRAMES]
     rooms = (g_ring_room as int[])[0..FRAMES]
     if retired[frame] >= RETIRED_MOST { return false }
     room = rooms[frame] * 2
+    while room * g_stride < needed { room = room * 2 }
     host = vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.MEMORY_PROPERTY_HOST_COHERENT_BIT
     ring = vkhost.buffer_of(g_stride * room, ring_usage(), host)
     if ring.buffer == null { return false }
@@ -1357,12 +1367,35 @@ fn palette_bytes(p: int) -> int {
     return (bytes + g_align - 1) / g_align * g_align
 }
 
+// The most vertices a draw takes last frame's places of: 32 MB of them, a
+// quarter of the least a device reads as one buffer (maxStorageBufferRange,
+// 128 MB), as a ring is doubled until they fit. A mesh of more is drawn with
+// its model's motion alone.
+const LAST_PLACES_MOST = 2097152
+
+// Where the vertices of the draws from here on were last frame, `count`
+// vec4s, for their motion vectors (#2007), kept by the caller until they are
+// drawn; null for none, which every draw but a moved mesh's has.
+set_last_places(places: @keep ptr, count: int) {
+    g_last_places = places
+    g_last_count = count
+    if places == null || count > LAST_PLACES_MOST { g_last_count = 0 }
+    g_last_base = 0
+}
+
+// The bytes last frame's places take in the ring at the next draw.
+fn last_bytes() -> int {
+    if g_last_count == 0 || g_last_base != 0 { return 0 }
+    return (g_last_count * 16 + g_align - 1) / g_align * g_align
+}
+
 // Program `p`'s block copied into the next slice of the frame's ring: its
 // dynamic offset in the ring ring_buffer names now, or -1 when the ring is
 // full and no larger one could be made. A `skinned` draw's slice is the whole
 // block and its palettes after it, in the skin rows (#855), where the block's
 // copy is pointed (skinBase, skinPrevBase, in vec4s from the ring's start);
-// any other's ends where the skin's members begin.
+// any other's ends where the skin's members begin. After either, at the first
+// draw of a mesh whose vertices moved, where they were (set_last_places).
 ring_push(frame: int, p: int, skinned: bool) -> int {
     used_of = (g_ring_used as int[])[0..FRAMES]
     used = used_of[frame]
@@ -1374,8 +1407,13 @@ ring_push(frame: int, p: int, skinned: bool) -> int {
     }
     // Its binding reaches a whole block past its start, whatever it copies,
     // and a skinned one's palettes follow that.
-    if used + g_stride + rows > (g_ring_room as int[])[0..FRAMES][frame] * g_stride {
-        if !ring_grow(frame) {
+    last = last_bytes()
+    if used + g_stride + rows + last > (g_ring_room as int[])[0..FRAMES][frame] * g_stride {
+        // A new ring holds none of the rows the one before it held.
+        g_last_base = 0
+        last = last_bytes()
+        if skinned { rows = palette_bytes(p) }
+        if !ring_grow(frame, g_stride + rows + last) {
             println("vkdesc: a frame's draws past ${(g_ring_room as int[])[0..FRAMES][frame]} blocks could not be given a larger ring; dropped")
             return 0 - 1
         }
@@ -1383,7 +1421,6 @@ ring_push(frame: int, p: int, skinned: bool) -> int {
         // A new descriptor names a different buffer. Re-stage even a
         // previously matching palette before the first draw there.
         base = 0
-        if skinned { rows = palette_bytes(p) }
     }
     size = g_short
     bytes = vkscene.SCENE_SKIN_FROM
@@ -1391,9 +1428,18 @@ ring_push(frame: int, p: int, skinned: bool) -> int {
         size = g_stride + rows
         bytes = vkscene.DRAW_SIZE
     }
-    used_of[frame] = used + size
+    used_of[frame] = used + size + last
     at = (g_ring_mapped as ptr[])[0..FRAMES][frame] + used
     memcpy(at, block(p), bytes as long)
+    if g_last_count > 0 {
+        if last > 0 {
+            g_last_base = (used + size) / 16
+            memcpy(at + size, g_last_places, (g_last_count * 16) as long)
+            g_ring_bytes = g_ring_bytes + g_last_count * 16
+        }
+        // One past where they start: 0 is a mesh whose vertices stood still.
+        (at as int[])[0..vkscene.SCENE_SKIN_FROM / 4][vkscene.OFF_LASTPLACES / 4] = g_last_base + 1
+    }
     if skinned {
         bones = 0
         if g_palette_bones != null { bones = (g_palette_bones as int[])[0..PROGRAM_COUNT][p] }
