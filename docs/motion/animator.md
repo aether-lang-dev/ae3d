@@ -165,10 +165,11 @@ A take whose root moves the figure (`set_root_motion`) can be bent so that a par
 - **One, from now** (`warp(a, state, until, point, facing, slot)`): bent however far it takes. The character's seats and handles use it.
 - **Windows** (`warp_window(a, state, begins, until, point, facing, slot)`): each has a start and an end, in the take's own seconds, and several can be set on one take, each after the one before. Begin one as the part leaves what it stood on and end it as the part lands. Between two windows the take is its own. A vault is two:
 
+<!-- example: examples/docs/over_wall.ae#windows -->
 ```aether
 animator.play(a, vault, 0.1)
-grip = animator.warp_window(a, vault, toe_off, hand_down, ledge, over, pose.HAND_R)
-land = animator.warp_window(a, vault, hand_off, foot_down, far_side, over, pose.FOOT_L)
+grip = animator.warp_window(a, vault, toe_off, hand_down, ledge, over, pose.HAND_L)
+land = animator.warp_window(a, vault, hand_off, foot_down, far_side, away, pose.FOOT_R)
 if land != animator.WARP_SET { println(animator.warp_answer(land)) }
 ```
 
@@ -192,11 +193,12 @@ if land != animator.WARP_SET { println(animator.warp_answer(land)) }
 
 Three things a take over a wall needs besides its windows (#2016). Each lasts as long as the windows do and goes with them.
 
+<!-- example: examples/docs/over_wall.ae#over -->
 ```aether
 animator.play(a, vault, 0.1)
 animator.warp_through(a, wall)
 grip = animator.warp_window(a, vault, toe_off, hand_down, on_top, over, pose.HAND_L)
-land = animator.warp_window(a, vault, hand_off, foot_down, far_side, over, pose.FOOT_R)
+land = animator.warp_window(a, vault, foot_from, foot_down, far_side, away, pose.FOOT_R)
 hold = animator.warp_hold(a, vault, pose.HAND_L, hand_off)
 ```
 
@@ -213,15 +215,17 @@ A physical figure's bodies follow the pose as kinematic bodies, which static geo
 
 `physics.ledge_ahead` finds what stands in a character's way ([physics.md](../physics.md)). A `Way` says how one take goes over or onto such a thing: each window with what of the ledge its part is brought to, and a hold. Make one a take, once, from what the take does. `way_choose` gives the one the ledge at hand asks least of, or null when it asks too much of them all.
 
+<!-- example: examples/docs/over_wall.ae#way -->
 ```aether
 low = animator.way_new(vault)
 animator.way_part(low, toe_off, hand_down, pose.HAND_L, animator.AT_EDGE, hand_over_edge, hand_off)
-animator.way_part(low, hand_off, foot_down, pose.FOOT_R, animator.AT_GROUND, foot_past_wall)
+animator.way_part(low, foot_from, foot_down, pose.FOOT_R, animator.AT_GROUND, foot_past_wall)
+ways[0] = low as ptr
 
 l = physics.ledge_ahead(controller, facing, 3.0, 1.2, 1.0, 0.1)
 way, why = animator.way_choose(a, ways, count, &l)
 if way == null { println(animator.warp_answer(why)) } else {
-    character.act(c, way.state, 0.1)
+    animator.play(a, way.state, 0.1)               // or character.act, for a character
     animator.way_set(a, way, &l)
 }
 ```
