@@ -1,0 +1,495 @@
+// ci: engine-optimised -- characters stepped side by side on two and three peers, CPU work -O0 makes several times slower
+// A slot used over the network (#1009, ae3d.netanim's use and leave): a
+// figure walks to a stool, turns, sits, sits there a second, stands up and
+// walks on, asked so on its owner alone. The UE5 mannequin on 100STYLE's
+// gaits, its sitting takes UAL1's, in a world a peer, over a loopback hub on
+// a virtual clock. No window; stepped at 60 Hz.
+//
+//   - over a link with no latency, jitter or loss a client plays every tick
+//     of it the same to the bit as the host;
+//   - under 150 ms, 30 ms of jitter and 5% loss, its feet and hands stay
+//     within 2 cm and 2 degrees of the host's at the same tick;
+//   - a client that joins while the figure walks to the stool, turns to it,
+//     sits down, sits, or stands up, plays on from there the same to the bit;
+//   - two clients whose figures ask for the one stool in the same tick: one
+//     is given it and the other told it is refused, no two ever hold it on
+//     the host, and once the first has left it the other, asking again, sits
+//     there, on all three peers alike.
+
+import ae3d.core
+import ae3d.engine
+import ae3d.behaviour
+import ae3d.physics
+import ae3d.figure
+import ae3d.pose
+import ae3d.clips
+import ae3d.animator
+import ae3d.character
+import ae3d.usable
+import ae3d.net
+import ae3d.netanim
+
+extern exit(code: int)
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+const STEP = 0.016666666666666666
+const MANNEQUIN = "tests/fixtures/people/mannequin.glb"
+const GAITS = "tests/fixtures/people/100style/neutral"
+const STOP = "tests/fixtures/people/100style/neutral_arrive.bvh"
+const START = "tests/fixtures/people/100style/startstop_start.bvh"
+const STOOL = "tests/fixtures/usable/stool_ual1.usable"
+const ASKED_AT = 30                  // the tick the slot is asked for
+const SEATED_FOR = 60                // ticks it sits
+const WALK_ON = 60                   // and walks on after
+const TICKS_MOST = 1500
+const ENDS = 4
+const BOUND_PLACE = 0.02             // metres
+const BOUND_TURN = 2.0               // degrees
+const LATENCY = 0.15
+const JITTER = 0.03
+const LOSS = 0.05
+
+var g_checks = 0
+var g_failures = 0
+
+check(name: string, ok: bool) {
+    g_checks = g_checks + 1
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        g_failures = g_failures + 1
+        println("  FAIL ${name}")
+    }
+}
+
+phase_name(p: int) -> string {
+    names = ["using nothing", "walking to it", "turning", "sitting down", "seated", "standing up"]
+    return names[p]
+}
+
+// --- a peer -----------------------------------------------------------------------------------------
+
+// One side: its world, a stool in it, up to two figures, and its session.
+struct Side {
+    e: *Engine
+    u: *Usables
+    kind: *Kind
+    a: *Character
+    b: *Character                    // the second figure, or null
+    session: *Net
+    na: *NetAnim
+    fa: *NetFigure
+    fb: *NetFigure
+}
+
+person(e: *Engine, g: *Gaits, name: string, at: Vec3) -> *Character {
+    c = character.humanoid(e, name, MANNEQUIN, g)
+    if c == null {
+        println("  no character: ${character.error()}")
+        exit(1)
+    }
+    behaviour.object_set_position(character.object_of(c), at)
+    _bodied = character.physical(c)
+    return c
+}
+
+side_new(g: *Gaits, two: bool) -> *Side {
+    s = calloc(1, sizeof(Side)) as *Side
+    e = engine.new()
+    engine.set_fixed_step(e, STEP)
+    physics.attach(e)
+    ground = engine.object(e, "Floor", null)
+    behaviour.object_set_position(ground, core.vec3(0.0, 0.0 - 0.5, 0.0))
+    physics.box_collider(ground, core.vec3(60.0, 0.5, 60.0), physics.material(0.8, 0.0))
+    s.e = e
+    s.a = person(e, g, "One", core.vec3(0.0, 0.0, 0.0))
+    if two { s.b = person(e, g, "Two", core.vec3(5.0, 0.0, 0.0)) }
+    // The stool faces +z, 2.5 m to the side: walked to, then a quarter turn.
+    stool = engine.object(e, "Stool", null)
+    behaviour.object_set_position(stool, core.vec3(2.5, 0.0, 0.0 - 0.5))
+    s.kind = usable.kind_read(STOOL)
+    s.u = usable.usables_new(2.0)
+    usable.add(s.u, stool, s.kind)
+    return s
+}
+
+side_join(s: *Side, session: *Net, buffer: float) {
+    s.session = session
+    s.na = netanim.netanim_new(session)
+    netanim.usables(s.na, s.u)
+    netanim.set_buffer(s.na, buffer)
+}
+
+side_free(s: *Side) {
+    if s.na != null { netanim.netanim_free(s.na) }
+    if s.session != null { net.net_free(s.session) }
+    character.character_free(s.a)
+    if s.b != null { character.character_free(s.b) }
+    usable.kind_free(s.kind)
+    usable.usables_free(s.u)
+    physics.physics_free(physics.of(s.e))
+    figure.figures_free(s.e)
+    engine.free(s.e)
+    free(s as ptr)
+}
+
+// --- measuring --------------------------------------------------------------------------------------
+
+record_size(r: *pose.Rig) -> int { return 7 + pose.count(r) * 7 + ENDS * 7 }
+
+// Character `c` as it is drawn now, into `out` from `at`: its object's place
+// and turn, every joint's local place and turn, and its feet's and hands' in
+// the world.
+capture(c: *Character, p: ptr, w: ptr, out: float[], at: int) {
+    a = character.animator_of(c)
+    r = animator.rig(a)
+    o = character.object_of(c)
+    oq = behaviour.object_rotation(o)
+    put(out, at, behaviour.object_position(o), oq)
+    pose.read(r, p)
+    n = pose.count(r)
+    j = 0
+    while j < n {
+        put(out, at + 7 + j * 7, pose.translation(p, j), pose.rotation(p, j))
+        j = j + 1
+    }
+    pose.world(r, p, w)
+    ends = [pose.FOOT_L, pose.FOOT_R, pose.HAND_L, pose.HAND_R]
+    k = 0
+    while k < ENDS {
+        joint = pose.human(r, ends[k])
+        put(out, at + 7 + n * 7 + k * 7, clips.ground_point(r, pose.translation(w, joint)), core.quat_mul(oq, pose.rotation(w, joint)))
+        k = k + 1
+    }
+}
+
+put(out: float[], at: int, v: Vec3, q: Quat) {
+    out[at] = v.x
+    out[at + 1] = v.y
+    out[at + 2] = v.z
+    out[at + 3] = q.x
+    out[at + 4] = q.y
+    out[at + 5] = q.z
+    out[at + 6] = q.w
+}
+
+// The most the feet and hands of two records are apart: metres, degrees.
+ends_apart(host: float[], at: int, client: float[], joints: int) -> (float, float) {
+    place = 0.0
+    turn = 0.0
+    k = 0
+    while k < ENDS {
+        b = 7 + joints * 7 + k * 7
+        d = core.v3_len(core.vec3(host[at + b] - client[b], host[at + b + 1] - client[b + 1], host[at + b + 2] - client[b + 2]))
+        if d > place { place = d }
+        dot = core.abs_of(host[at + b + 3] * client[b + 3] + host[at + b + 4] * client[b + 4] + host[at + b + 5] * client[b + 5] + host[at + b + 6] * client[b + 6])
+        if dot > 1.0 { dot = 1.0 }
+        angle = 2.0 * core.acos_of(dot) * 57.29577951308232
+        if angle > turn { turn = angle }
+        k = k + 1
+    }
+    return place, turn
+}
+
+// --- one figure, watched ----------------------------------------------------------------------------
+
+struct Watched {
+    ticks: int                       // the owner's
+    played: int                      // the client's
+    bitwise: int                     // and those the same to the bit
+    first_apart: int                 // the first that was not, -1 none
+    apart_in: int                    // and what its owner was doing then
+    joined_at: int                   // the owner's tick it joined at, 0 from the start
+    place: float                     // the most a foot or hand was off
+    turn: float
+    sat: int                         // ticks the owner sat, and the client's figure
+    sat_here: int
+    left: bool                       // the owner left it and stood
+    parted: int
+}
+
+// The owner's figure asked through a sit, on the host; a client plays it
+// from the start, or joined `into` ticks into phase `join` (0: from the
+// start).
+watched(g: *Gaits, latency: float, jitter: float, loss: float, seed: int, buffer: float, join: int, into: int) -> Watched {
+    out = Watched { ticks: 0, played: 0, bitwise: 0, first_apart: 0 - 1, apart_in: 0, joined_at: 0, place: 0.0, turn: 0.0, sat: 0, sat_here: 0, left: false, parted: 0 }
+    hub = net.hub_new()
+    net.hub_set_seed(hub, seed as long)
+    h = side_new(g, false)
+    side_join(h, net.host_loopback(hub), buffer)
+    w = side_new(g, false)
+    now = 0.0
+    if join == 0 {
+        side_join(w, net.join_loopback(hub), buffer)
+        net.hub_set_conditions(hub, latency, jitter, loss)
+        k = 0
+        while k < 600 && !net.connected(w.session) {
+            net.step(h.session, now)
+            net.step(w.session, now)
+            now = now + STEP
+            k = k + 1
+        }
+        w.fa = netanim.add_owned(w.na, w.e, w.a, net.HOST)
+    } else {
+        net.hub_set_conditions(hub, latency, jitter, loss)
+    }
+    h.fa = netanim.add_owned(h.na, h.e, h.a, net.HOST)
+    r = animator.rig(character.animator_of(h.a))
+    size = record_size(r)
+    joints = pose.count(r)
+    p = pose.new(r)
+    pw = pose.new(r)
+    records = calloc(TICKS_MOST * size, 8) as float[]
+    phases = calloc(TICKS_MOST, 8) as int[]
+    here = calloc(size, 8) as float[]
+    seated_from = 0 - 1
+    stood_at = 0 - 1
+    in_phase = 0
+    t = 0
+    done = false
+    while !done {
+        if !out.left || t < stood_at + WALK_ON {
+            v = core.vec3(0.0, 0.0, 0.0)
+            if out.left { v = core.vec3(0.0, 0.0, 1.2) }
+            netanim.move(h.fa, v, core.vec3(0.0, 0.0, 0.0))
+            if t == ASKED_AT && !netanim.use(h.fa, 0) { println("  the host's figure could not use the stool: ${character.error()}") }
+            phase = character.use_phase(h.a)
+            if phase == character.USE_LOOP {
+                if seated_from < 0 { seated_from = t }
+                if t == seated_from + SEATED_FOR { _left = netanim.leave(h.fa) }
+            }
+            engine.update(h.e, STEP)
+            phase = character.use_phase(h.a)
+            if phase == character.USE_LOOP { out.sat = out.sat + 1 }
+            if seated_from >= 0 && phase == character.USE_NONE && !out.left {
+                out.left = true
+                stood_at = t
+            }
+            capture(h.a, p, pw, records, t * size)
+            phases[t] = phase
+            netanim.sent(h.na, now)
+            t = t + 1
+            if join > 0 && w.session == null {
+                if phase == join { in_phase = in_phase + 1 } else { in_phase = 0 }
+                if in_phase == into {
+                    side_join(w, net.join_loopback(hub), buffer)
+                    w.fa = netanim.add_owned(w.na, w.e, w.a, net.HOST)
+                    out.joined_at = t
+                }
+            }
+        } else {
+            netanim.flush(h.na, now)
+        }
+        net.step(h.session, now)
+        if w.session != null {
+            net.step(w.session, now)
+            while netanim.due(w.na, now) && netanim.playing(w.na) + 1 < t {
+                at = netanim.play(w.na)
+                engine.update(w.e, STEP)
+                netanim.played(w.na)
+                capture(w.a, p, pw, here, 0)
+                same = true
+                k = 0
+                while k < size {
+                    if records[at * size + k] != here[k] { same = false }
+                    k = k + 1
+                }
+                if same {
+                    out.bitwise = out.bitwise + 1
+                } else if out.first_apart < 0 {
+                    out.first_apart = at
+                    out.apart_in = phases[at]
+                }
+                place, turn = ends_apart(records, at * size, here, joints)
+                if place > out.place { out.place = place }
+                if turn > out.turn { out.turn = turn }
+                if character.seated(w.a) { out.sat_here = out.sat_here + 1 }
+                out.played = out.played + 1
+            }
+        }
+        now = now + STEP
+        if out.left && t >= stood_at + WALK_ON && w.session != null && netanim.playing(w.na) + 1 >= t { done = true }
+        if t >= TICKS_MOST - 1 || now > 60.0 { done = true }
+    }
+    out.ticks = t
+    if w.fa != null { out.parted = netanim.states_parted(w.fa) }
+    pose.release(p)
+    pose.release(pw)
+    free(records as ptr)
+    free(phases as ptr)
+    free(here as ptr)
+    side_free(w)
+    side_free(h)
+    net.hub_free(hub)
+    return out
+}
+
+told(name: string, o: Watched) {
+    println("  ${name}: ${o.played} of ${o.ticks} ticks played, from ${o.joined_at}, ${o.bitwise} the same to the bit (the first apart ${o.first_apart}, its owner ${phase_name(o.apart_in)}); feet and hands within ${o.place * 1000.0} mm and ${o.turn} degrees; sat ${o.sat} ticks, ${o.sat_here} here; ${o.parted} states parted")
+}
+
+// --- one stool, two figures ----------------------------------------------------------------------------
+
+struct Contest {
+    given: int                       // figures given it when both asked
+    refused: int                     // and refused
+    together: int                    // the host's steps both had it at once
+    first: int                       // who had it first: 0 or 1
+    second_sat: bool                 // the other sat there after
+    claims_alike: bool               // at the end it is the other's on every peer
+    apart: float                     // and he sits this far apart on them, metres
+}
+
+contest(g: *Gaits, latency: float) -> Contest {
+    out = Contest { given: 0, refused: 0, together: 0, first: 0 - 1, second_sat: false, claims_alike: false, apart: 0.0 }
+    hub = net.hub_new()
+    h = side_new(g, true)
+    one = side_new(g, true)
+    two = side_new(g, true)
+    buffer = 0.12
+    side_join(h, net.host_loopback(hub), buffer)
+    side_join(one, net.join_loopback(hub), buffer)
+    side_join(two, net.join_loopback(hub), buffer)
+    net.hub_set_conditions(hub, latency, 0.0, 0.0)
+    now = 0.0
+    k = 0
+    while k < 600 && !(net.connected(one.session) && net.connected(two.session)) {
+        net.step(h.session, now)
+        net.step(one.session, now)
+        net.step(two.session, now)
+        now = now + STEP
+        k = k + 1
+    }
+    sides = [h, one, two]
+    first_id = net.client_id(one.session)
+    second_id = net.client_id(two.session)
+    k = 0
+    while k < 3 {
+        s = sides[k]
+        s.fa = netanim.add_owned(s.na, s.e, s.a, first_id)
+        s.fb = netanim.add_owned(s.na, s.e, s.b, second_id)
+        k = k + 1
+    }
+    seated_for = 0
+    after = 0
+    t = 0
+    while t < 2400 && after < 60 {
+        mine = [one.fa, two.fb]
+        who = [one.a, two.b]
+        k = 0
+        while k < 2 {
+            f = mine[k]
+            netanim.move(f, core.vec3(0.0, 0.0, 0.0), core.vec3(0.0, 0.0, 0.0))
+            if t == ASKED_AT { _asked = netanim.use(f, 0) }
+            // Refused, asked again every half second.
+            if t > ASKED_AT + 60 && t % 30 == 0 && !netanim.using(f) && !netanim.use_waiting(f) && k != out.first { _again = netanim.use(f, 0) }
+            k = k + 1
+        }
+        // What the two asked at once came to, once both are answered.
+        if t == ASKED_AT + 60 {
+            k = 0
+            while k < 2 {
+                if netanim.using(mine[k]) {
+                    out.given = out.given + 1
+                    out.first = k
+                }
+                if netanim.use_refused(mine[k]) { out.refused = out.refused + 1 }
+                k = k + 1
+            }
+        }
+        if out.first >= 0 {
+            if character.seated(who[out.first]) {
+                seated_for = seated_for + 1
+                if seated_for == SEATED_FOR { _left = netanim.leave(mine[out.first]) }
+            }
+            if character.seated(who[1 - out.first]) {
+                out.second_sat = true
+                after = after + 1
+            }
+        }
+        // Each client's own world is one its own figure's ticks and the
+        // other's are both stepped in.
+        k = 1
+        while k < 3 {
+            s = sides[k]
+            if netanim.due(s.na, now) { _at = netanim.play(s.na) }
+            engine.update(s.e, STEP)
+            netanim.played(s.na)
+            netanim.sent(s.na, now)
+            k = k + 1
+        }
+        if netanim.due(h.na, now) { _at_h = netanim.play(h.na) }
+        engine.update(h.e, STEP)
+        netanim.played(h.na)
+        netanim.sent(h.na, now)
+        if netanim.using(h.fa) && netanim.using(h.fb) { out.together = out.together + 1 }
+        net.step(h.session, now)
+        net.step(one.session, now)
+        net.step(two.session, now)
+        now = now + STEP
+        t = t + 1
+    }
+    if out.first >= 0 {
+        out.claims_alike = true
+        places = [core.vec3(0.0, 0.0, 0.0), core.vec3(0.0, 0.0, 0.0), core.vec3(0.0, 0.0, 0.0)]
+        k = 0
+        while k < 3 {
+            s = sides[k]
+            c = s.a
+            if out.first == 0 { c = s.b }
+            if usable.claimant(s.u, 0) != c as ptr { out.claims_alike = false }
+            places[k] = behaviour.object_position(character.object_of(c))
+            d = core.v3_len(core.v3_sub(places[k], places[0]))
+            if d > out.apart { out.apart = d }
+            k = k + 1
+        }
+    }
+    side_free(two)
+    side_free(one)
+    side_free(h)
+    net.hub_free(hub)
+    return out
+}
+
+main() {
+    println("net_use: a stool walked to, sat on and left over the network (#1009)")
+    g = character.gaits(GAITS)
+    character.gaits_set(g, character.GAIT_STOP, STOP)
+    character.gaits_set(g, character.GAIT_START, START)
+
+    plain = watched(g, 0.0, 0.0, 0.0, 1, 2.0 * STEP, 0, 0)
+    told("no latency, jitter or loss", plain)
+    check("the owner's figure sat, left and walked on", plain.sat >= SEATED_FOR && plain.left)
+    check("the client plays every tick of it the same to the bit", plain.played == plain.ticks && plain.bitwise == plain.played && plain.sat_here == plain.sat)
+
+    seed = 1
+    while seed <= 3 {
+        rough = watched(g, LATENCY, JITTER, LOSS, seed, 0.12, 0, 0)
+        told("150 ms, 30 ms jitter, 5% lost, seed ${seed}", rough)
+        check("seed ${seed}: within 2 cm and 2 degrees at every tick, and it sat", rough.played == rough.ticks && rough.place < BOUND_PLACE && rough.turn < BOUND_TURN && rough.sat_here > 0)
+        seed = seed + 1
+    }
+
+    phase = character.USE_GO
+    while phase <= character.USE_EXIT {
+        late = watched(g, 0.0, 0.0, 0.0, 1, 2.0 * STEP, phase, 12)
+        told("joined ${phase_name(phase)}", late)
+        check("joined ${phase_name(phase)}: every tick from there the same to the bit", late.joined_at > ASKED_AT && late.played > 0 && late.bitwise == late.played)
+        phase = phase + 1
+    }
+
+    two = contest(g, 0.05)
+    println("  two asked at once: ${two.given} given it, ${two.refused} refused; both had it for ${two.together} steps of the host's; the other sat after: ${two.second_sat}, ${two.apart * 1000.0} mm apart on the three peers at the end")
+    check("two ask for one stool in the same tick: one is given it, the other told it is refused", two.given == 1 && two.refused == 1)
+    check("no two ever hold it on the host", two.together == 0)
+    check("once left, the other asks again and sits there, on every peer alike", two.second_sat && two.claims_alike && two.apart < BOUND_PLACE)
+
+    character.gaits_free(g)
+    if g_failures == 0 {
+        println("net_use: all checks passed (${g_checks})")
+        return
+    }
+    println("net_use: ${g_failures} failure(s) of ${g_checks}")
+    exit(1)
+}
