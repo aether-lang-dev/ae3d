@@ -224,7 +224,9 @@ void main() {
             state = ae3d_shaders_upscaletime_keep_state(old.x, frames + 1.0, 0.0);
         }
     }
-    now = mix(now, sum * (1.0 / knows), clamp(frames, 0.0, 1.0));
+    float filled = clamp(frames / (4.0 * scale.x * scale.y), 0.0, 1.0);
+    now = mix(now, sum * (1.0 / knows), filled);
+    knows = usual * (1.0 - filled) + knows * filled;
     float weight = knows / (knows + frames * usual);
     FragColor = vec4(max(ae3d_shaders_taa_unfold(ae3d_shaders_taa_from_ycocg(mix(held, now, weight)), exposure), vec3(0.0, 0.0, 0.0)), state);
 }

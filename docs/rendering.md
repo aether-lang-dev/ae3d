@@ -1343,8 +1343,12 @@ Each frame:
   out, and what it is worth is those weights added up. The frames together are
   so one mean of every texel that fell near the pixel, as sharp as the window's
   size allows, where a curve through the scene's own texels stays as wide as
-  they are however many frames are added. A pixel without a history has that
-  curve (Catmull-Rom's), since one frame leaves gaps between its texels.
+  they are however many frames are added. One frame leaves gaps between its
+  texels, though, and so do few: a pixel is given that curve (Catmull-Rom's) as
+  far as its history is short of four texels on every pixel, 16 frames at half
+  the size, and what is known of it is then as much as of its neighbours. With
+  the nearest texels alone, every edge of a followed car was a comb: a pixel a
+  texel fell on had this frame's light, the next one last frame's.
 - **The history** is read where the pixel's surface was, by the motion vector of
   the nearest surface of the nine, and the two are averaged by what each is
   worth, up to 31 frames. The history is held to the range of the nine's
@@ -1388,7 +1392,9 @@ than DLSS leaves it; smoke, rain and glass write no motion vectors, and are held
 by the nine's range alone. And in a pan by parts of a pixel it has few frames to
 go by: a row of straight edges between two strong lights is then drawn better by
 the spatial one, which turns its filter along them (0.065 from the full-size
-picture against 0.086, of white's root).
+picture against 0.099, of white's root). A wheel that turns fast, and the edge of
+a shadow that goes along with a car, keep a little unevenness: a turning thing's
+history is a bend out of place, and a shadow has no motion vector of its own.
 
 It holds two window-size, scene-format targets while it draws, and a third for
 the sharpen (`rcas` above, skipped at a sharpness of 0). A program's own pass
@@ -1404,6 +1410,12 @@ A quarter of the window's pixels, standing still (above) and panning at 3.6 m/s
 many samples it is held to:
 
 ![Four pictures of a grid of cubes, still and panning](images/upscale-over-time.png)
+
+A car followed as it gathers speed, from a quarter of the pixels, enlarged:
+the nearest texels alone, the curve while the history is short, and the scene
+drawn at the window's size with the temporal pass:
+
+![The back of a car and its turning wheel, three ways](images/upscale-moving-car.png)
 
 `tests/test_gpu_upscale_time` runs the pass on the CPU over pictures with known
 answers (a still disc, stripes finer than a texel, a wall that passes, ground
