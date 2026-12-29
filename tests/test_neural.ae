@@ -1,0 +1,413 @@
+// ae3d.neural (#2001) with no graphics card:
+//
+//   - a network worked by hand, its bound too, and which shapes there are
+//     none of;
+//   - its weights packed as a shader reads them, several in one buffer;
+//   - its file, there and back, and a damaged one refused;
+//   - the shaders of tests/lib/neuralcard, a network each of width 8, 16 and
+//     32, their helpers run as Aether and through ae3d.gpu's CPU back end
+//     (each operation rounded to a 32-bit float): every number within the
+//     bound neural.within derives, and a weight out by a hundredth outside
+//     it, so the bound is one that sees;
+//   - inputs that are themselves off, within the bound for that;
+//   - the shaders' GLSL and MSL written, and the GLSL compiled where glslang
+//     is on PATH.
+//
+// tests/test_neural_drawn.ae holds a card to the same.
+
+import std.bytes
+import std.file
+import std.fs
+import std.list
+import std.os
+import std.string
+import ae3d.glslang
+import ae3d.gpu
+import ae3d.gpu (GpuShader)
+import ae3d.neural
+import ae3d.neural (Network, eight, sixteen, thirty_two, through8, through16, through32)
+import ae3d.shaderlib (vec4, Vec4s, vec4s_of, vec4s_at_i, lane_at, splat4)
+import tests.lib.neuralcard
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern exit(code: int)
+
+var g_checks = 0
+var g_failures = 0
+
+check(name: string, ok: bool) {
+    g_checks = g_checks + 1
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        g_failures = g_failures + 1
+        println("  FAIL ${name}")
+    }
+}
+
+fabs(v: float) -> float { if v < 0.0 { return 0.0 - v } return v }
+
+by_hand() {
+    println("by hand")
+    // |x - y| + 0.5, as two rectifiers: max(x - y, 0) + max(y - x, 0).
+    n = neural.new(2, 8, 1, 1)
+    ok = neural.set_weight(n, 0, 0, 0, 1.0) && neural.set_weight(n, 0, 0, 1, 0.0 - 1.0) && neural.set_weight(n, 0, 1, 0, 0.0 - 1.0) &&
+         neural.set_weight(n, 0, 1, 1, 1.0) && neural.set_weight(n, 1, 0, 0, 1.0) && neural.set_weight(n, 1, 0, 1, 1.0) && neural.set_bias(n, 1, 0, 0.5)
+    x = calloc(2, 8)
+    y = calloc(1, 8)
+    e = calloc(1, 8)
+    given = (x as float[])[0..2]
+    out = (y as float[])[0..1]
+    given[0] = 0.25
+    given[1] = 2.0
+    neural.evaluate(n, x, y)
+    first = out[0]
+    given[0] = 3.0
+    held = neural.within(n, x, y, e)
+    check("a network of two rectifiers is the distance between two numbers", ok && held && first == 2.25 && out[0] == 1.5)
+    // At 1 and 0 each of the two neurons is a term of 1 through three
+    // operations at the most: 3u / (1 - 3u) off. The last layer has nine a
+    // term, on 1 from the one neuron, on what both are off by and on the
+    // bias, and what they are off by comes through it.
+    u = 1.0 / 8388608.0
+    given[0] = 1.0
+    given[1] = 0.0
+    held = neural.within(n, x, y, e)
+    g3 = 3.0 * u / (1.0 - 3.0 * u)
+    g9 = 9.0 * u / (1.0 - 9.0 * u)
+    want = 2.0 * g3 + g9 * (1.0 + 2.0 * g3 + 0.5)
+    got = (e as float[])[0..1][0]
+    println("    a bound of ${got}, ${want} by hand")
+    check("its bound is the one worked by hand", held && fabs(got / want - 1.0) < 0.00001)
+    given[0] = 100000000000000000000000000000000000000.0
+    given[1] = 0.0 - 300000000000000000000000000000000000000.0
+    check("numbers past the largest float have no bound", !neural.within(n, x, y, e))
+    neural.free(n)
+    free(x)
+    free(y)
+    free(e)
+}
+
+refused(inputs: int, width: int, hidden: int, outputs: int, slope: float) -> bool {
+    n = neural.new(inputs, width, hidden, outputs, slope)
+    gone = n == null
+    neural.free(n)
+    return gone && neural.refusal(inputs, width, hidden, outputs, slope) != ""
+}
+
+shapes() {
+    println("shapes")
+    nothing = 0.0
+    check("a width that is not 8, 16 or 32, more numbers than it, no layer or a slope of 1 is refused",
+          refused(4, 12, 2, 3, 0.0) && refused(9, 8, 2, 3, 0.0) && refused(4, 8, 2, 9, 0.0) && refused(0, 8, 2, 3, 0.0) && refused(4, 8, 2, 0, 0.0) &&
+          refused(4, 8, 0, 3, 0.0) && refused(4, 8, 9, 3, 0.0) && refused(4, 8, 2, 3, 1.0) && refused(4, 8, 2, 3, 0.0 - 0.1) && refused(4, 8, 2, 3, nothing / nothing))
+    n = neural.new(4, 16, 2, 3)
+    m = neural.new(4, 8, 2, 3)
+    check("4 in, two of 16 and 3 out are 105 vec4s, of 8 are 37", neural.fours(n) == 105 && neural.fours(m) == 37)
+    check("a shape is told", neural.is_shaped(n, 4, 16, 2, 3) && !neural.is_shaped(n, 4, 8, 2, 3) && !neural.is_shaped(null, 4, 8, 2, 3))
+    // Output 5 from input 2: the second block down, its third column, its
+    // second lane. Bias 14: after the four blocks, the fourth, its third.
+    _s = neural.set_weight(n, 0, 5, 2, 7.0)
+    _t = neural.set_bias(n, 0, 14, 9.0)
+    w = neural.vec4s(n)
+    check("a weight is in its block's column, and a bias after the blocks", vec4s_at_i(w, 6).y == 7.0 && vec4s_at_i(w, 19).z == 9.0)
+    check("one outside its layer, or no number, is refused",
+          !neural.set_weight(n, 0, 0, 4, 1.0) && !neural.set_weight(n, 2, 3, 0, 1.0) && !neural.set_weight(n, 3, 0, 0, 1.0) && !neural.set_bias(n, 2, 3, 1.0) &&
+          !neural.set_weight(n, 0, 0, 0, nothing / nothing) && !neural.set_weight(n, 0, 0, 0, 1000000000000000000000000000000000000000.0))
+    tiny = 0.0000000000000000000000000000000000000001
+    check("one too small to be a normal float is 0", neural.set_weight(n, 0, 0, 0, tiny) && neural.weight(n, 0, 0, 0) == 0.0)
+    room = calloc(142, 16)
+    both = vec4s_of(room, 142)
+    check("two in one buffer, and no third", neural.pack_into(n, both, 0) && neural.pack_into(m, both, 105) && !neural.pack_into(m, both, 106) && vec4s_at_i(both, 6).y == 7.0)
+    free(room)
+    neural.free(n)
+    neural.free(m)
+}
+
+same(a: *Network, b: *Network) -> bool {
+    if a == null || b == null || !neural.is_shaped(b, a.inputs, a.width, a.hidden, a.outputs) || a.slope != b.slope { return false }
+    x = neural.vec4s(a)
+    y = neural.vec4s(b)
+    i = 0
+    while i < neural.fours(a) {
+        k = 0
+        while k < 4 {
+            if lane_at(vec4s_at_i(x, i), k) != lane_at(vec4s_at_i(y, i), k) { return false }
+            k = k + 1
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// Whether the file `b` with the 32 bits at `at` as `word` is refused.
+damaged(b: ptr, at: int, word: int) -> bool {
+    was = bytes.get_le32(b, at)
+    bytes.set_le32(b, at, word)
+    n, why = neural.decode(b)
+    bytes.set_le32(b, at, was)
+    gone = n == null
+    neural.free(n)
+    if !gone || why == "" { println("    taken with ${word} at ${at}") }
+    return gone && why != ""
+}
+
+// 2^31 - 2^22: a 32-bit float that is no number.
+const NO_NUMBER = 2143289344
+
+files() {
+    println("its file")
+    n = neuralcard.made(neuralcard.KIND_MAPS, 5)
+    b = neural.encode(n)
+    back, why = neural.decode(b)
+    // 8 to 16 to 16 to 12: 16 * 9 + 16 * 17 + 12 * 17 numbers.
+    check("there and back, every weight to the bit", why == "" && same(n, back) && bytes.length(b) == 32 + 4 * 620)
+    neural.free(back)
+    check("another kind of file, a version or a shape there is none of is refused",
+          damaged(b, 0, 1) && damaged(b, 4, 2) && damaged(b, 8, 17) && damaged(b, 12, 9) && damaged(b, 16, 1) && damaged(b, 20, 0 - 1))
+    check("a slope or a weight that is no number, and a count that is not the shape's",
+          damaged(b, 24, NO_NUMBER) && damaged(b, 32 + 4 * 300, NO_NUMBER) && damaged(b, 28, 619))
+    bytes.set_length(b, 32 + 4 * 619)
+    cut, why_cut = neural.decode(b)
+    no_cut = cut == null
+    neural.free(cut)
+    bytes.set_length(b, 20)
+    stub, why_stub = neural.decode(b)
+    no_stub = stub == null
+    neural.free(stub)
+    check("one cut short", no_cut && why_cut != "" && no_stub && why_stub != "")
+    bytes.free(b)
+    path = "${os.temp_dir()}/ae3d_test_neural.aann"
+    wrote = neural.write(n, path)
+    there, why_there = neural.read(path)
+    check("written and read", wrote == "" && why_there == "" && same(n, there))
+    neural.free(there)
+    _d = fs.delete(path)
+    nobody, why_nobody = neural.read(path)
+    no_file = nobody == null
+    neural.free(nobody)
+    check("a file that is not there is said", no_file && why_nobody != "")
+    neural.free(n)
+}
+
+shader_of(kind: int, nets: Vec4s, begins: int, samples: Vec4s, rows: int) -> *GpuShader {
+    if kind == neuralcard.KIND_MAPS { return neuralcard.maps(nets, begins, samples, neuralcard.COLUMNS, rows) }
+    if kind == neuralcard.KIND_FILTER { return neuralcard.filter(nets, begins, samples, neuralcard.COLUMNS, rows) }
+    return neuralcard.material(nets, begins, samples, neuralcard.COLUMNS, rows)
+}
+
+// Output `o` of the helpers called as Aether, for column `c`.
+called(kind: int, nets: Vec4s, begins: int, s: Vec4s, c: int, o: int) -> float {
+    z = splat4(0.0)
+    if kind == neuralcard.KIND_MAPS {
+        y = through16(nets, begins, 2, 2, 3, 0.01, sixteen(vec4s_at_i(s, c * 2), vec4s_at_i(s, c * 2 + 1), z, z))
+        if o < 4 { return lane_at(y.a, o) }
+        if o < 8 { return lane_at(y.b, o - 4) }
+        return lane_at(y.c, o - 8)
+    }
+    if kind == neuralcard.KIND_FILTER {
+        i = c * 7
+        f = through32(nets, begins, 7, 1, 1, 0.0, thirty_two(vec4s_at_i(s, i), vec4s_at_i(s, i + 1), vec4s_at_i(s, i + 2), vec4s_at_i(s, i + 3),
+                                                              vec4s_at_i(s, i + 4), vec4s_at_i(s, i + 5), vec4s_at_i(s, i + 6), z))
+        return lane_at(f.a, o)
+    }
+    m = through8(nets, begins, 1, 2, 1, 0.0, eight(vec4s_at_i(s, c), z))
+    return lane_at(m.a, o)
+}
+
+agrees(name: string, kind: int, begins: int) {
+    n = neuralcard.made(kind, 11 + kind)
+    count = begins + neural.fours(n)
+    room = calloc(count, 16)
+    nets = vec4s_of(room, count)
+    packed = neural.pack_into(n, nets, begins)
+    stride = (n.inputs + 3) / 4 * 4
+    data = neuralcard.samples_for(n.inputs, 77)
+    s = vec4s_of(data, neuralcard.COLUMNS * stride / 4)
+    raw = (data as f32[])[0..neuralcard.COLUMNS * stride]
+    shader = shader_of(kind, nets, begins, s, n.outputs)
+    cx = gpu.cpu_new(shader)
+    // The same network, one weight out by a hundredth.
+    off = neuralcard.made(kind, 11 + kind)
+    _o = neural.set_weight(off, 1, 0, 1, neural.weight(n, 1, 0, 1) * 1.01)
+    x = calloc(n.inputs, 8)
+    y = calloc(n.outputs, 8)
+    e = calloc(n.outputs, 8)
+    z = calloc(n.outputs, 8)
+    given = (x as float[])[0..n.inputs]
+    out = (y as float[])[0..n.outputs]
+    bound = (e as float[])[0..n.outputs]
+    other = (z as float[])[0..n.outputs]
+    held = packed
+    ran = true
+    by_call = true
+    by_run = true
+    seen = 0
+    most = 0.0
+    widest = 0.0
+    c = 0
+    while c < neuralcard.COLUMNS {
+        i = 0
+        while i < n.inputs {
+            given[i] = raw[c * stride + i] as float
+            i = i + 1
+        }
+        if !neural.within(n, x, y, e) { held = false }
+        neural.evaluate(off, x, z)
+        o = 0
+        while o < n.outputs {
+            d = fabs(called(kind, nets, begins, s, c, o) - out[o])
+            if !(d <= bound[o]) { by_call = false }
+            if d / bound[o] > most { most = d / bound[o] }
+            if bound[o] > widest { widest = bound[o] }
+            if fabs(other[o] - out[o]) > bound[o] { seen = seen + 1 }
+            // The interpreter goes a node at a time: a quarter of them.
+            if c % 4 == 0 {
+                uv = gpu.v2(((c as float) + 0.5) / (neuralcard.COLUMNS as float), ((o as float) + 0.5) / (n.outputs as float))
+                v = gpu.cpu_run(cx, uv)
+                gpu.val_free(uv)
+                if v == null {
+                    if ran { println("    ${gpu.last_error()}") }
+                    ran = false
+                } else {
+                    if !(fabs(gpu.val_x(v) - out[o]) <= bound[o]) { by_run = false }
+                    gpu.val_free(v)
+                }
+            }
+            o = o + 1
+        }
+        c = c + 1
+    }
+    println("    ${name}: bounds up to ${widest}, the helpers off by ${most} of theirs at most, a weight out by a hundredth seen in ${seen} of ${neuralcard.COLUMNS * n.outputs}")
+    check("${name}: the helpers as Aether, within the bound", held && by_call)
+    check("${name}: the shader run on the CPU, within the bound", ran && by_run)
+    check("${name}: a weight out by a hundredth is outside it", seen > 0)
+    gpu.cpu_free(cx)
+    gpu.shader_free(shader)
+    neural.free(n)
+    neural.free(off)
+    free(room)
+    free(data)
+    free(x)
+    free(y)
+    free(e)
+    free(z)
+}
+
+inputs_off() {
+    println("inputs that are off")
+    n = neuralcard.made(neuralcard.KIND_MAPS, 23)
+    data = neuralcard.samples_for(8, 41)
+    raw = (data as f32[])[0..neuralcard.COLUMNS * 8]
+    x = calloc(8, 8)
+    y = calloc(12, 8)
+    e = calloc(12, 8)
+    z = calloc(12, 8)
+    given = (x as float[])[0..8]
+    off = 1.0 / 1024.0
+    inside = true
+    most = 0.0
+    c = 0
+    while c < neuralcard.COLUMNS {
+        i = 0
+        while i < 8 {
+            given[i] = raw[c * 8 + i] as float
+            i = i + 1
+        }
+        if !neural.within(n, x, y, e, off) { inside = false }
+        // Each input off by all of it, one way or the other.
+        i = 0
+        while i < 8 {
+            if ((c >> (i % 6)) & 1) == 1 { given[i] = given[i] + off } else { given[i] = given[i] - off }
+            i = i + 1
+        }
+        neural.evaluate(n, x, z)
+        o = 0
+        while o < 12 {
+            d = fabs((z as float[])[0..12][o] - (y as float[])[0..12][o]) / (e as float[])[0..12][o]
+            if !(d <= 1.0) { inside = false }
+            if d > most { most = d }
+            o = o + 1
+        }
+        c = c + 1
+    }
+    println("    off by ${most} of the bound at most")
+    check("inputs each off by a thousandth are within the bound for it", inside && most > 0.0)
+    neural.free(n)
+    free(data)
+    free(x)
+    free(y)
+    free(e)
+    free(z)
+}
+
+compiles(label: string, text: string) {
+    compiler = glslang.program()
+    if compiler == "" {
+        println("  skip glslang (not on PATH)")
+        return
+    }
+    src = "${os.temp_dir()}/ae3d_${label}.frag"
+    spv = "${src}.spv"
+    _w = file.write(src, text)
+    argv = list.new()
+    list.add(argv, "-V")
+    list.add(argv, "-o")
+    list.add(argv, spv)
+    list.add(argv, src)
+    out, status, _err = os.run_capture(compiler, argv, null)
+    list.free(argv)
+    if status != 0 { println(out) }
+    check("glslang compiles ${label}", status == 0)
+    _d = fs.delete(src)
+    _e = fs.delete(spv)
+}
+
+texts() {
+    println("its text")
+    v = vec4s_of(null, 0)
+    k = 0
+    while k < 4 {
+        s = neuralcard.shaped(v, 0, 2, 1, 0.0, v, 1, 1)
+        if k < 3 {
+            gpu.shader_free(s)
+            s = shader_of(k, v, 0, v, 1)
+        }
+        name = gpu.shader_name(s)
+        // Its buffers where a pass of its own puts them (ae3d.vkpass).
+        gpu.place_lists(s)
+        text = gpu.emit_glsl(s, gpu.VULKAN)
+        why = gpu.last_error()
+        if why != "" { println("    ${why}") }
+        check("${name} is written as GLSL", text != "" && why == "")
+        // Plain GLSL, any card's.
+        check("${name} asks for no extension", text != "" && string.index_of(text, "#extension") < 0)
+        compiles(name, text)
+        msl = gpu.emit_msl(s)
+        why = gpu.last_error()
+        if why != "" { println("    ${why}") }
+        check("${name} is written as MSL", msl != "" && why == "")
+        gpu.shader_free(s)
+        k = k + 1
+    }
+}
+
+main() {
+    println("neural: small networks, on the CPU")
+    by_hand()
+    shapes()
+    files()
+    println("a shader's numbers and the CPU's")
+    agrees("a material of width 8", neuralcard.KIND_MATERIAL, 0)
+    agrees("three maps of width 16", neuralcard.KIND_MAPS, 37)
+    agrees("a filter of width 32", neuralcard.KIND_FILTER, 5)
+    inputs_off()
+    texts()
+    if g_failures == 0 {
+        println("neural: all checks passed (${g_checks})")
+    } else {
+        println("neural: ${g_failures} of ${g_checks} checks FAILED")
+        exit(1)
+    }
+}
