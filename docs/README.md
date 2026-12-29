@@ -57,6 +57,7 @@ at the root is the front page; this is the map.
 | [Recording a clip](recording.md) | `ae3d.record` and `AE3D_RECORD`: a span of frames as numbered PNGs at a fixed 1 / fps, and the final mix rendered headless to `audio.wav`, sample-locked to them, for `ffmpeg` to join |
 | [The game's clock](time.md) | Pause, slow motion, fast forward and a step at a time: one clock the engine runs every frame through (`engine.clock`), the fixed steps, clips, updates, wind, pushers and the shaders' time on the game's seconds, the input, menus, sound and `behaviour_real_time` ones on the real; eased ramps and bursts of bullet time `gametime.slow_motion(c, 0.15) { ... }`; at a scale of 1 the frames it drew before, to the pixel |
 | [Kernels](compute.md) | Work for the GPU from one `quote`: kernels over float and int buffers chained on Vulkan compute, the same kernel native on the CPU, and how close the two are |
+| [Small networks in shaders](neural.md) | `ae3d.neural`: a few dense layers with their weights as an asset, for a material, a texture set or a filter, worked out on the CPU and in any shader on any card to the same numbers, within a bound derived from the arithmetic |
 | [Writing Aether in this engine](writing-aether.md) | The conventions and the language's edges the engine is written around |
 | [The black hole](black-hole.md) | A worked example: Kerr geodesics per pixel, and what checking them taught the engine |
 
