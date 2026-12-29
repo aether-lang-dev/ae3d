@@ -3193,6 +3193,7 @@ get_up_try(c: *Character, m: *Motion, blend: float, looking: bool) -> int {
     pl.clock = 0.0
     pl.shifts = 0
     pl.way_n = 0
+    pl.rise_on = false
     pl.tries = 0
     pl.step_s = 0.0
     pl.steps = 0
@@ -3418,10 +3419,14 @@ struct Planned {
     clear_left: float              // m, how deep the way as planned goes into a body near, laid off as far as it was (plan_clear)
     clear_into: ptr                // *Ragdoll: whose body that is, null for none
     give_look: float               // s until one giving its turn looks again (gives_way)
+    clear_feet: bool               // the way's trunk and legs are clear, and it is read by its feet (clear_score)
+    clear_was_feet: bool           // and was at its last lay off
     clear_worst: float             // plan_clear's depth before its last lay off, and that lay off (the world's)
     clear_by: Vec3
     way_n: int                     // the frames it keeps, 0 for none: before the plan is held, or laid off since
     way_room: int
+    rise_ways: ptr                 // float[way_room * RISE_WAY]: each knee's way round its line at each of those frames, as planned over the rise (rise_knee)
+    rise_on: bool                  // and whether either knee has one
     play: ptr                      // *Playback: plan_slower's frames and its workers' plans, made once
     lift_main: ptr                 // float[LIFT_KEPT]: its lifts as plan_lift made them last for the plan kept (lift_save), and the plan they were made for
     lift_trial: ptr                // and for a try's, until the try is kept (plan_turn_step)
@@ -3461,6 +3466,11 @@ struct Planned {
     hips_up: bool                  // the hips are lifted by what a leg folded as far as it goes leaves its foot short of (plan_lift, legs_tried)
     leg_short: ptr                 // float[2 * LIFT_MOST]: that, each leg at each moment, as recorded (root_turn)
     legs_spent: bool               // that was planned too
+    over: ptr                      // float[OVER_MOST * physics.CAPSULE_STRIDE]: the bodies lying about it its legs go over (over_gather), null before any
+    over_owner: ptr                // ptr[OVER_MOST]: whose each is
+    over_under: ptr                // int[OVER_MOST]: which of its legs lie under them (1 the left, 2 the right), and are not lifted over
+    over_n: int
+    over_r: ptr                    // float[3]: how thick its thigh, calf and foot are
     legs_first: ptr                // float[LIFT_KEPT]: the lifts planned before it, with the plan's lengths, and how much too fast that plays (legs_tried)
     first_slower: float
     first_deep: float              // and how deep its legs go under the ground (legs_deep)
@@ -3554,6 +3564,8 @@ planned_of(c: *Character) -> *Planned {
     pl.way_pts = null
     pl.way_n = 0
     pl.way_room = 0
+    pl.rise_ways = null
+    pl.rise_on = false
     pl.lift_main = calloc(LIFT_KEPT, 8)
     pl.lift_trial = calloc(LIFT_KEPT, 8)
     pl.main_ok = false
@@ -3683,6 +3695,12 @@ planned_free(pl: *Planned) {
     free(pl.limb_need)
     free(pl.knees_low)
     free(pl.leg_short)
+    if pl.over != null {
+        free(pl.over)
+        free(pl.over_owner)
+        free(pl.over_under)
+        free(pl.over_r)
+    }
     free(pl.legs_first)
     free(pl.lift_main)
     free(pl.lift_trial)
@@ -3697,6 +3715,7 @@ planned_free(pl: *Planned) {
     free(pl.end_n)
     playback_keep(pl.play)
     if pl.way_pts != null { free(pl.way_pts) }
+    if pl.rise_ways != null { free(pl.rise_ways) }
     if pl.grid_h != null { free(pl.grid_h) }
     physics.static_near_free(pl.grid_near as *physics.StaticNear)
     pose.release(pl.pelvis_w)
@@ -4450,6 +4469,7 @@ plan_step(st: ptr, a: *Animator, out: ptr, t: float) {
         if pl.up_take != null { clips.sample(pl.up_take as *Take, r, pl.enter, false, pl.up_work) }
         pl.fresh = true
         plan_frame(pl, r, pl.up_work, 0.0)
+        rise_drawn(pl, r, pl.up_work, 0.0, false)
         pl.fresh = true
         held_toward(pl, r, t, out)
         if !pl.held && animator.current(a) == pl.state {
@@ -4480,8 +4500,13 @@ plan_step(st: ptr, a: *Animator, out: ptr, t: float) {
     pl.drawing = pl.grid_edge
     pl.carried = 0.0
     if pl.grid_edge { pl.carried = animator.shape_carried(a) }
-    if pl.grid_edge && t - pl.free > turned_for(pl) { animator.shape_arms(a) }
-    plan_frame(pl, animator.rig(a), out, t)
+    past = (pl.grid_edge || pl.rise_on) && t - pl.free > turned_for(pl)
+    if past { animator.shape_arms(a) }
+    r = animator.rig(a)
+    // Past its turn on level ground there is nothing of the hand-over left to
+    // draw but the knees planned over the whole rise (shaped_for).
+    if past && !pl.grid_edge { pose.world(r, out, pl.worlds) } else { plan_frame(pl, r, out, t) }
+    rise_drawn(pl, r, out, t, true)
     pl.carried = 0.0
     pl.drawing = false
     // How far the pose drawn has come onto the take's: none while a hand is
@@ -4669,6 +4694,7 @@ plan_continue(c: *Character, dt: float) {
     done = false
     if pl.phase == PLAN_LIFT {
         ground_grid(pl, r)
+        over_gather(c, pl, r)
         pl.hips_up = false
         pl.legs_spent = false
         memset(pl.knees_low, 0, 16 as long)
@@ -4694,7 +4720,7 @@ plan_continue(c: *Character, dt: float) {
         pl.give_look = pl.give_look - dt
         if pl.give_look <= 0.0 {
             pl.give_look = WAIT_LOOK
-            pl.clear_left, _away, _need, _share = clear_score(c, pl, r, take)
+            _worst, _away, _need, _share = clear_score(c, pl, r, take)
             c.up_gives = gives_way(c, pl)
             // Behind the ones published meanwhile (way_prior).
             if !c.up_gives { c.up_order = up_next_order(c) }
@@ -4719,7 +4745,7 @@ plan_continue(c: *Character, dt: float) {
         // had: it lies there still. Read against its body before setting
         // off, and given way to as one waiting is.
         if done && giver_near(c) {
-            pl.clear_left, _away, _need, _share = clear_score(c, pl, r, take)
+            _worst, _away, _need, _share = clear_score(c, pl, r, take)
             c.up_gives = gives_way(c, pl)
             pl.give_look = WAIT_LOOK
             done = !c.up_gives
@@ -4784,10 +4810,14 @@ get_up_start(c: *Character, pl: *Planned) {
 
 // How deep the way as planned goes into the bodies near, past how deep they
 // lay (plan_clear): that, the axis off it, how far off it that needs, and
-// the share of the way come by then; the body it is, in pl.clear_into.
+// the share of the way come by then. Of its trunk and legs, or, those clear, of
+// its feet (pl.clear_feet). The deepest of either is left in pl.clear_left, and
+// the body it is in, in pl.clear_into.
 clear_score(c: *Character, pl: *Planned, r: *pose.Rig, t: *Take) -> (float, Vec3, float, float) {
     pb = pl.play as *Playback
     pl.clear_into = null
+    pl.clear_left = 0.0
+    pl.clear_feet = false
     nowhere = core.vec3(0.0, 0.0, 0.0)
     if pb == null { return 0.0, nowhere, 0.0, 1.0 }
     near = near_new(c)
@@ -4820,6 +4850,10 @@ clear_score(c: *Character, pl: *Planned, r: *pose.Rig, t: *Take) -> (float, Vec3
     need = 0.0
     away = core.vec3(0.0, 0.0, 0.0)
     share = 1.0
+    foot_worst = 0.0
+    foot_need = 0.0
+    foot_away = core.vec3(0.0, 0.0, 0.0)
+    foot_share = 1.0
     frames = (pb.frames as ptr[])[0..pb.room]
     n = pb.n
     if ((pl.free + pl.turn) * 60.0) as int + 1 < n { n = ((pl.free + pl.turn) * 60.0) as int + 1 }
@@ -4827,19 +4861,38 @@ clear_score(c: *Character, pl: *Planned, r: *pose.Rig, t: *Take) -> (float, Vec3
     while fr <= n {
         at = (fr as float) / 60.0
         played_joints(pl, r, frames[fr], t, core.clampf(at - pl.free, 0.0, 1000.0), pts)
-        more, axis, deep, whose = clear_deepest(near, lay, pts, wholes)
+        come = smoothest(core.clampf(at - pl.free, 0.0, 1000.0) / pl.turn)
+        more, axis, deep, whose = clear_deepest(near, lay, pts, wholes, 0, CLEAR_SEGS)
         if more > worst {
             worst = more
-            pl.clear_into = (near.owners as ptr[])[0..NEAR_MOST][whose]
             away = axis
             need = deep
-            share = smoothest(core.clampf(at - pl.free, 0.0, 1000.0) / pl.turn)
+            share = come
+        }
+        if more > pl.clear_left {
+            pl.clear_left = more
+            pl.clear_into = (near.owners as ptr[])[0..NEAR_MOST][whose]
+        }
+        more, axis, deep, whose = clear_deepest(near, lay, pts, wholes, WAY_FEET, PATH_SEGS)
+        if more > foot_worst {
+            foot_worst = more
+            foot_away = axis
+            foot_need = deep
+            foot_share = come
+        }
+        if more > pl.clear_left {
+            pl.clear_left = more
+            pl.clear_into = (near.owners as ptr[])[0..NEAR_MOST][whose]
         }
         fr = fr + 1
     }
     free(lay as ptr)
     free(wholes as ptr)
     near_free(near)
+    if worst <= 0.0 && foot_worst > 0.0 {
+        pl.clear_feet = true
+        return foot_worst, foot_away, foot_need, foot_share
+    }
     return worst, away, need, share
 }
 
@@ -4914,7 +4967,6 @@ giver_near(c: *Character) -> bool {
 // the other's thigh as its hand-over turned it onto its way.
 plan_clear(c: *Character, pl: *Planned, r: *pose.Rig, t: *Take) -> bool {
     worst, away, need, share = clear_score(c, pl, r, t)
-    pl.clear_left = worst
     if pl.shifts >= CLEAR_SHIFTS { return false }
     if worst <= 0.0 { return false }
     if share < CLEAR_LEAST { share = CLEAR_LEAST }
@@ -4928,8 +4980,13 @@ plan_clear(c: *Character, pl: *Planned, r: *pose.Rig, t: *Take) -> bool {
     // body is met on the way over, not where the way ends, and laid further
     // it is only met sooner: of two lying 0.15 m apart, one over the other
     // (test_get_up_pair), the depth stayed 13 cm through three lays that
-    // took the figure 1.3 m from where it lay (#1689).
-    if pl.shifts > 0 && worst >= pl.clear_worst {
+    // took the figure 1.3 m from where it lay (#1689). Nor is one kept that a
+    // foot asked for and that puts the trunk or a leg into somebody: of three
+    // lying over each other the first rose with a knee 7 cm past the give in the
+    // one under it, where it had been 2 (test_get_up_pair, #1088).
+    undone = worst >= pl.clear_worst
+    if pl.clear_was_feet != pl.clear_feet { undone = pl.clear_was_feet }
+    if pl.shifts > 0 && undone {
         lay_off(c, pl, r, t, core.v3_mul(pl.clear_by, 0.0 - 1.0))
         pl.shifts = CLEAR_SHIFTS
         return true
@@ -4944,6 +5001,7 @@ plan_clear(c: *Character, pl: *Planned, r: *pose.Rig, t: *Take) -> bool {
     lay_off(c, pl, r, t, by)
     pl.clear_by = core.v3_sub(c.up_at, before)
     pl.clear_worst = worst
+    pl.clear_was_feet = pl.clear_feet
     pl.shifts = pl.shifts + 1
     return true
 }
@@ -4967,9 +5025,11 @@ lay_within(off: Vec3, by: Vec3) -> Vec3 {
 const CLEAR_SHIFTS = 3
 const CLEAR_LEAST = 0.2
 const CLEAR_SPARE = 0.005
-// The way's parts plan_clear scores (PATH_SEGS' first): the trunk and the
-// legs, what bears on a body lying under or beside it. The arms reach past
-// a body and lean on it; scored too, a way 0.1 m from another lying was laid
+// The way's parts plan_clear scores (PATH_SEGS' first, and its feet): the
+// trunk, the legs and the feet, what bears on a body lying under or beside it.
+// Without the feet, a foot on the far side of a body lying was laid off through
+// it (#1088); they are read once the trunk and the legs are clear (clear_score).
+// The arms reach past a body and lean on it; scored too, a way 0.1 m from another lying was laid
 // off three times, up to 0.45 m, its arms still 15 cm through the other's.
 const CLEAR_SEGS = 8
 
@@ -4997,10 +5057,10 @@ clear_axis(off: Vec3, more: float, apart: Vec3) -> (Vec3, float) {
 
 // plan_clear's deepest pair of a frame of the way, its joints placed in
 // `pts`: how much further than it lay (`lay`, a part's against a body's) one
-// of its parts (CLEAR_SEGS') goes into one of the bodies near past WAY_GIVE,
+// of its parts (from `first` up to `last`) goes into one of the bodies near past WAY_GIVE,
 // 0 when none does, and the axis and depth it is laid off by (clear_axis,
 // `wholes` the bodies' owners' centres, owner_centres).
-clear_deepest(near: *Near, lay: float[], pts: float[], wholes: float[]) -> (float, Vec3, float, int) {
+clear_deepest(near: *Near, lay: float[], pts: float[], wholes: float[], first: int, last: int) -> (float, Vec3, float, int) {
     whose = 0 - 1
     caps = (near.caps as float[])[0..NEAR_MOST * physics.CAPSULE_STRIDE]
     radii = (near.radii as float[])[0..PATH_SEGS]
@@ -5010,8 +5070,8 @@ clear_deepest(near: *Near, lay: float[], pts: float[], wholes: float[]) -> (floa
     worst = 0.0
     away = core.vec3(0.0, 0.0, 0.0)
     need = 0.0
-    j = 0
-    while j < CLEAR_SEGS {
+    j = first
+    while j < last {
         a1 = way_point(pts, from[j])
         a2 = way_point(pts, to[j])
         k = 0
@@ -5064,15 +5124,15 @@ owner_centres(near: *Near) -> float[] {
     return out
 }
 
-// The mean of a way's PATH_JOINTS joints placed (way_place, played_joints).
+// The mean of a way's joints placed, each foot's ball left out (way_place, played_joints).
 joints_centre(pts: float[]) -> Vec3 {
     sum = core.vec3(0.0, 0.0, 0.0)
     k = 0
-    while k < PATH_JOINTS {
+    while k < WAY_MIDDLE {
         sum = core.v3_add(sum, way_point(pts, k))
         k = k + 1
     }
-    return core.v3_mul(sum, 1.0 / (PATH_JOINTS as float))
+    return core.v3_mul(sum, 1.0 / (WAY_MIDDLE as float))
 }
 
 // The way's joints (way_slot) of local pose `p`, the hand-over drawn `at`
@@ -5090,7 +5150,7 @@ played_joints(pl: *Planned, r: *pose.Rig, p: ptr, t: *Take, at: float, out: floa
     pose.world(r, p, pl.worlds)
     k = 0
     while k < PATH_JOINTS {
-        j = pose.human(r, way_slot(k))
+        j = way_joint(r, k)
         w = here
         if j >= 0 {
             about = core.quat_apply(back, core.v3_sub(clips.ground_point(r, pose.translation(pl.worlds, j)), here))
@@ -5110,49 +5170,214 @@ played_joints(pl: *Planned, r: *pose.Rig, p: ptr, t: *Take, at: float, out: floa
 // onto its way (way_from_lying). Of two lying 0.3 m apart (test_get_up_pair,
 // #1689) the guess had both ways 1 cm clear, a knee 5 to 15 cm from where
 // it was drawn, and they rose 3.7 cm into each other.
+//
+// To the take's last frame, not the hand-over's: past it the feet have
+// planted, and hold the legs elsewhere than the bare take. Of two lying 0.3 m
+// apart, read off the take from 1.1 s in, one's knee was drawn 18 cm from
+// where the check had it, and two ways it found 3.7 cm clear met by 1.2 cm
+// past the give (#1712). Each foot's plants and each knee's way are planned
+// here with it, once, for the whole rise (way_feet, rise_knee).
 way_keep(pl: *Planned, r: *pose.Rig, t: *Take) {
     pl.way_n = 0
+    pl.rise_on = false
     pb = pl.play as *Playback
     if pb == null { return }
-    n = pb.n + 1
+    // The take's last frame, seconds after its own beginning (pl.enter), read
+    // back through the hand-over's hold and turn.
+    ends = pl.free + unwarped(clips.duration(t) - pl.enter, pl.hold, pl.turn)
+    n = (ends * 60.0) as int + 1
+    if n < pb.n + 1 { n = pb.n + 1 }
     if n > pl.way_room {
         if pl.way_pts != null { free(pl.way_pts) }
+        if pl.rise_ways != null { free(pl.rise_ways) }
         pl.way_pts = calloc(n * PATH_JOINTS * 3, 8)
+        pl.rise_ways = calloc(n * RISE_WAY, 8)
         pl.way_room = n
     }
-    frames = (pb.frames as ptr[])[0..pb.room]
-    pts = (pl.way_pts as float[])[0..pl.way_room * PATH_JOINTS * 3]
-    one = (calloc(PATH_JOINTS * 3, 8) as float[])[0..PATH_JOINTS * 3]
-    // Frame 0 is the pose it lies in, its frame of the playback the take's.
-    played_joints(pl, r, pl.snap, t, 0.0, one)
-    fr = 0
-    while fr < n {
-        if fr > 0 { played_joints(pl, r, frames[fr], t, core.clampf((fr as float) / 60.0 - pl.free, 0.0, 1000.0), one) }
-        k = 0
-        while k < PATH_JOINTS * 3 {
-            pts[fr * PATH_JOINTS * 3 + k] = one[k]
-            k = k + 1
-        }
-        fr = fr + 1
+    ways = (pl.rise_ways as float[])[0..pl.way_room * RISE_WAY]
+    k = 0
+    while k < ways.len {
+        ways[k] = 0.0
+        k = k + 1
     }
-    free(one as ptr)
-    way_feet(pl, t, pts, n, 0)
-    way_feet(pl, t, pts, n, 1)
+    rs = heap.new(Rise)
+    rs.plan = pl as ptr
+    rs.play = pb as ptr
+    rs.rig = r as ptr
+    rs.take = t as ptr
+    rs.n = n
+    rs.legs = calloc(n * RISE_FRAME, 8)
+    rs.turned[0] = 0
+    rs.turned[1] = 0
+    play_ready(pl, r, pb)
+    jobs.parallel_for(rise_block, n, PLAY_GRAIN, rs as ptr)
+    way_feet(pl, t, rs, 0)
+    way_feet(pl, t, rs, 1)
+    jobs.parallel_for(rise_knee_block, 2, 1, rs as ptr)
+    pl.rise_on = rs.turned[0] == 1 || rs.turned[1] == 1
+    free(rs.legs)
+    heap.free(rs)
     pl.way_n = n
 }
 
-// The kept way's leg `side` (0 left, 1 right) with its foot held as the feet
-// will hold it (ikrig.feet_solve): where the take first has it planted with
-// its ankle down at its stand's height, until the take lifts it, then eased
-// back over RELEASE, the knee bent for it. Kept as the take has them, the
-// feet slid under the body: of two lying 0.3 m apart (test_get_up_pair), the
-// first's ankle was drawn 14 cm from its way as it stood up and its knee 15,
-// and the second, told the ways were clear, drew a knee into it.
-way_feet(pl: *Planned, t: *Take, pts: float[], n: int, side: int) {
+// --- the legs planned over the whole rise (#1701, #1712, #1826) ------------------------------------
+//
+// A leg solved to a foot has one thing left to choose, where its knee goes
+// round the line from its hip to its foot, and the leg solve chooses it a
+// frame at a time, the way its clip bends it (ikrig.limb_way). Where the take
+// brings a leg through nearly straight that way goes over from one side to the
+// other in a frame, and a foot held nearer the hip than the take has it
+// bends the leg there: the knee went round at 13 m/s, the calf 20 rad/s past
+// the take's own fastest (#1826). And a leg lifted about its hip by where its
+// foot is took its knee under the floor, 8 cm (#1701). Held to a speed frame
+// by frame, the knee went through the ground on its way; held off the ground
+// as well, it had no way left when it met it.
+//
+// So the knee's way is chosen over the whole rise at once, from the pose lying
+// to the take's last frame, on the foot as its plants hold it: motion planning
+// as kinodynamic planners do it, a dynamic programme over the one coordinate
+// left (Shin and McKay 1986 plan a path's timing so within its actuators'
+// bounds). Only a leg whose knee would go round faster than its take turns
+// that leg, or under the ground, gets one; the rest are drawn as before.
+
+// What way_keep's passes read and write.
+struct Rise {
+    plan: ptr                      // *Planned
+    play: ptr                      // *Playback
+    rig: ptr                       // *pose.Rig
+    take: ptr                      // *Take
+    n: int                         // frames 0 to n - 1, 60 a second
+    legs: ptr                      // float[n * RISE_FRAME]
+    turned: int[2]                 // 1 for a leg whose knee's way was planned
+}
+
+// Floats each frame of a rise keeps: how much its trunk stands
+// (ikrig.trunk_upright), the figure's turn there, then each leg's (RISE_LEG):
+// its knee's hinge in the world, how far its foot is held from where the
+// take has it (x, z), and the foot's share of the body (rise_shares).
+const RISE_LEG = 6
+const RISE_FRAME = 5 + 2 * RISE_LEG
+// And of each leg's knee's planned way: the way off the line from its hip to
+// its foot, in the figure's own frame, and how much of it.
+const RISE_WAY = 8
+
+// Frames `start` to `end` of the rise, on worker `worker`'s plan: where each
+// has the figure's joints in the world, and what its legs are read by.
+rise_block(start: int, end: int, worker: int, context: ptr) {
+    rs = context as *Rise
+    pl = rs.plan as *Planned
+    pb = rs.play as *Playback
+    r = rs.rig as *pose.Rig
+    t = rs.take as *Take
+    w = pb.workers[worker] as *Planned
+    frames = (pb.frames as ptr[])[0..pb.room]
+    row = PATH_JOINTS * 3
+    pts = (pl.way_pts as float[])[0..pl.way_room * row]
+    legs = (rs.legs as float[])[0..rs.n * RISE_FRAME]
+    q = behaviour.object_rotation(pl.object as *GameObject)
+    f = start
+    while f < end {
+        at = core.clampf((f as float) / 60.0 - w.free, 0.0, 1000.0)
+        // Frame 0 is the pose it lies in, its frame of the playback the
+        // take's; past the playback's the take's own.
+        p = pl.snap
+        if f > 0 && f <= pb.n {
+            p = frames[f]
+        } else if f > 0 {
+            p = w.clip
+            clips.sample(t, r, take_at(w, at), false, p)
+        }
+        pts_at = f * row
+        placed = pts[pts_at..pts_at + row]
+        played_joints(w, r, p, t, at, placed)
+        went = clips.root_delta(t, w.enter, take_at(w, at), false)
+        facing = core.quat_mul(q, core.quat_rotate(went.z, core.vec3(0.0, 1.0, 0.0)))
+        b = f * RISE_FRAME
+        legs[b] = ikrig.trunk_upright(r, w.worlds)
+        legs[b + 1] = facing.x
+        legs[b + 2] = facing.y
+        legs[b + 3] = facing.z
+        legs[b + 4] = facing.w
+        side = 0
+        while side < 2 {
+            hinge = core.vec3(0.0, 0.0, 0.0)
+            if w.feet != null { hinge = core.quat_apply(facing, core.quat_apply(core.quat_conjugate(q), ikrig.feet_knee_hinge(w.feet as *Feet, r, w.worlds, side))) }
+            g = b + 5 + side * RISE_LEG
+            legs[g] = hinge.x
+            legs[g + 1] = hinge.y
+            legs[g + 2] = hinge.z
+            legs[g + 3] = 0.0
+            legs[g + 4] = 0.0
+            side = side + 1
+        }
+        rise_shares(w, r, t, at, facing, legs, b)
+        f = f + 1
+    }
+}
+
+// Each foot's share of the body `at` seconds into the hand-over (w.worlds its
+// pose, `facing` the figure's turn by then), into frame `b` of the rise's legs:
+// what a drawn foot must bear to be held (ikrig.foot_shares, BEAR_SHARE), read
+// off the ground the plan reads.
+rise_shares(w: *Planned, r: *pose.Rig, t: *Take, at: float, facing: Quat, legs: float[], b: int) {
+    legs[b + 5 + 5] = 1.0
+    legs[b + 5 + RISE_LEG + 5] = 1.0
+    // Only where a foot can be held (way_feet).
+    if w.feet == null || legs[b] <= 0.5 { return }
+    fe = w.feet as *Feet
+    o = w.object as *GameObject
+    here = behaviour.object_position(o)
+    back = core.quat_conjugate(behaviour.object_rotation(o))
+    went = clips.root_delta(t, w.enter, take_at(w, at), false)
+    to = core.v3_sub(clips.ground_point(r, core.vec3(went.x, 0.0, went.y)), clips.ground_point(r, core.vec3(0.0, 0.0, 0.0)))
+    points = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+              0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    over = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    ikrig.feet_bear_points(r, w.worlds, points)
+    k = 0
+    while k < ikrig.BEAR_POINTS {
+        over[k] = ikrig.BEAR_FAR
+        if points[k * 3 + 1] < ikrig.BEAR_FAR {
+            about = core.quat_apply(back, core.v3_sub(core.vec3(points[k * 3], points[k * 3 + 1], points[k * 3 + 2]), here))
+            there = core.v3_add(core.v3_add(here, to), core.quat_apply(facing, about))
+            over[k] = there.y - ground_under(w, there, false)
+        }
+        k = k + 1
+    }
+    downs = [0.0, 0.0]
+    if clips.planted(t, 0, take_at(w, at), false) { downs[0] = 1.0 }
+    if clips.planted(t, 1, take_at(w, at), false) { downs[1] = 1.0 }
+    shared, left, right = ikrig.feet_shares_over(fe, r, w.worlds, here.y, downs, points, over)
+    if shared {
+        legs[b + 5 + 5] = left
+        legs[b + 5 + RISE_LEG + 5] = right
+    }
+}
+
+// Foot `side`'s (0 left, 1 right) plants over the rise, as the feet will hold
+// it (ikrig.feet_solve): where the take first has it planted with its ankle
+// down at its stand's height, the trunk up and the body on it (rise_shares),
+// until the take lifts it, then
+// eased back over RELEASE; held further from the take than LOCK_SLIP it is
+// stepped to it, over SLIP_STEP, and held again only once it is there. Each
+// frame's offset from the take, into the rise's legs. Kept as the take has
+// them, the feet slid under the body: of two lying 0.3 m apart
+// (test_get_up_pair), the first's ankle was drawn 14 cm from its way as it
+// stood up and its knee 15, and the second, told the ways were clear, drew a
+// knee into it. Held as soon as its take had it down, a foot still on its way
+// there from where it lay, the body on its hands and hips, was planned 0.31 m
+// from where it was drawn, and its knee, gone round for that, 6 cm under the
+// floor (test_balance's seed 87).
+way_feet(pl: *Planned, t: *Take, rs: *Rise, side: int) {
+    n = rs.n
     hip = (WAY_LEGS + side * 3) * 3
     row = PATH_JOINTS * 3
+    pts = (pl.way_pts as float[])[0..pl.way_room * row]
+    legs = (rs.legs as float[])[0..n * RISE_FRAME]
     stands = pts[(n - 1) * row + hip + 7]
     held = false
+    stepping = false
+    over = ikrig.RELEASE
     lock_x = 0.0
     lock_z = 0.0
     off_x = 0.0
@@ -5164,7 +5389,8 @@ way_feet(pl: *Planned, t: *Take, pts: float[], n: int, side: int) {
         x = pts[b + 6]
         z = pts[b + 8]
         at = core.clampf((fr as float) / 60.0 - pl.free, 0.0, 1000.0)
-        down = clips.planted(t, side, take_at(pl, at), false) && pts[b + 7] < stands + ikrig.HOLD_NEAR
+        bears = legs[fr * RISE_FRAME + 5 + side * RISE_LEG + 5] >= ikrig.BEAR_SHARE
+        down = !stepping && bears && legs[fr * RISE_FRAME] > 0.5 && pts[b + 7] < stands + ikrig.HOLD_NEAR && clips.planted(t, side, take_at(pl, at), false)
         if down && !held {
             // Set down again on its way back, from where it is by then.
             left = 1.0 - smoothest(let_go)
@@ -5178,51 +5404,435 @@ way_feet(pl: *Planned, t: *Take, pts: float[], n: int, side: int) {
             off_x = lock_x - x
             off_z = lock_z - z
             let_go = 0.0
+            over = ikrig.RELEASE
             dx = off_x
             dz = off_z
-            if off_x * off_x + off_z * off_z > ikrig.LOCK_SLIP * ikrig.LOCK_SLIP { held = false }
+            if off_x * off_x + off_z * off_z > ikrig.LOCK_SLIP * ikrig.LOCK_SLIP {
+                held = false
+                stepping = true
+                over = ikrig.SLIP_STEP
+            }
         } else if let_go < 1.0 {
-            let_go = core.clampf(let_go + 1.0 / (60.0 * ikrig.RELEASE), 0.0, 1.0)
+            let_go = core.clampf(let_go + 1.0 / (60.0 * over), 0.0, 1.0)
             left = 1.0 - smoothest(let_go)
             dx = off_x * left
             dz = off_z * left
         }
-        if dx != 0.0 || dz != 0.0 { way_leg(pts, b, core.vec3(dx, 0.0, dz)) }
+        if let_go >= 1.0 { stepping = false }
+        g = fr * RISE_FRAME + 5 + side * RISE_LEG
+        legs[g + 3] = dx
+        legs[g + 4] = dz
         fr = fr + 1
     }
 }
 
-// The leg at `b` of a way's joints (hip, knee, ankle, 3 floats each) with
-// its ankle moved `by`: the knee where the thigh and shin meet, bent the way
-// it was; an ankle past the leg's reach is brought in to it.
-way_leg(pts: float[], b: int, by: Vec3) {
-    hip = core.vec3(pts[b], pts[b + 1], pts[b + 2])
-    knee = core.vec3(pts[b + 3], pts[b + 4], pts[b + 5])
-    ankle = core.vec3(pts[b + 6], pts[b + 7], pts[b + 8])
-    thigh = core.v3_len(core.v3_sub(knee, hip))
-    shin = core.v3_len(core.v3_sub(ankle, knee))
-    way = core.v3_sub(core.v3_add(ankle, by), hip)
-    span = core.v3_len(way)
-    if span < 0.0001 || thigh < 0.0001 || shin < 0.0001 { return }
-    way = core.v3_mul(way, 1.0 / span)
-    if span > thigh + shin { span = thigh + shin }
-    along = (thigh * thigh - shin * shin + span * span) / (2.0 * span)
-    along = core.clampf(along, 0.0 - thigh, thigh)
-    bent = core.v3_sub(knee, hip)
-    side = core.v3_sub(bent, core.v3_mul(way, core.v3_dot(bent, way)))
-    out = 0.0
-    if core.v3_len(side) > 0.0001 {
-        side = core.v3_normalize(side)
-        out = core.sqrt_of(core.clampf(thigh * thigh - along * along, 0.0, thigh * thigh))
+// Floats rise_knee keeps of a frame: the line from the hip to the foot (3),
+// the way angles about it are counted from (3), how far along it and off it the
+// knee is, how far off the hip the foot, the angle the take's own knee is at and
+// its hinge's forward side, and the most the knee may go round, rad/s.
+const KNEE_FRAME = 12
+// The ways round its line a knee is planned over, and the most of them it goes
+// in a moment (PLAN_RATE): a quarter turn, 47 rad/s, more than any joint of a
+// get-up's turns; a leg near straight, free to go faster, goes on the next.
+const KNEE_WAYS = 96
+const KNEE_STEP = 24
+// The ways the ground is read at round it, the higher of the two about each.
+const KNEE_GROUND = 24
+// More than any way's metres under the ground: none leads there.
+const KNEE_NONE = 1000000.0
+
+rise_knee_block(start: int, end: int, _worker: int, context: ptr) {
+    rs = context as *Rise
+    side = start
+    while side < end {
+        if rise_knee(rs, side) { rs.turned[side] = 1 }
+        side = side + 1
     }
-    knee = core.v3_add(hip, core.v3_add(core.v3_mul(way, along), core.v3_mul(side, out)))
-    ankle = core.v3_add(hip, core.v3_mul(way, span))
-    pts[b + 3] = knee.x
-    pts[b + 4] = knee.y
-    pts[b + 5] = knee.z
-    pts[b + 6] = ankle.x
-    pts[b + 7] = ankle.y
-    pts[b + 8] = ankle.z
+}
+
+// Leg `side` of the rise solved as it will be drawn: its foot where its plants
+// hold it, its knee its take's way (ikrig.limb_way) or, where that goes round
+// too fast or under the ground, the way planned for it (knee_path), from as
+// long before the first such frame to as long after the last as the plan's
+// easings take at most (LIFT_EASE_MOST). The kept way's knee and ankle made
+// so, and the knee's way kept for drawing it (pl.rise_ways). Whether one was
+// planned.
+rise_knee(rs: *Rise, side: int) -> bool {
+    pl = rs.plan as *Planned
+    r = rs.rig as *pose.Rig
+    n = rs.n
+    hip_at = (WAY_LEGS + side * 3) * 3
+    row = PATH_JOINTS * 3
+    pts = (pl.way_pts as float[])[0..pl.way_room * row]
+    legs = (rs.legs as float[])[0..n * RISE_FRAME]
+    m = (calloc(n * KNEE_FRAME, 8) as float[])[0..n * KNEE_FRAME]
+    ok = pl.feet != null && pl.own_joints != null
+    first = 0 - 1
+    last = 0 - 1
+    f = 0
+    while f < n && ok {
+        b = f * row + hip_at
+        g = f * RISE_FRAME + 5 + side * RISE_LEG
+        hip = core.vec3(pts[b], pts[b + 1], pts[b + 2])
+        knee = core.vec3(pts[b + 3], pts[b + 4], pts[b + 5])
+        ankle = core.vec3(pts[b + 6], pts[b + 7], pts[b + 8])
+        thigh = core.v3_len(core.v3_sub(knee, hip))
+        shin = core.v3_len(core.v3_sub(ankle, knee))
+        to = core.v3_sub(core.v3_add(ankle, core.vec3(legs[g + 3], 0.0, legs[g + 4])), hip)
+        far = core.v3_len(to)
+        if far < 0.0001 || thigh < 0.0001 || shin < 0.0001 {
+            ok = false
+        } else {
+            line = core.v3_mul(to, 1.0 / far)
+            hinge = core.vec3(legs[g], legs[g + 1], legs[g + 2])
+            reach = ikrig.limb_span(thigh, shin, ikrig.soft_reach(far, thigh + shin, core.v3_len(core.v3_sub(ankle, hip))), ikrig.KNEE_MOST, thigh + shin, ikrig.LIMB_GAP)
+            x = (thigh * thigh - shin * shin + reach * reach) / (2.0 * reach)
+            y = core.sqrt_of(core.clampf(thigh * thigh - x * x, 0.0, thigh * thigh))
+            way = ikrig.limb_way(hip, knee, ankle, hinge, line, true)
+            // The way angles are counted from, carried along with the line by
+            // the least turn, so an angle that stands still is a knee that
+            // goes round only as its line does.
+            from = across_of(line)
+            nat = 0.0
+            k = f * KNEE_FRAME
+            if f > 0 {
+                was = core.vec3(m[k - KNEE_FRAME], m[k - KNEE_FRAME + 1], m[k - KNEE_FRAME + 2])
+                from = core.quat_apply(core.quat_from_to(was, line), core.vec3(m[k - KNEE_FRAME + 3], m[k - KNEE_FRAME + 4], m[k - KNEE_FRAME + 5]))
+                from = core.v3_normalize(core.v3_sub(from, core.v3_mul(line, core.v3_dot(from, line))))
+                nat = m[k - KNEE_FRAME + 9]
+            }
+            if core.v3_len(way) > 0.5 { nat = angle_round(from, way, line) }
+            ahead = core.v3_cross(line, hinge)
+            front = nat
+            if core.v3_len(ahead) > 0.000001 { front = angle_round(from, ahead, line) }
+            m[k] = line.x
+            m[k + 1] = line.y
+            m[k + 2] = line.z
+            m[k + 3] = from.x
+            m[k + 4] = from.y
+            m[k + 5] = from.z
+            m[k + 6] = x
+            m[k + 7] = y
+            m[k + 8] = reach
+            m[k + 9] = nat
+            m[k + 10] = front
+            m[k + 11] = knee_round(pl, r, side, thigh, y, ikrig.limb_bend_for(thigh, shin, reach))
+            bad = knee_under(pl, core.v3_add(hip, knee_off(m, k, nat))) > 0.0
+            if f > 0 && core.abs_of(wrap_angle(nat - m[k - KNEE_FRAME + 9])) * 60.0 > least_of(m[k + 11], m[k - KNEE_FRAME + 11]) { bad = true }
+            if bad {
+                if first < 0 { first = f }
+                last = f
+            }
+        }
+        f = f + 1
+    }
+    planned = false
+    lo = 0
+    hi = n - 1
+    path = (calloc(n, 8) as float[])[0..n]
+    if ok && first >= 0 {
+        wide = (LIFT_EASE_MOST * 60.0) as int
+        if first - wide > lo { lo = first - wide }
+        if last + wide < hi { hi = last + wide }
+        // A moment every other frame, so both ends are moments.
+        if (hi - lo) % 2 == 1 {
+            if hi < n - 1 { hi = hi + 1 } else if lo > 0 { lo = lo - 1 } else { hi = hi - 1 }
+        }
+        if hi - lo >= 4 { planned = knee_path(pl, pts, hip_at, m, lo, (hi - lo) / 2 + 1, path) }
+    }
+    ways = (pl.rise_ways as float[])[0..pl.way_room * RISE_WAY]
+    f = 0
+    while f < n && ok {
+        b = f * row + hip_at
+        k = f * KNEE_FRAME
+        g = f * RISE_FRAME
+        weight = 0.0
+        if planned && f >= lo && f <= hi {
+            weight = 1.0
+            ease = LIFT_EASE * 60.0
+            // On from the take's own way and back onto it; at the rise's first
+            // frame it is drawn whole, eased onto as it lies (held_toward).
+            if lo > 0 { weight = smoothest(((f - lo) as float) / ease) }
+            weight = weight * smoothest(((hi - f) as float) / ease)
+        }
+        nat = m[k + 9]
+        line = core.vec3(m[k], m[k + 1], m[k + 2])
+        way = way_round(m, k, nat)
+        if weight > 0.0 {
+            own = way
+            way = way_round(m, k, path[f - lo])
+            put = core.quat_apply(core.quat_conjugate(core.quat(legs[g + 1], legs[g + 2], legs[g + 3], legs[g + 4])), way)
+            at = f * RISE_WAY + side * 4
+            ways[at] = put.x
+            ways[at + 1] = put.y
+            ways[at + 2] = put.z
+            ways[at + 3] = weight
+            // As the leg solve mixes them (ikrig.limb_solve_toward), twice: for
+            // the pose drawn, then again as the feet solve it (rise_drawn).
+            asked = way
+            way = way_mixed(way_mixed(own, asked, weight), asked, weight)
+        }
+        held_off = legs[g + 5 + side * RISE_LEG + 3] != 0.0 || legs[g + 5 + side * RISE_LEG + 4] != 0.0
+        if held_off || weight > 0.0 {
+            hip = core.vec3(pts[b], pts[b + 1], pts[b + 2])
+            knee = core.v3_add(hip, core.v3_add(core.v3_mul(line, m[k + 6]), core.v3_mul(way, m[k + 7])))
+            ankle = core.v3_add(hip, core.v3_mul(line, m[k + 8]))
+            // Its ball goes with the ankle as far as that is brought.
+            ball = f * row + (WAY_MIDDLE + side) * 3
+            pts[ball] = pts[ball] + ankle.x - pts[b + 6]
+            pts[ball + 1] = pts[ball + 1] + ankle.y - pts[b + 7]
+            pts[ball + 2] = pts[ball + 2] + ankle.z - pts[b + 8]
+            pts[b + 3] = knee.x
+            pts[b + 4] = knee.y
+            pts[b + 5] = knee.z
+            pts[b + 6] = ankle.x
+            pts[b + 7] = ankle.y
+            pts[b + 8] = ankle.z
+        }
+        f = f + 1
+    }
+    free(path as ptr)
+    free(m as ptr)
+    return planned
+}
+
+// `weight` of the way from `a` to `b`, both unit, unit.
+way_mixed(a: Vec3, b: Vec3, weight: float) -> Vec3 {
+    mixed = core.v3_add(core.v3_mul(a, 1.0 - weight), core.v3_mul(b, weight))
+    if core.v3_len(mixed) > 0.000001 { return core.v3_normalize(mixed) }
+    return a
+}
+
+// A way across `line`, unit.
+across_of(line: Vec3) -> Vec3 {
+    a = core.v3_cross(line, core.vec3(0.0, 1.0, 0.0))
+    if core.v3_len(a) < 0.1 { a = core.v3_cross(line, core.vec3(1.0, 0.0, 0.0)) }
+    return core.v3_normalize(a)
+}
+
+// The angle from `a` round to `b` about `axis` (unit), both across it.
+angle_round(a: Vec3, b: Vec3, axis: Vec3) -> float {
+    return core.atan2_of(core.v3_dot(core.v3_cross(a, b), axis), core.v3_dot(a, b))
+}
+
+// The way off its line at `angle` round it, unit, for the frame of `m` at `k`.
+way_round(m: float[], k: int, angle: float) -> Vec3 {
+    line = core.vec3(m[k], m[k + 1], m[k + 2])
+    from = core.vec3(m[k + 3], m[k + 4], m[k + 5])
+    return core.v3_add(core.v3_mul(from, core.cos_of(angle)), core.v3_mul(core.v3_cross(line, from), core.sin_of(angle)))
+}
+
+// The knee off its hip at `angle` round its line.
+knee_off(m: float[], k: int, angle: float) -> Vec3 {
+    return core.v3_add(core.v3_mul(core.vec3(m[k], m[k + 1], m[k + 2]), m[k + 6]), core.v3_mul(way_round(m, k, angle), m[k + 7]))
+}
+
+// How far a knee at `at` (the world's) is under the ground there past
+// CHECK_SPARE, metres; 0 for none. The knee's joint is its flesh over the
+// ground kneeling, so one that kneels is not.
+knee_under(pl: *Planned, at: Vec3) -> float {
+    under = ground_under(pl, at, false) - CHECK_SPARE - at.y
+    if under > 0.0 { return under }
+    return 0.0
+}
+
+// The most leg `side`'s knee may go round its line, rad/s, `y` off it, the
+// thigh `thigh` long and the knee bent `bend`: as fast as turns neither its
+// thigh nor its calf faster than the take ever does (joint_bound). Gone round
+// by a, the thigh turns by a times its own slant to the line (y over its
+// length); the calf, bent by `bend` about an axis that goes round with it, by
+// a times 2 sin(bend / 2) against the thigh. A straight leg's may go as it
+// likes.
+knee_round(pl: *Planned, r: *pose.Rig, side: int, thigh: float, y: float, bend: float) -> float {
+    most = KNEE_NONE
+    hip = pose.human(r, limb_slot(2 + side, 0))
+    knee = pose.human(r, limb_slot(2 + side, 1))
+    if hip < 0 || knee < 0 { return most }
+    slant = y / thigh
+    if slant * most > joint_bound(pl, hip) { most = joint_bound(pl, hip) / slant }
+    folds = 2.0 * core.sin_of(bend * 0.5)
+    if folds * most > joint_bound(pl, knee) { most = joint_bound(pl, knee) / folds }
+    return most
+}
+
+// A knee's way round its line over `count` moments (PLAN_RATE) from frame `lo`
+// of its rise's frames `m` (rise_knee), its hip `hip_at` in each row of `pts`:
+// the angle at each frame of them, gone on from the first without a turn
+// taken off, into `path`; whether there is one.
+//
+// Of all that begin and end on the take's own way and go round no faster than
+// they may (knee_round), the one least under the ground and least bent back
+// past straight, summed over the moments; of those, the one least in
+//     sum of (d^2 + LIFT_EASE^2 v^2) dt
+// with d the knee's metres round from where the take has it and v its metres a
+// second round its line: the plan's own easing, as a knee that must be
+// elsewhere leaves the take's way and comes back to it over LIFT_EASE. Metres,
+// not radians, so a crossing falls where the leg is straightest. The least of
+// them all, by dynamic programming over KNEE_WAYS ways at each moment.
+//
+// Not taken where it puts the knee deeper under the ground at its deepest than
+// the take's own way does.
+knee_path(pl: *Planned, pts: float[], hip_at: int, m: float[], lo: int, count: int, path: float[]) -> bool {
+    row = PATH_JOINTS * 3
+    dt = 1.0 / PLAN_RATE
+    wide = 2.0 * core.PI / (KNEE_WAYS as float)
+    from = (calloc(count * KNEE_WAYS, 4) as int[])[0..count * KNEE_WAYS]
+    bad = (calloc(2 * KNEE_WAYS, 8) as float[])[0..2 * KNEE_WAYS]
+    cost = (calloc(2 * KNEE_WAYS, 8) as float[])[0..2 * KNEE_WAYS]
+    under = (calloc(count * KNEE_WAYS, 8) as float[])[0..count * KNEE_WAYS]
+    ground = (calloc(KNEE_GROUND, 8) as float[])[0..KNEE_GROUND]
+    own_deep = 0.0
+    i = 0
+    while i < count {
+        f = lo + 2 * i
+        k = f * KNEE_FRAME
+        b = f * row + hip_at
+        hip = core.vec3(pts[b], pts[b + 1], pts[b + 2])
+        y = m[k + 7]
+        nat = m[k + 9]
+        front = m[k + 10]
+        j = 0
+        while j < KNEE_GROUND {
+            at = core.v3_add(hip, knee_off(m, k, 2.0 * core.PI * (j as float) / (KNEE_GROUND as float)))
+            ground[j] = ground_under(pl, at, false)
+            j = j + 1
+        }
+        own = knee_under(pl, core.v3_add(hip, knee_off(m, k, nat)))
+        if own > own_deep { own_deep = own }
+        // No faster than either of the frames since the last moment.
+        rate = m[k + 11]
+        if i > 0 {
+            rate = least_of(rate, m[k - KNEE_FRAME + 11])
+            rate = least_of(rate, m[k - 2 * KNEE_FRAME + 11])
+        }
+        steps = KNEE_STEP
+        if rate * dt < (KNEE_STEP as float) * wide { steps = (rate * dt / wide) as int }
+        now = (i % 2) * KNEE_WAYS
+        was = KNEE_WAYS - now
+        w = 0
+        while w < KNEE_WAYS {
+            angle = (w as float) * wide
+            apart = core.abs_of(wrap_angle(angle - nat))
+            at = core.v3_add(hip, knee_off(m, k, angle))
+            // The ground there: the higher of the two read about it.
+            g = w * KNEE_GROUND / KNEE_WAYS
+            high = ground[g]
+            if g * KNEE_WAYS != w * KNEE_GROUND && ground[(g + 1) % KNEE_GROUND] > high { high = ground[(g + 1) % KNEE_GROUND] }
+            deep = high - CHECK_SPARE - at.y
+            if deep < 0.0 { deep = 0.0 }
+            under[i * KNEE_WAYS + w] = deep
+            // And how far back of its hinge's plane, past a way's width.
+            back = 0.0 - core.cos_of(angle - front) - wide
+            if back > 0.0 { deep = deep + back * y }
+            off = y * apart
+            near = off * off * dt
+            least_bad = KNEE_NONE
+            least = 0.0
+            step = 0
+            if i == 0 {
+                // It begins on the take's own way, or, from the pose lying,
+                // on any, gone round to while it is held (HOLD_EASE).
+                if lo == 0 || apart <= wide { least_bad = 0.0 }
+                if lo == 0 { least = LIFT_EASE * LIFT_EASE * off * off / HOLD_EASE }
+            } else {
+                s = 0 - steps
+                while s <= steps {
+                    // The way it came from, s ways back.
+                    p = was + (w - s + KNEE_WAYS) % KNEE_WAYS
+                    if bad[p] < KNEE_NONE {
+                        round = y * (s as float) * wide
+                        c = cost[p] + LIFT_EASE * LIFT_EASE * round * round / dt
+                        if bad[p] < least_bad - 0.000001 || (bad[p] <= least_bad + 0.000001 && c < least) {
+                            least_bad = bad[p]
+                            least = c
+                            step = s
+                        }
+                    }
+                    s = s + 1
+                }
+            }
+            if least_bad < KNEE_NONE { least_bad = least_bad + deep }
+            bad[now + w] = least_bad
+            cost[now + w] = least + near
+            from[i * KNEE_WAYS + w] = step
+            w = w + 1
+        }
+        i = i + 1
+    }
+    // It ends on the take's own way.
+    k = (lo + 2 * (count - 1)) * KNEE_FRAME
+    now = ((count - 1) % 2) * KNEE_WAYS
+    end = 0 - 1
+    w = 0
+    while w < KNEE_WAYS {
+        if core.abs_of(wrap_angle((w as float) * wide - m[k + 9])) <= wide && bad[now + w] < KNEE_NONE {
+            if end < 0 || bad[now + w] < bad[now + end] - 0.000001 || (bad[now + w] <= bad[now + end] + 0.000001 && cost[now + w] < cost[now + end]) { end = w }
+        }
+        w = w + 1
+    }
+    found = end >= 0
+    if found {
+        // Back through the moments: each one's angle, the turns kept.
+        angle = (end as float) * wide
+        w = end
+        deepest = 0.0
+        i = count - 1
+        while i >= 0 {
+            path[2 * i] = angle
+            if under[i * KNEE_WAYS + w] > deepest { deepest = under[i * KNEE_WAYS + w] }
+            s = from[i * KNEE_WAYS + w]
+            angle = angle - (s as float) * wide
+            w = (w - s + KNEE_WAYS) % KNEE_WAYS
+            i = i - 1
+        }
+        if deepest > own_deep + CHECK_SPARE { found = false }
+        // Each the mean of it and its neighbours, for the ways' own width.
+        before = path[0]
+        i = 1
+        while i < count - 1 {
+            here = path[2 * i]
+            path[2 * i] = (before + 2.0 * here + path[2 * i + 2]) * 0.25
+            before = here
+            i = i + 1
+        }
+        i = 0
+        while i < count - 1 {
+            path[2 * i + 1] = (path[2 * i] + path[2 * i + 2]) * 0.5
+            i = i + 1
+        }
+    }
+    free(from as ptr)
+    free(bad as ptr)
+    free(cost as ptr)
+    free(under as ptr)
+    free(ground as ptr)
+    return found
+}
+
+// The knees of pose `out` (pl.worlds its rig-space pose, kept so), drawn `t`
+// seconds in, gone round as planned over the rise (rise_knee); and, as it is
+// `drawn`, the feet told, which solve the legs to their plants after.
+rise_drawn(pl: *Planned, r: *pose.Rig, out: ptr, t: float, drawn: bool) {
+    if !pl.rise_on || pl.way_n < 2 || pl.feet == null { return }
+    x = t * 60.0
+    f = x as int
+    if x < 0.0 || f > pl.way_n - 2 { return }
+    u = x - (f as float)
+    ways = (pl.rise_ways as float[])[0..pl.way_room * RISE_WAY]
+    q = behaviour.object_rotation(pl.object as *GameObject)
+    side = 0
+    while side < 2 {
+        a = f * RISE_WAY + side * 4
+        b = a + RISE_WAY
+        weight = ways[a + 3] + (ways[b + 3] - ways[a + 3]) * u
+        way = core.v3_lerp(core.vec3(ways[a], ways[a + 1], ways[a + 2]), core.vec3(ways[b], ways[b + 1], ways[b + 2]), u)
+        if weight > 0.0 && core.v3_len(way) > 0.000001 {
+            way = core.quat_apply(q, core.v3_normalize(way))
+            ikrig.feet_knee_place(pl.feet as *Feet, r, out, pl.worlds, side, way, weight)
+            if drawn { ikrig.feet_set_knee(pl.feet as *Feet, side, way, weight) }
+        }
+        side = side + 1
+    }
 }
 
 // Whether the kept way's frames reach `at` seconds into its take (way_kept).
@@ -5252,6 +5862,7 @@ way_kept(pl: *Planned, at: float, out: float[]) -> bool {
 lay_off(c: *Character, pl: *Planned, r: *pose.Rig, t: *Take, by_level: Vec3) {
     o = c.object as *GameObject
     pl.way_n = 0
+    pl.rise_on = false
     // Onto the ground its capsule stands on there (on_its_ground), the
     // pelvis's offset from the take's then that much more.
     by = core.v3_sub(on_its_ground(c, core.v3_add(c.up_at, by_level)), c.up_at)
@@ -6264,6 +6875,10 @@ play_sync(w: *Planned, pl: *Planned) {
     w.limb_need = pl.limb_need
     w.knees_low = pl.knees_low
     w.leg_short = pl.leg_short
+    w.over = pl.over
+    w.over_under = pl.over_under
+    w.over_n = pl.over_n
+    w.over_r = pl.over_r
     w.limb_list = pl.limb_list
     w.limb_n = pl.limb_n
     w.end_list = pl.end_list
@@ -7668,10 +8283,11 @@ lift_reach(pl: *Planned, s: int, work: float[], n: int, step: float, reach: floa
 // that is not the ground there, and the arms are drawn over it on to the
 // take's end: let go with the turn, a hand raised 14 cm onto a kerb's top went
 // back into the kerb in a frame, its forearm at 63 to 83 rad/s (people_plaza,
-// seeds 27, 31 and 125, #1795).
+// seeds 27, 31 and 125, #1795). So are the knees whose way was planned over the
+// whole rise (rise_knee).
 shaped_for(pl: *Planned) -> float {
     shaped = turned_for(pl)
-    if !pl.grid_edge || pl.up_take == null { return shaped }
+    if (!pl.grid_edge && !pl.rise_on) || pl.up_take == null { return shaped }
     left = clips.duration(pl.up_take as *Take) - take_at(pl, shaped)
     if left > 0.0 { return shaped + left }
     return shaped
@@ -7924,6 +8540,162 @@ lifting(pl: *Planned, t: float) -> bool {
     return false
 }
 
+// --- a leg over somebody lying there (#1088) -----------------------------------------------------
+
+// The bodies a riser's legs are lifted over at most, and metres about its
+// joints as it lies they are looked for (GRID_MARGIN's: where its limbs go).
+const OVER_MOST = 64
+const OVER_REACH = 0.6
+// A crossing nearer a bone's upper joint than this share of it is that
+// joint's to clear: raised by the bone's far end, 5 cm there asked for 50.
+const OVER_LEVER = 0.25
+
+// Whether `body`'s figure lies there for a riser's legs to go over: a figure
+// down and not on its way up (one rising is met by the ways, way_crossing), or
+// a body with no character. Not what no figure owns: a ball, a crate.
+over_lies(body: ptr) -> bool {
+    if body == null { return false }
+    other = person_of(body)
+    if other == null { return true }
+    return lying_still(other)
+}
+
+// The bodies lying about figure `c` as its get-up is planned, each with which
+// of its legs lie under it. A leg lying across somebody was planned over the
+// ground only, and went through them as it was drawn in (#1088). What a leg
+// lies under it is drawn out from under, not lifted through.
+over_gather(c: *Character, pl: *Planned, r: *pose.Rig) {
+    pl.over_n = 0
+    ph = physics.of(pl.engine as *Engine)
+    if ph == null || c.physanim == null { return }
+    own = physanim.ragdoll_of(c.physanim as *Physanim)
+    if own == null { return }
+    if pl.over == null {
+        pl.over = calloc(OVER_MOST * physics.CAPSULE_STRIDE, 8)
+        pl.over_owner = calloc(OVER_MOST, 8)
+        pl.over_under = calloc(OVER_MOST, 4)
+        pl.over_r = calloc(3, 8)
+    }
+    thick = (pl.over_r as float[])[0..3]
+    thick[0] = physics.ragdoll_bone_radius(own, physics.BONE_THIGH_L)
+    thick[1] = physics.ragdoll_bone_radius(own, physics.BONE_CALF_L)
+    thick[2] = physics.ragdoll_sole_radius(own, 0)
+    pose.world(r, pl.snap, pl.worlds)
+    lo = ikrig.to_ground(r, pose.translation(pl.worlds, 0))
+    hi = lo
+    j = 1
+    while j < pose.count(r) {
+        g = ikrig.to_ground(r, pose.translation(pl.worlds, j))
+        lo = core.vec3(least_of(lo.x, g.x), least_of(lo.y, g.y), least_of(lo.z, g.z))
+        hi = core.vec3(most_of(hi.x, g.x), most_of(hi.y, g.y), most_of(hi.z, g.z))
+        j = j + 1
+    }
+    about = core.vec3(OVER_REACH, OVER_REACH, OVER_REACH)
+    n = physics.moving_capsules(ph, core.v3_sub(lo, about), core.v3_add(hi, about), own as ptr, pl.over, pl.over_owner, OVER_MOST)
+    caps = (pl.over as float[])[0..OVER_MOST * physics.CAPSULE_STRIDE]
+    owners = (pl.over_owner as ptr[])[0..OVER_MOST]
+    under = (pl.over_under as int[])[0..OVER_MOST]
+    kept = 0
+    i = 0
+    while i < n {
+        if over_lies(owners[i]) {
+            q = 0
+            while q < physics.CAPSULE_STRIDE {
+                caps[kept * physics.CAPSULE_STRIDE + q] = caps[i * physics.CAPSULE_STRIDE + q]
+                q = q + 1
+            }
+            owners[kept] = owners[i]
+            under[kept] = 0
+            kept = kept + 1
+        }
+        i = i + 1
+    }
+    pl.over_n = kept
+    if kept == 0 { return }
+    // Touching (within WAY_GIVE) and lower than what it touches, a leg is under
+    // that figure, all of it.
+    side = 0
+    while side < 2 {
+        leg = [pose.human(r, pose.THIGH_L + side * 4), pose.human(r, pose.CALF_L + side * 4), pose.human(r, pose.FOOT_L + side * 4), pose.human(r, pose.BALL_L + side * 4)]
+        bone = 0
+        while bone < 3 {
+            if leg[bone] >= 0 && leg[bone + 1] >= 0 {
+                a = ikrig.to_ground(r, pose.translation(pl.worlds, leg[bone]))
+                b = ikrig.to_ground(r, pose.translation(pl.worlds, leg[bone + 1]))
+                i = 0
+                while i < kept {
+                    at = i * physics.CAPSULE_STRIDE
+                    pa, pc = physics.segments_nearest(a, b, way_point(caps[at..at + 6], 0), way_point(caps[at..at + 6], 1))
+                    if pa.y < pc.y && core.v3_len(core.v3_sub(pa, pc)) < thick[bone] + caps[at + 6] + WAY_GIVE { over_owner_under(pl, owners[i], 1 + side) }
+                    i = i + 1
+                }
+            }
+            bone = bone + 1
+        }
+        side = side + 1
+    }
+}
+
+// Every body of figure `owner` marked as over leg `leg` (1 the left, 2 the
+// right).
+over_owner_under(pl: *Planned, owner: ptr, leg: int) {
+    owners = (pl.over_owner as ptr[])[0..OVER_MOST]
+    under = (pl.over_under as int[])[0..OVER_MOST]
+    i = 0
+    while i < pl.over_n {
+        if owners[i] == owner && (under[i] / leg) % 2 == 0 { under[i] = under[i] + leg }
+        i = i + 1
+    }
+}
+
+// How far leg `side`, from `hip` over `knee` and `ankle` to its `ball`, has to
+// have its knee raised, and its ankle, to go over the bodies lying there
+// (over_gather), their skins WAY_GIVE into each other at the most. Metres, 0
+// where it is clear.
+over_short(pl: *Planned, side: int, hip: Vec3, knee: Vec3, ankle: Vec3, ball: Vec3) -> (float, float) {
+    caps = (pl.over as float[])[0..OVER_MOST * physics.CAPSULE_STRIDE]
+    under = (pl.over_under as int[])[0..OVER_MOST]
+    thick = (pl.over_r as float[])[0..3]
+    lo = core.vec3(least_of(least_of(hip.x, knee.x), least_of(ankle.x, ball.x)), 0.0, least_of(least_of(hip.z, knee.z), least_of(ankle.z, ball.z)))
+    hi = core.vec3(most_of(most_of(hip.x, knee.x), most_of(ankle.x, ball.x)), 0.0, most_of(most_of(hip.z, knee.z), most_of(ankle.z, ball.z)))
+    knee_up = 0.0
+    end_up = 0.0
+    i = 0
+    while i < pl.over_n {
+        at = i * physics.CAPSULE_STRIDE
+        p = way_point(caps[at..at + 6], 0)
+        q = way_point(caps[at..at + 6], 1)
+        wide = caps[at + 6] + most_of(thick[0], most_of(thick[1], thick[2]))
+        if (under[i] / (1 + side)) % 2 == 0 && least_of(p.x, q.x) - wide < hi.x && most_of(p.x, q.x) + wide > lo.x && least_of(p.z, q.z) - wide < hi.z && most_of(p.z, q.z) + wide > lo.z {
+            up, share = over_need(hip, knee, p, q, caps[at + 6] + thick[0] - WAY_GIVE)
+            if up > 0.0 && share >= OVER_LEVER && up / share > knee_up { knee_up = up / share }
+            up, share = over_need(knee, ankle, p, q, caps[at + 6] + thick[1] - WAY_GIVE)
+            if up > 0.0 {
+                if share < OVER_LEVER {
+                    if up > knee_up { knee_up = up }
+                } else if up / share > end_up { end_up = up / share }
+            }
+            up, share = over_need(ankle, ball, p, q, caps[at + 6] + thick[2] - WAY_GIVE)
+            if up > end_up { end_up = up }
+        }
+        i = i + 1
+    }
+    return knee_up, end_up
+}
+
+// How far bone `a` to `b` has to be raised where it is nearest the segment from
+// `p` to `q` for the two to be `clear` apart, the bone going over: metres, 0
+// where they are, and how far along the bone that is, 0 to 1.
+over_need(a: Vec3, b: Vec3, p: Vec3, q: Vec3, clear: float) -> (float, float) {
+    mine, its = physics.segments_nearest(a, b, p, q)
+    off = core.v3_sub(mine, its)
+    if clear <= 0.0 || core.v3_dot(off, off) >= clear * clear { return 0.0, 0.0 }
+    up = its.y + core.sqrt_of(clear * clear - off.x * off.x - off.z * off.z) - mine.y
+    length = core.v3_len(core.v3_sub(b, a))
+    if length < 0.000001 { return up, 1.0 }
+    return up, core.v3_len(core.v3_sub(mine, a)) / length
+}
+
 // Limb `k` of the rig-space pose `w` (the hand-over as planned at moment
 // `m`, `t` seconds in): its middle joint's lift raised where that joint is
 // under the ground, its lower bone's where its end or what the end carries
@@ -7942,6 +8714,23 @@ check_limb(pl: *Planned, r: *pose.Rig, w: ptr, k: int, t: float, m: int) -> bool
     if k < 2 { return arm_check(pl, r, w, k, tip, t, m) }
     pl.leg = true
     under = ground_under(pl, knee, false) + GROUND_CLEAR - knee.y
+    // And where it goes through somebody lying there, over them (#1088).
+    over_knee = 0.0
+    over_end = 0.0
+    if pl.over_n > 0 {
+        ball = tip
+        toe = pose.human(r, pose.BALL_L + k - 2)
+        if toe >= 0 { ball = ikrig.to_ground(r, pose.translation(w, toe)) }
+        over_knee, over_end = over_short(pl, k - 2, root, knee, tip, ball)
+        // Till the take has that foot down, and its weight comes on it: let go
+        // of as the feet's weight came on both, a leg swung in over a dead one
+        // was let down through them, 71 mm deep in the end (34 now).
+        fade = 1.0
+        if pl.up_take != null && clips.planted(pl.up_take as *Take, k - 2, take_at(pl, t), false) { fade = 1.0 - leg_share(pl) }
+        over_knee = over_knee * fade
+        over_end = over_end * fade
+        if over_knee > under { under = over_knee }
+    }
     raised = false
     if under > 0.0 && check_lift(pl, k * 3, root, knee, knee.y + under + CHECK_SPARE, t, m) { raised = true }
     // The end, and what it carries, lifted on the lower bone by as much as
@@ -7960,6 +8749,7 @@ check_limb(pl: *Planned, r: *pose.Rig, w: ptr, k: int, t: float, m: int) -> bool
         if d > deepest { deepest = d }
         i = i + 1
     }
+    if over_end > deepest { deepest = over_end }
     // Its lower bone's lift held at the middle joint's fold (fold_held):
     // raised, it would fold no further, so the whole limb's about its root
     // is (root_turn).
@@ -9275,6 +10065,11 @@ vec3_get(p: *Vec3) -> Vec3 { return core.vec3(p.x, p.y, p.z) }
 
 least_of(a: float, b: float) -> float {
     if a < b { return a }
+    return b
+}
+
+most_of(a: float, b: float) -> float {
+    if a > b { return a }
     return b
 }
 
@@ -11317,7 +12112,7 @@ choose_get_up(c: *Character, drawn: ptr, w: ptr, first: ptr, blend: float) -> (b
     lying = (near.lying as float[])[0..PATH_JOINTS * 3]
     k = 0
     while k < PATH_JOINTS {
-        j = pose.human(r, way_slot(k))
+        j = way_joint(r, k)
         g = core.vec3(0.0, 0.0, 0.0)
         if j >= 0 { g = clips.ground_point(r, pose.translation(w, j)) }
         lying_row_at = k * 3
@@ -11605,19 +12400,25 @@ const PATH_RATE = 20.0
 const PATH_MOST = 200
 // The joints a way follows, in this order (way_slot): the pelvis, the
 // spine's, the neck and the head, each leg's hip, knee and ankle, each arm's
-// shoulder, elbow and wrist.
-const PATH_JOINTS = 17
+// shoulder, elbow and wrist; and each foot's ball (#1088), left out of what is
+// the middle of them all (WAY_MIDDLE's are in it): a foot is counted once.
+const PATH_JOINTS = 19
+const WAY_MIDDLE = 17
 // The first of a way's leg joints: the left hip, knee and ankle, then the
 // right's.
 const WAY_LEGS = 5
 // Floats a sample keeps: each joint about the object (3 each), then a
 // sphere about them all (its centre and radius).
-const PATH_STRIDE = 55
+const PATH_STRIDE = 61
+// Where in a sample that sphere is, after the joints.
+const PATH_SPHERE = 57
 // The parts a way is scored by: the ragdoll's bones in the human's order
 // (pelvis, spine, chest, neck, each thigh and calf, each upper and lower
 // arm), each between two of the way's joints (Near's `from` and `to`),
-// as thick as its bone's capsule.
-const PATH_SEGS = 12
+// as thick as its bone's capsule; and each foot, ankle to ball, as thick as
+// the capsule it stands on (part_radius).
+const PATH_SEGS = 14
+const WAY_FEET = 12
 // The most bodies near and figures getting up a way is scored against, and
 // metres about the pelvis bodies are looked for.
 const NEAR_MOST = 256
@@ -11641,8 +12442,24 @@ const INTO_COST = 100.0
 way_slot(k: int) -> int {
     slots = [pose.PELVIS, pose.SPINE_01, pose.SPINE_03, pose.NECK, pose.HEAD,
              pose.THIGH_L, pose.CALF_L, pose.FOOT_L, pose.THIGH_R, pose.CALF_R, pose.FOOT_R,
-             pose.UPPERARM_L, pose.LOWERARM_L, pose.HAND_L, pose.UPPERARM_R, pose.LOWERARM_R, pose.HAND_R]
+             pose.UPPERARM_L, pose.LOWERARM_L, pose.HAND_L, pose.UPPERARM_R, pose.LOWERARM_R, pose.HAND_R,
+             pose.BALL_L, pose.BALL_R]
     return slots[k]
+}
+
+// The rig's joint for a way's joint `k`, -1 for none: a foot with no ball ends
+// at its ankle.
+way_joint(r: *pose.Rig, k: int) -> int {
+    j = pose.human(r, way_slot(k))
+    if j < 0 && k >= WAY_MIDDLE { j = pose.human(r, way_slot(WAY_LEGS + (k - WAY_MIDDLE) * 3 + 2)) }
+    return j
+}
+
+// How thick part `j` of a way is (PATH_SEGS): its bone's capsule, or the one
+// its foot stands on.
+part_radius(body: *Ragdoll, j: int) -> float {
+    if j >= WAY_FEET { return physics.ragdoll_sole_radius(body, j - WAY_FEET) }
+    return physics.ragdoll_bone_radius(body, j)
 }
 
 // Take `t`'s way: at PATH_RATE samples a second over it, each of its
@@ -11680,7 +12497,7 @@ way_of(c: *Character, t: *Take, enter: float) -> (ptr, int) {
         centre = core.vec3(0.0, 0.0, 0.0)
         k = 0
         while k < PATH_JOINTS {
-            j = pose.human(r, way_slot(k))
+            j = way_joint(r, k)
             about = core.vec3(0.0, 0.0, 0.0)
             if j >= 0 { about = core.quat_apply(back, core.v3_sub(clips.ground_point(r, pose.translation(w, j)), here)) }
             q = core.v3_add(carried, core.quat_apply(turn, about))
@@ -11689,10 +12506,10 @@ way_of(c: *Character, t: *Take, enter: float) -> (ptr, int) {
             v_row[0] = q.x
             v_row[1] = q.y
             v_row[2] = q.z
-            centre = core.v3_add(centre, q)
+            if k < WAY_MIDDLE { centre = core.v3_add(centre, q) }
             k = k + 1
         }
-        centre = core.v3_mul(centre, 1.0 / (PATH_JOINTS as float))
+        centre = core.v3_mul(centre, 1.0 / (WAY_MIDDLE as float))
         reach = 0.0
         k = 0
         while k < PATH_JOINTS {
@@ -11702,10 +12519,10 @@ way_of(c: *Character, t: *Take, enter: float) -> (ptr, int) {
             if d > reach { reach = d }
             k = k + 1
         }
-        v[b + 51] = centre.x
-        v[b + 52] = centre.y
-        v[b + 53] = centre.z
-        v[b + 54] = reach
+        v[b + PATH_SPHERE] = centre.x
+        v[b + PATH_SPHERE + 1] = centre.y
+        v[b + PATH_SPHERE + 2] = centre.z
+        v[b + PATH_SPHERE + 3] = reach
         s = s + 1
     }
     pose.release(p)
@@ -11757,15 +12574,15 @@ near_new(c: *Character) -> *Near {
     n.own = null
     // A way being chosen begins once its hold is over, no hand drawn out yet.
     n.lead = HOLD_EASE
-    from = [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15]
-    to = [1, 2, 3, 4, 6, 7, 9, 10, 12, 13, 15, 16]
+    from = [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 7, 10]
+    to = [1, 2, 3, 4, 6, 7, 9, 10, 12, 13, 15, 16, 17, 18]
     own = physanim.ragdoll_of(c.physanim as *Physanim)
     radii = (n.radii as float[])[0..PATH_SEGS]
     j = 0
     while j < PATH_SEGS {
         (n.from as int[])[0..PATH_SEGS][j] = from[j]
         (n.to as int[])[0..PATH_SEGS][j] = to[j]
-        radii[j] = physics.ragdoll_bone_radius(own, j)
+        radii[j] = part_radius(own, j)
         if radii[j] > n.thickest { n.thickest = radii[j] }
         j = j + 1
     }
@@ -11863,7 +12680,7 @@ near_riser(n: *Near, other: *Character) {
     r = (n.riser_r as float[])[0..RISERS_MOST * PATH_SEGS]
     j = 0
     while j < PATH_SEGS {
-        r[n.riser_n * PATH_SEGS + j] = physics.ragdoll_bone_radius(body, j)
+        r[n.riser_n * PATH_SEGS + j] = part_radius(body, j)
         j = j + 1
     }
     n.riser_n = n.riser_n + 1
@@ -11905,11 +12722,11 @@ way_point(v: float[], k: int) -> Vec3 { return core.vec3(v[k * 3], v[k * 3 + 1],
 points_sphere(pts: float[]) -> (Vec3, float) {
     centre = core.vec3(0.0, 0.0, 0.0)
     k = 0
-    while k < PATH_JOINTS {
+    while k < WAY_MIDDLE {
         centre = core.v3_add(centre, way_point(pts, k))
         k = k + 1
     }
-    centre = core.v3_mul(centre, 1.0 / (PATH_JOINTS as float))
+    centre = core.v3_mul(centre, 1.0 / (WAY_MIDDLE as float))
     reach = 0.0
     k = 0
     while k < PATH_JOINTS {
@@ -11953,18 +12770,18 @@ way_meets_moving(c: *Character, i: int, at: Vec3, facing: Vec3) -> bool {
     thickest = 0.0
     j = 0
     while j < PATH_SEGS {
-        rj = physics.ragdoll_bone_radius(own, j)
+        rj = part_radius(own, j)
         if rj > thickest { thickest = rj }
         j = j + 1
     }
-    centre = core.v3_add(at, core.quat_apply(q, core.vec3(v[51], v[52], v[53])))
+    centre = core.v3_add(at, core.quat_apply(q, core.vec3(v[PATH_SPHERE], v[PATH_SPHERE + 1], v[PATH_SPHERE + 2])))
     lower = centre
     upper = centre
     s = 0
     while s < n {
         b = s * PATH_STRIDE
-        centre = core.v3_add(at, core.quat_apply(q, core.vec3(v[b + 51], v[b + 52], v[b + 53])))
-        reach = v[b + 54] + thickest
+        centre = core.v3_add(at, core.quat_apply(q, core.vec3(v[b + PATH_SPHERE], v[b + PATH_SPHERE + 1], v[b + PATH_SPHERE + 2])))
+        reach = v[b + PATH_SPHERE + 3] + thickest
         if centre.x - reach < lower.x { lower.x = centre.x - reach }
         if centre.y - reach < lower.y { lower.y = centre.y - reach }
         if centre.z - reach < lower.z { lower.z = centre.z - reach }
@@ -11974,8 +12791,8 @@ way_meets_moving(c: *Character, i: int, at: Vec3, facing: Vec3) -> bool {
         s = s + 1
     }
     if !physics.moving_near_box(ph, lower, upper) { return false }
-    from = [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15]
-    to = [1, 2, 3, 4, 6, 7, 9, 10, 12, 13, 15, 16]
+    from = [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 7, 10]
+    to = [1, 2, 3, 4, 6, 7, 9, 10, 12, 13, 15, 16, 17, 18]
     pts_block = calloc(PATH_JOINTS * 3, 8)
     pts = (pts_block as float[])[0..PATH_JOINTS * 3]
     met = false
@@ -11984,7 +12801,7 @@ way_meets_moving(c: *Character, i: int, at: Vec3, facing: Vec3) -> bool {
         way_place(v, s, at, q, pts)
         j = 0
         while j < PATH_SEGS && !met {
-            rj = physics.ragdoll_bone_radius(own, j) - WAY_GIVE
+            rj = part_radius(own, j) - WAY_GIVE
             if rj > 0.0 && physics.moving_in_capsule(ph, way_point(pts, from[j]), way_point(pts, to[j]), rj) { met = true }
             j = j + 1
         }
@@ -12053,8 +12870,8 @@ way_overlap_deciding(c: *Character, near: *Near, i: int, at: Vec3, facing: Vec3,
         drawn_at = (take_warp((s as float) / PATH_RATE, hold, near.turn) * PATH_RATE + 0.5) as int
         if drawn_at > n - 1 { drawn_at = n - 1 }
         b = drawn_at * PATH_STRIDE
-        centre = core.v3_add(base, core.quat_apply(q, core.vec3(v[b + 51], v[b + 52], v[b + 53])))
-        reach = v[b + 54] + near.thickest
+        centre = core.v3_add(base, core.quat_apply(q, core.vec3(v[b + PATH_SPHERE], v[b + PATH_SPHERE + 1], v[b + PATH_SPHERE + 2])))
+        reach = v[b + PATH_SPHERE + 3] + near.thickest
         // Over the hand-over's turn the body goes from as it lies onto the
         // way, as plan_step draws it (smoothest): scored on the way alone, two
         // lying 0.1 m apart (test_get_up_pair), their joints untoned (#1002),
@@ -12290,12 +13107,12 @@ riser_depth(near: *Near, h: int, s: int, mine: WayDrawn, centre: Vec3, reach: fl
     then = (o_x + 0.5) as int
     if then > on - 1 { then = on - 1 }
     ob = then * PATH_STRIDE
-    ocentre = core.v3_add(its.base, core.quat_apply(its.facing, core.vec3(ov[ob + 51], ov[ob + 52], ov[ob + 53])))
+    ocentre = core.v3_add(its.base, core.quat_apply(its.facing, core.vec3(ov[ob + PATH_SPHERE], ov[ob + PATH_SPHERE + 1], ov[ob + PATH_SPHERE + 2])))
     oradii = (near.riser_r as float[])[0..RISERS_MOST * PATH_SEGS]
     pts = (near.pts as float[])[0..PATH_JOINTS * 3]
     other_pts = (near.other as float[])[0..PATH_JOINTS * 3]
     kept = (near.own != null && way_keeps(near.own as *Planned, t)) || (other.planned != null && way_keeps(other.planned as *Planned, then_s))
-    if !kept && o_t >= its.drop && down >= 1.0 && core.v3_len(core.v3_sub(centre, ocentre)) > reach + ov[ob + 54] + near.thickest { return 0.0 - 1.0, ended }
+    if !kept && o_t >= its.drop && down >= 1.0 && core.v3_len(core.v3_sub(centre, ocentre)) > reach + ov[ob + PATH_SPHERE + 3] + near.thickest { return 0.0 - 1.0, ended }
     // Both drawn as they will be, this one as way_overlap draws it, from
     // where it lies onto its way: placed on its way alone, two lying 0.1 m
     // apart scored their ways clear and rose into each other as their
@@ -12305,8 +13122,13 @@ riser_depth(near: *Near, h: int, s: int, mine: WayDrawn, centre: Vec3, reach: fl
     // Deciding whether a way can be taken (way_overlap_deciding): the two
     // bodies' joints further apart than their spheres' reaches and their
     // thickest parts cannot meet, every part's depth under 0, so the way
-    // answers as not crossing this one either way.
-    if deciding {
+    // answers as not crossing this one either way. So where both are read off
+    // the frames kept, to the rise's end (way_keep), further apart than they
+    // can close on each other before the next sample; but for one still held
+    // where it lies, which is read there too (below).
+    closing = 0.0
+    if near.own != null { closing = WAY_CLOSING / PATH_RATE }
+    if deciding || (kept && !(near.own != null && other.up_planning)) {
         mine_at, mine_reach = points_sphere(pts)
         its_at, its_reach = points_sphere(other_pts)
         its_thickest = 0.0
@@ -12315,7 +13137,7 @@ riser_depth(near: *Near, h: int, s: int, mine: WayDrawn, centre: Vec3, reach: fl
             if oradii[h * PATH_SEGS + k] > its_thickest { its_thickest = oradii[h * PATH_SEGS + k] }
             k = k + 1
         }
-        if core.v3_len(core.v3_sub(mine_at, its_at)) > mine_reach + its_reach + near.thickest + its_thickest { return 0.0 - 1.0, ended }
+        if core.v3_len(core.v3_sub(mine_at, its_at)) > mine_reach + its_reach + near.thickest + its_thickest + closing { return 0.0 - 1.0, ended }
     }
     depth = ways_depth(near, h, pts, other_pts)
     // About to begin, and near each other: the frames drawn up to the next
