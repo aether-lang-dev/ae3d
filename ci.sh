@@ -1340,11 +1340,12 @@ run_built_suite() {
         skip "$name" "no display"
         return
     fi
+    if wait_for_quiet "$suite"; then return; fi
     if one_run "$suite"; then
         scan_once "$name"
         return
     fi
-    start_early_leak "$name"
+    [ -n "$quiet" ] || start_early_leak "$name"
     if [ "$CI_GL" = report ] && touches_gl "$suite"; then
         run_suite "$name" vulkan
         reporting=1
@@ -2077,6 +2078,7 @@ elif command -v leaks >/dev/null 2>&1 && in_tier leaks; then
     fi
     run_leak_pool $leak_targets
     judge_owed_runs
+    run_clocked_suites
     . scripts/read_leak_report.sh
     for suite in tests/test_*.ae benchmarks/bench_*.ae; do
         [ -e "$suite" ] || continue

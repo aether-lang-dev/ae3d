@@ -571,6 +571,23 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     if AE3D_CI_GPU=1 one_run "$tmp/once/test_good.ae"; then exit 1; fi
     if TIER=suites one_run "$tmp/once/test_good.ae"; then exit 1; fi
     if AE3D_CI_ONE_RUN=0 one_run "$tmp/once/test_good.ae"; then exit 1; fi
+    # A suite held to a clock is put off until the scans are over, then run
+    # by itself, once. No other suite is put off, nor any where each suite
+    # is still run by itself.
+    echo 'import tests.lib.pace' >"$tmp/once/test_pace.ae"
+    run_built_suite() {
+        if wait_for_quiet "$1"; then return; fi
+        echo "ran ${1##*/}" >>"$tmp/once/quiet"
+    }
+    run_built_suite "$tmp/once/test_clock.ae"
+    run_built_suite tests/test_motion_cost.ae
+    run_built_suite "$tmp/once/test_good.ae"
+    run_built_suite "$tmp/once/test_pace.ae"
+    AE3D_CI_ONE_RUN=0 run_built_suite tests/test_horde_scale.ae
+    echo scans >>"$tmp/once/quiet"
+    run_clocked_suites
+    run_clocked_suites
+    test "$(cat "$tmp/once/quiet")" = "$(printf '%s\n' 'ran test_good.ae' 'ran test_horde_scale.ae' scans 'ran test_clock.ae' 'ran test_motion_cost.ae' 'ran test_pace.ae')"
     # While the builds run it is scanned and judged at once, and after them
     # by the pool. The pool never scans one twice.
     build_pid=1

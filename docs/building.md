@@ -292,7 +292,7 @@ for (`AE3D_CI_TIER`, set in the workflow's matrix, #511):
 |---|---|---|
 | Linux | `suites` | every suite, the readback suites again under the Vulkan validation layer, the checks of what is generated from the tree, and the benchmarks' smoke run |
 | Linux | `apps` | the examples and the editor, its bounded run on Vulkan and, through the saved and reopened scene, on both (OpenGL's not gating, [testing.md](testing.md#opengl-does-not-gate)); the showcase scenes (item 6, `scripts/ci_scenes.sh`) only with `AE3D_CI_SCENES=1` |
-| macOS | `leaks` | every suite under `leaks`, several at a time, one run for both verdicts |
+| macOS | `leaks` | every suite under `leaks`, several at a time, one run for both verdicts; those that measure time by themselves, last |
 | Windows | `platform` | the suites over code that differs by platform: sockets, threads, files and formats, float rounding, scripts |
 
 The two Linux tiers run at once on two runners; `full` is both on one
