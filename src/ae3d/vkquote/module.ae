@@ -53,9 +53,10 @@
 // buffer -- each draw's values at their own offset in its frame slot's ring
 // of `draws` blocks, filled by ring_bind as the scene's ring is -- and its
 // textures at the bindings after it. A set is named, per frame slot, for
-// each set of images a frame draws it with (RING_SETS at most), once that
-// slot's fence has passed; a draw past the ring, or past the sets, is
-// refused and said once.
+// each set of images a frame draws it with, once that slot's fence has
+// passed. Neither the sets nor the blocks have a number a frame may not
+// pass: a slot that runs out makes more and keeps them (#2064), so a draw
+// is refused only where the device has no memory left for it, and said once.
 
 import contrib.vulkan.vk
 import ae3d.vkhost
@@ -67,6 +68,7 @@ import ae3d.vkorder
 import ae3d.gpu
 import ae3d.gpu (GpuShader, QuotedSpirv)
 import std.io
+import std.mem
 
 exports (
     QuotedPass, pass_new, pass_blended_new, program_pass_new, program_pair_new, prepare_with, draws_of, stale_pair, pair_new, mesh_pair_new, mesh_pipeline, program_pipeline, pass_free, set_shader, shader, vertex_shader, vertex_set, prepare, pipeline, layout,
@@ -78,6 +80,7 @@ extern calloc(count: int, size: int) -> ptr
 extern free(p: ptr)
 extern exit(code: int)
 extern memcpy(dst: ptr, src: ptr, n: long) -> ptr
+extern memset(p: ptr, value: int, n: long) -> ptr
 
 struct QuotedPass {
     shader: ptr           // *gpu.GpuShader, the pass's
@@ -848,28 +851,46 @@ struct VertexRing {
     set_layout: ptr      // its own set's
     layout: ptr          // VkPipelineLayout: the scene's three sets, (the pulled set,) its own
     index: int           // its own set's place in the layout: after the scene's three, and after the pulled set
-    pool: ptr
-    rings: ptr           // *HostBuffer[FRAMES], `draws` blocks each
-    sets: ptr            // VkDescriptorSet[FRAMES * RING_SETS]
-    views: ptr           // ptr[FRAMES * RING_SETS * textures]: the images each set names now
-    samplers: ptr
-    named: ptr           // int[FRAMES]: the sets named in the slot's frame
-    used: ptr            // int[FRAMES]: the draws in the slot's frame
+    pools: ptr           // VkDescriptorPool[pool_room]: one each time a slot's sets grew
+    pool_count: int
+    pool_room: int
+    slots: ptr           // RingSlot[FRAMES]
     size: int            // its block's bytes
     stride: int          // a block's place in the ring: the size, to the device's offset alignment
-    draws: int
+    draws: int           // the blocks a buffer holds
     textures: int
     pipelines: ptr       // VkPipeline[RING_PIPELINES] built on its layout
     built: int
     overrun: bool
 }
 
+// What a frame slot draws from: its blocks, in buffers of `draws` each, and
+// its sets, each naming one of those buffers and a draw's images. Both are
+// as many as its busiest frame has needed.
+struct RingSlot {
+    buffers: ptr         // *HostBuffer[buffer_room]
+    buffer_count: int
+    buffer_room: int
+    used: int            // the draws in the slot's frame
+    sets: ptr            // VkDescriptorSet[room]
+    of_buffer: ptr       // int[room]: the buffer each set names
+    views: ptr           // ptr[room * textures]: the images each names now
+    samplers: ptr
+    next: ptr            // int[room]: the next set in its bucket, from 1; 0 the last
+    room: int
+    named: int           // the sets named in the slot's frame
+    heads: ptr           // int[RING_BUCKETS]: each bucket's first set, from 1
+}
+
+// The sets a slot begins with, doubled each time a frame needs more, and
+// the buckets they are found in by what they name.
 const RING_SETS = 16
+const RING_BUCKETS = 64
 const RING_PIPELINES = 8
 
 // The ring of `vs` (which it then owns), its words made from a tree
-// hashing to `vhash` (one hashing otherwise ends the program: fresh), up
-// to `draws` draws a frame slot. Null, `vs` freed, when it has no block, or
+// hashing to `vhash` (one hashing otherwise ends the program: fresh), its
+// blocks made `draws` at a time. Null, `vs` freed, when it has no block, or
 // the device would not make what it needs.
 vertex_ring_new(vs: *GpuShader, vhash: long, draws: int) -> *VertexRing {
     fresh(vs, vhash)
@@ -902,16 +923,9 @@ vertex_ring_new(vs: *GpuShader, vhash: long, draws: int) -> *VertexRing {
     if r.draws < 1 { r.draws = 1 }
     r.textures = gpu.samplers_count(vs)
     r.index = index
-    r.rings = calloc(vkdesc.FRAMES, 8)
-    r.sets = calloc(vkdesc.FRAMES * RING_SETS, 8)
-    n = r.textures
-    if n < 1 { n = 1 }
-    r.views = calloc(vkdesc.FRAMES * RING_SETS * n, 8)
-    r.samplers = calloc(vkdesc.FRAMES * RING_SETS * n, 8)
-    r.named = calloc(vkdesc.FRAMES, 4)
-    r.used = calloc(vkdesc.FRAMES, 4)
+    r.slots = calloc(vkdesc.FRAMES, sizeof(RingSlot))
     r.pipelines = calloc(RING_PIPELINES, 8)
-    if !ring_layouts(r) || !ring_sets(r) {
+    if !ring_layouts(r) || !ring_begin(r) {
         vertex_ring_free(r)
         return null
     }
@@ -971,83 +985,116 @@ ring_layouts(r: *VertexRing) -> bool {
     return true
 }
 
-// Each frame slot's ring of blocks, and its sets, each naming the slot's
-// ring at 0 for good (a draw's block at its dynamic offset).
-ring_sets(r: *VertexRing) -> bool {
+ring_slot(r: *VertexRing, slot: int) -> *RingSlot {
+    return (r.slots + slot * sizeof(RingSlot)) as *RingSlot
+}
+
+// Each frame slot's first buffer of blocks and its first sets.
+ring_begin(r: *VertexRing) -> bool {
+    slot = 0
+    while slot < vkdesc.FRAMES {
+        s = ring_slot(r, slot)
+        s.heads = calloc(RING_BUCKETS, 4)
+        if !ring_more_blocks(r, s) || !ring_more_sets(r, s) { return false }
+        slot = slot + 1
+    }
+    return true
+}
+
+// `count` cells of `size` bytes with the first `kept` of `old`, which goes.
+fn grown(old: @keep ptr, kept: int, count: int, size: int) -> ptr {
+    cells = calloc(count, size)
+    if old != null {
+        _c = memcpy(cells, old, (kept * size) as long)
+        free(old)
+    }
+    return cells
+}
+
+// Another buffer of `draws` blocks for the slot. False where the device
+// will not make it.
+ring_more_blocks(r: *VertexRing, s: *RingSlot) -> bool {
+    buffer = vkhost.mapped_buffer(r.stride * r.draws, vk.BUFFER_USAGE_UNIFORM_BUFFER_BIT)
+    if buffer == null { return false }
+    if s.buffer_count >= s.buffer_room {
+        room = s.buffer_room * 2
+        if room < 1 { room = 1 }
+        s.buffers = grown(s.buffers, s.buffer_count, room, 8)
+        s.buffer_room = room
+    }
+    (s.buffers as ptr[])[0..s.buffer_room][s.buffer_count] = buffer as ptr
+    s.buffer_count = s.buffer_count + 1
+    return true
+}
+
+// The slot's sets doubled, the new ones from a pool of their own: a set
+// the frame has already bound stays where it is. False where the device
+// will not make them, the slot as it was.
+ring_more_sets(r: *VertexRing, s: *RingSlot) -> bool {
     d = vkhost.device()
-    count = vkdesc.FRAMES * RING_SETS
+    more = s.room
+    if more < RING_SETS { more = RING_SETS }
     sizes = calloc(2, sizeof(VkDescriptorPoolSize))
     s0 = sizes as *VkDescriptorPoolSize
     s0.type = vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
-    s0.descriptorCount = count
+    s0.descriptorCount = more
     s1 = (sizes + sizeof(VkDescriptorPoolSize)) as *VkDescriptorPoolSize
     s1.type = vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
-    s1.descriptorCount = count * r.textures
+    s1.descriptorCount = more * r.textures
     info = calloc(1, sizeof(VkDescriptorPoolCreateInfo)) as *VkDescriptorPoolCreateInfo
     info.sType = vk.STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO
-    info.maxSets = count
+    info.maxSets = more
     info.poolSizeCount = 1
     if r.textures > 0 { info.poolSizeCount = 2 }
     info.pPoolSizes = sizes
     cell = calloc(1, 8)
     res = vk.vkCreateDescriptorPool(d, info as ptr, null, cell)
-    r.pool = (cell as ptr[])[0..1][0]
+    pool = (cell as ptr[])[0..1][0]
+    free(cell)
     free(info as ptr)
     free(sizes)
+    if res != vk.SUCCESS { return false }
+    // One layout a set, all of them the ring's.
+    layouts = calloc(more, 8)
+    k = 0
+    while k < more {
+        (layouts as ptr[])[0..more][k] = r.set_layout
+        k = k + 1
+    }
+    alloc = calloc(1, sizeof(VkDescriptorSetAllocateInfo)) as *VkDescriptorSetAllocateInfo
+    alloc.sType = vk.STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO
+    alloc.descriptorPool = pool
+    alloc.descriptorSetCount = more
+    alloc.pSetLayouts = layouts
+    made = calloc(more, 8)
+    res = vk.vkAllocateDescriptorSets(d, alloc as ptr, made)
+    free(alloc as ptr)
+    free(layouts)
     if res != vk.SUCCESS {
-        r.pool = null
-        free(cell)
+        free(made)
+        vk.vkDestroyDescriptorPool(d, pool, null)
         return false
     }
-    slot_rings = (r.rings as ptr[])[0..vkdesc.FRAMES]
-    slot_sets = (r.sets as ptr[])[0..vkdesc.FRAMES * RING_SETS]
-    ok = true
-    slot = 0
-    while slot < vkdesc.FRAMES && ok {
-        ring = vkhost.mapped_buffer(r.stride * r.draws, vk.BUFFER_USAGE_UNIFORM_BUFFER_BIT)
-        if ring == null {
-            ok = false
-        } else {
-            slot_rings[slot] = ring as ptr
-            k = 0
-            while k < RING_SETS && ok {
-                (cell as ptr[])[0..1][0] = r.set_layout
-                alloc = calloc(1, sizeof(VkDescriptorSetAllocateInfo)) as *VkDescriptorSetAllocateInfo
-                alloc.sType = vk.STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO
-                alloc.descriptorPool = r.pool
-                alloc.descriptorSetCount = 1
-                alloc.pSetLayouts = cell
-                out = calloc(1, 8)
-                res = vk.vkAllocateDescriptorSets(d, alloc as ptr, out)
-                set = (out as ptr[])[0..1][0]
-                free(out)
-                free(alloc as ptr)
-                if res != vk.SUCCESS {
-                    ok = false
-                } else {
-                    slot_sets[slot * RING_SETS + k] = set
-                    buffer = calloc(1, sizeof(VkDescriptorBufferInfo)) as *VkDescriptorBufferInfo
-                    buffer.buffer = ring.buffer
-                    buffer.offset = 0
-                    buffer.range = r.size
-                    write = calloc(1, sizeof(VkWriteDescriptorSet)) as *VkWriteDescriptorSet
-                    write.sType = vk.STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
-                    write.dstSet = set
-                    write.dstBinding = 0
-                    write.descriptorCount = 1
-                    write.descriptorType = vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
-                    write.pBufferInfo = buffer as ptr
-                    vk.vkUpdateDescriptorSets(d, 1, write as ptr, 0, null)
-                    free(write as ptr)
-                    free(buffer as ptr)
-                }
-                k = k + 1
-            }
-        }
-        slot = slot + 1
+    if r.pool_count >= r.pool_room {
+        pools = r.pool_room * 2
+        if pools < 4 { pools = 4 }
+        r.pools = grown(r.pools, r.pool_count, pools, 8)
+        r.pool_room = pools
     }
-    free(cell)
-    return ok
+    (r.pools as ptr[])[0..r.pool_room][r.pool_count] = pool
+    r.pool_count = r.pool_count + 1
+    room = s.room + more
+    n = r.textures
+    if n < 1 { n = 1 }
+    s.sets = grown(s.sets, s.room, room, 8)
+    _m = memcpy(s.sets + s.room * 8, made, (more * 8) as long)
+    free(made)
+    s.of_buffer = grown(s.of_buffer, s.room, room, 4)
+    s.next = grown(s.next, s.room, room, 4)
+    s.views = grown(s.views, s.room * n, room * n, 8)
+    s.samplers = grown(s.samplers, s.room * n, room * n, 8)
+    s.room = room
+    return true
 }
 
 // A pipeline over the ring's vertex shader (ae3d.vkspirv's words `vert`)
@@ -1076,26 +1123,34 @@ ring_pipeline(r: *VertexRing, vert: int, frag: int, blend: int, depth_test: bool
 // again (its fence has passed).
 ring_frame(r: *VertexRing, slot: int) {
     if r == null { return }
-    (r.used as int[])[0..vkdesc.FRAMES][slot] = 0
-    (r.named as int[])[0..vkdesc.FRAMES][slot] = 0
+    s = ring_slot(r, slot)
+    s.used = 0
+    s.named = 0
+    _h = memset(s.heads, 0, (RING_BUCKETS * 4) as long)
+}
+
+// The bucket of a set naming `views` over the slot's buffer `buffer`: the
+// handles' middle bits, which tell one allocation from the next.
+fn ring_bucket(r: *VertexRing, buffer: int, views: ptr[]) -> int {
+    mixed = buffer as long
+    t = 0
+    while t < r.textures {
+        at = mem.ptr_to_long(views[t])
+        mixed = mixed * 31 + (at >> 4) + (at >> 10) + (at >> 16)
+        t = t + 1
+    }
+    return (mixed & (RING_BUCKETS - 1)) as int
 }
 
 // A draw's values -- the shader's captures now -- into the next block of
 // frame slot `slot`'s ring, and its set bound at the ring's place in its
 // layout, at that block, naming `views[i]` through `samplers[i]` (one per
-// texture the shader names, in its order). False, said once, past the ring
-// or its sets: the draw is not to be made.
+// texture the shader names, in its order). False, said once, where its
+// images are missing or the device has no more to give: the draw is not to
+// be made.
 ring_bind(r: *VertexRing, commands: ptr, slot: int, views: ptr[], samplers: ptr[]) -> bool {
-    draws_used = (r.used as int[])[0..vkdesc.FRAMES]
-    sets_named = (r.named as int[])[0..vkdesc.FRAMES]
-    draw = draws_used[slot]
-    if draw >= r.draws {
-        if !r.overrun {
-            io.stderr_write("ae3d: ${gpu.shader_name(r.shader as *GpuShader)} drawn ${draw + 1} times in a frame; its ring has ${r.draws}\n")
-            r.overrun = true
-        }
-        return false
-    }
+    s = ring_slot(r, slot)
+    draw = s.used
     if views.len < r.textures || samplers.len < r.textures {
         if !r.overrun {
             io.stderr_write("ae3d: ${gpu.shader_name(r.shader as *GpuShader)} samples ${r.textures} textures; its draw was given ${views.len}\n")
@@ -1108,69 +1163,98 @@ ring_bind(r: *VertexRing, commands: ptr, slot: int, views: ptr[], samplers: ptr[
         if views[t] == null || samplers[t] == null { return false }
         t = t + 1
     }
-    // The set already naming these images in this frame, or the next.
-    named = sets_named[slot]
-    named_views = (r.views as ptr[])[0..vkdesc.FRAMES * RING_SETS * r.textures]
-    named_samplers = (r.samplers as ptr[])[0..vkdesc.FRAMES * RING_SETS * r.textures]
-    found = 0 - 1
-    k = 0
-    while k < named && found < 0 {
-        same = true
-        t = 0
-        while t < r.textures {
-            at = (slot * RING_SETS + k) * r.textures + t
-            if named_views[at] != views[t] || named_samplers[at] != samplers[t] {
-                same = false
-            }
-            t = t + 1
-        }
-        if same { found = k }
-        k = k + 1
+    in_buffer = draw / r.draws
+    if in_buffer >= s.buffer_count && !ring_more_blocks(r, s) {
+        ring_out(r, "blocks", draw)
+        return false
     }
+    // The set already naming these images in this frame, or the next.
+    bucket = ring_bucket(r, in_buffer, views)
+    found = ring_named(r, s, bucket, in_buffer, views, samplers)
     if found < 0 {
-        if named >= RING_SETS {
-            if !r.overrun {
-                io.stderr_write("ae3d: ${gpu.shader_name(r.shader as *GpuShader)} drawn with more than ${RING_SETS} sets of images in a frame\n")
-                r.overrun = true
-            }
+        if s.named >= s.room && !ring_more_sets(r, s) {
+            ring_out(r, "sets of images", s.named)
             return false
         }
-        found = named
-        sets_named[slot] = named + 1
-        name_images(r, slot, found, views, samplers)
+        found = s.named
+        s.named = found + 1
+        heads = (s.heads as int[])[0..RING_BUCKETS]
+        (s.next as int[])[0..s.room][found] = heads[bucket]
+        heads[bucket] = found + 1
+        name_set(r, s, found, in_buffer, views, samplers)
     }
-    ring = (r.rings as ptr[])[0..vkdesc.FRAMES][slot] as *HostBuffer
-    gpu.params_write(r.shader as *GpuShader, ring.mapped + draw * r.stride)
-    draws_used[slot] = draw + 1
+    buffer = (s.buffers as ptr[])[0..s.buffer_count][in_buffer] as *HostBuffer
+    at = (draw - in_buffer * r.draws) * r.stride
+    gpu.params_write(r.shader as *GpuShader, buffer.mapped + at)
+    s.used = draw + 1
     cell = calloc(1, 8)
-    (cell as ptr[])[0..1][0] = (r.sets as ptr[])[0..vkdesc.FRAMES * RING_SETS][slot * RING_SETS + found]
+    (cell as ptr[])[0..1][0] = (s.sets as ptr[])[0..s.room][found]
     dynamic = calloc(1, 4)
-    (dynamic as uint32[])[0..1][0] = (draw * r.stride) as uint32
+    (dynamic as uint32[])[0..1][0] = at as uint32
     vk.vkCmdBindDescriptorSets(commands, vk.PIPELINE_BIND_POINT_GRAPHICS, r.layout, r.index, 1, cell, 1, dynamic)
     free(dynamic)
     free(cell)
     return true
 }
 
-// Set `k` of frame slot `slot` names the images, at 1.., from now on.
-fn name_images(r: *VertexRing, slot: int, k: int, views: ptr[], samplers: ptr[]) {
+fn ring_out(r: *VertexRing, what: string, had: int) {
+    if r.overrun { return }
+    io.stderr_write("ae3d: ${gpu.shader_name(r.shader as *GpuShader)}: the device made no more ${what} than ${had} for a frame\n")
+    r.overrun = true
+}
+
+// The set of `bucket` naming these images over the slot's buffer `buffer`
+// in this frame; -1 when none does yet.
+fn ring_named(r: *VertexRing, s: *RingSlot, bucket: int, buffer: int, views: ptr[], samplers: ptr[]) -> int {
+    of_buffer = (s.of_buffer as int[])[0..s.room]
+    next = (s.next as int[])[0..s.room]
+    named_views = (s.views as ptr[])[0..s.room * r.textures]
+    named_samplers = (s.samplers as ptr[])[0..s.room * r.textures]
+    k = (s.heads as int[])[0..RING_BUCKETS][bucket] - 1
+    while k >= 0 {
+        same = of_buffer[k] == buffer
+        t = 0
+        while t < r.textures && same {
+            at = k * r.textures + t
+            if named_views[at] != views[t] || named_samplers[at] != samplers[t] { same = false }
+            t = t + 1
+        }
+        if same { return k }
+        k = next[k] - 1
+    }
+    return 0 - 1
+}
+
+// Set `k` of the slot names its buffer `buffer` at 0 (a draw's block at its
+// dynamic offset) and the images, at 1.., from now on.
+fn name_set(r: *VertexRing, s: *RingSlot, k: int, buffer: int, views: ptr[], samplers: ptr[]) {
     n = r.textures
-    if n < 1 { return }
-    set = (r.sets as ptr[])[0..vkdesc.FRAMES * RING_SETS][slot * RING_SETS + k]
-    named_views = (r.views as ptr[])[0..vkdesc.FRAMES * RING_SETS * n]
-    named_samplers = (r.samplers as ptr[])[0..vkdesc.FRAMES * RING_SETS * n]
-    images = calloc(n, sizeof(VkDescriptorImageInfo))
-    writes = calloc(n, sizeof(VkWriteDescriptorSet))
+    set = (s.sets as ptr[])[0..s.room][k]
+    (s.of_buffer as int[])[0..s.room][k] = buffer
+    writes = calloc(1 + n, sizeof(VkWriteDescriptorSet))
+    blocks = calloc(1, sizeof(VkDescriptorBufferInfo)) as *VkDescriptorBufferInfo
+    blocks.buffer = ((s.buffers as ptr[])[0..s.buffer_count][buffer] as *HostBuffer).buffer
+    blocks.offset = 0
+    blocks.range = r.size
+    first = writes as *VkWriteDescriptorSet
+    first.sType = vk.STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
+    first.dstSet = set
+    first.dstBinding = 0
+    first.descriptorCount = 1
+    first.descriptorType = vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC
+    first.pBufferInfo = blocks as ptr
+    images = calloc(n + 1, sizeof(VkDescriptorImageInfo))
+    named_views = (s.views as ptr[])[0..s.room * n]
+    named_samplers = (s.samplers as ptr[])[0..s.room * n]
     t = 0
     while t < n {
-        at = (slot * RING_SETS + k) * n + t
-        named_views[at] = views[t]
-        named_samplers[at] = samplers[t]
+        named_views[k * n + t] = views[t]
+        named_samplers[k * n + t] = samplers[t]
         image = (images + t * sizeof(VkDescriptorImageInfo)) as *VkDescriptorImageInfo
         image.imageLayout = vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
         image.imageView = views[t]
         image.sampler = samplers[t]
-        write = (writes + t * sizeof(VkWriteDescriptorSet)) as *VkWriteDescriptorSet
+        write = (writes + (1 + t) * sizeof(VkWriteDescriptorSet)) as *VkWriteDescriptorSet
         write.sType = vk.STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
         write.dstSet = set
         write.dstBinding = 1 + t
@@ -1179,9 +1263,10 @@ fn name_images(r: *VertexRing, slot: int, k: int, views: ptr[], samplers: ptr[])
         write.pImageInfo = image as ptr
         t = t + 1
     }
-    vk.vkUpdateDescriptorSets(vkhost.device(), n, writes, 0, null)
-    free(writes)
+    vk.vkUpdateDescriptorSets(vkhost.device(), 1 + n, writes, 0, null)
     free(images)
+    free(blocks as ptr)
+    free(writes)
 }
 
 ring_shader(r: *VertexRing) -> *GpuShader { return r.shader as *GpuShader }
@@ -1198,22 +1283,32 @@ vertex_ring_free(r: *VertexRing) {
         vkpipes.pipeline_free(pipelines_built[k])
         k = k + 1
     }
-    slot_rings = (r.rings as ptr[])[0..vkdesc.FRAMES]
     slot = 0
     while slot < vkdesc.FRAMES {
-        ring = slot_rings[slot]
-        if ring != null { vkhost.host_buffer_free(ring as *HostBuffer) }
+        s = ring_slot(r, slot)
+        k = 0
+        while k < s.buffer_count {
+            vkhost.host_buffer_free((s.buffers as ptr[])[0..s.buffer_count][k] as *HostBuffer)
+            k = k + 1
+        }
+        free(s.buffers)
+        free(s.sets)
+        free(s.of_buffer)
+        free(s.next)
+        free(s.views)
+        free(s.samplers)
+        free(s.heads)
         slot = slot + 1
     }
-    if r.pool != null { vk.vkDestroyDescriptorPool(d, r.pool, null) }
+    k = 0
+    while k < r.pool_count {
+        vk.vkDestroyDescriptorPool(d, (r.pools as ptr[])[0..r.pool_count][k], null)
+        k = k + 1
+    }
     if r.layout != null { vk.vkDestroyPipelineLayout(d, r.layout, null) }
     if r.set_layout != null { vk.vkDestroyDescriptorSetLayout(d, r.set_layout, null) }
-    free(r.rings)
-    free(r.sets)
-    free(r.views)
-    free(r.samplers)
-    free(r.named)
-    free(r.used)
+    free(r.slots)
+    free(r.pools)
     free(r.pipelines)
     gpu.shader_free(r.shader as *GpuShader)
     free(r as ptr)
