@@ -213,7 +213,7 @@ PLATFORM_SUITES="test_power test_net test_net_authority test_net_budget test_net
 # to print SKIP and be held to `leaks` on the way out. AE3D_CI_GPU=0, which the
 # workflow sets on those runners, builds none of them. A suite left off this
 # list is built and skips as before: forgetting one costs time, not coverage.
-GPU_SUITES="test_gpu_fxaa test_scene2d test_frame_limits test_frame_cap test_shadow_resolution test_display_modes test_taa_detail test_pick test_pick_crowd test_view test_views_together test_one_gather test_denoiser test_upscale_absent test_engine_view test_agent_pick test_agent test_agent_attached test_agent_components test_agent_explain test_anisotropy test_blocks test_cutout_far test_batch test_tile_breakup test_ground_bounce test_heat_haze test_hot_air test_lens test_water_sky test_water_light test_surface_maps test_vertex_colour test_ground_layers test_topcoat test_streaks test_decals test_clearcoat test_grain test_reflection_probes test_blender_lights test_fade_section test_outline test_screen_stage test_volumetric_fog test_colour_grade test_clouds test_parallax test_motion_blur
+GPU_SUITES="test_gpu_fxaa test_scene2d test_frame_limits test_frame_cap test_shadow_resolution test_display_modes test_taa_detail test_upscale_time test_pick test_pick_crowd test_view test_views_together test_one_gather test_denoiser test_upscale_absent test_engine_view test_agent_pick test_agent test_agent_attached test_agent_components test_agent_explain test_anisotropy test_blocks test_cutout_far test_batch test_tile_breakup test_ground_bounce test_heat_haze test_hot_air test_lens test_water_sky test_water_light test_surface_maps test_vertex_colour test_ground_layers test_topcoat test_streaks test_decals test_clearcoat test_grain test_reflection_probes test_blender_lights test_fade_section test_outline test_screen_stage test_volumetric_fog test_colour_grade test_clouds test_parallax test_motion_blur
     test_agent_net test_agent_record test_backend_parity test_batching test_canvas
     test_blackhole test_camera_collision test_caustics test_character test_cluster_cut
     test_creatures test_wakes test_ribbons test_heightfield_drawn test_time test_viewmodel test_sky_palette test_quality test_fog_height test_instance_uploads test_crowd_ecs test_crowd_render test_crowd_render_scale
@@ -225,12 +225,12 @@ GPU_SUITES="test_gpu_fxaa test_scene2d test_frame_limits test_frame_cap test_sha
     test_camera_path test_cpucanvas_drawn test_environment test_lit_hooks_drawn test_world_text
     test_lamp_shadows test_lights test_mesh_edit test_model_mesh
     test_motion test_offscreen test_overlay test_particles_drawn test_gpu_particles test_physics
-    test_ray_occlusion test_ray_shadows test_ray_reflections test_readback_buffers
+    test_ray_occlusion test_ray_shadows test_ray_reflections test_readback_buffers test_start
     test_render test_render_scale test_scene_hold test_scene_look test_shading_isolation
     test_shading_knobs test_shadow_batches test_shadow_cascades test_sky_light
-    test_shadows test_skinned_render test_specular_occlusion test_diffuse_transmission test_porosity test_ssr test_taa test_texture_swap
-    test_trace test_velocity test_vk_fence_wait test_vk_mesh test_vk_msl test_weather
-    test_emissive test_alpha_mask test_wind test_grass test_cloud_shadows test_hidden_size test_hud_hold test_agent_console test_agent_script test_agent_until test_agent_world test_instance_cull test_instance_lod test_far_impostor test_hlod test_stream_drive test_texture_release test_vk_prepass test_contact_history test_vk_rings test_vk_stages test_instance_still test_pose_bank_sets test_posed_levels test_host_framebuffer test_glpass test_vkpass test_neural_drawn test_mtlpass test_vk_host_target test_vk_native_window test_pipeline_cache test_start_uploads"
+    test_shadows test_skinned_render test_specular_occlusion test_diffuse_transmission test_porosity test_probes_still test_ssr test_taa test_texture_swap
+    test_trace test_velocity test_vk_fence_wait test_vk_mesh test_written_mesh test_vk_msl test_weather test_shelter_drawn test_splashes
+    test_emissive test_alpha_mask test_wind test_grass test_cloud_shadows test_hidden_size test_hud_hold test_agent_console test_agent_script test_agent_until test_agent_world test_instance_cull test_instance_lod test_far_impostor test_hlod test_stream_drive test_texture_release test_vk_prepass test_contact_history test_vk_rings test_vk_stages test_instance_still test_pose_bank_sets test_posed_levels test_host_framebuffer test_glpass test_vkpass test_neural_drawn test_mtlpass test_vk_host_target test_vk_native_window test_pipeline_cache test_start_uploads test_impostor_copse"
 suite_sources() {   # the suites this tier, and this shard of it, builds and runs
     local turn=0 suite name mine checksum byte i platform gpu once
     # Normalise whitespace once per partition. Spawning three subshells

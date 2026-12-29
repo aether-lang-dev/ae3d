@@ -1,98 +1,415 @@
-// ae3d.vkorder -- a graphics pipeline of the Vulkan backend's ordered while
-// frames go on: made on one of the job pool's threads, asked after once a
-// frame, taken when it is there.
+// ae3d.vkorder -- the Vulkan backend's graphics pipelines ordered, made on
+// the job pool's threads and waited for where they are first needed (#1956),
+// or asked after once a frame while frames go on (#1998).
 //
 // A pipeline is compiled by the driver the first time a machine sees it, and
 // one of the scene's traced pixel shader's takes seconds of one core. Made
-// in a frame, the frame waits for it.
+// one after another a start waited for the sum of them; ordered together it
+// waits for the longest.
 //
-//     o = vkorder.order(info, vertex, fragment)   // returns at once
+//     vkorder.begin()                      // from here a pipeline is ordered, not waited for
+//     ...                                  // the backend made: every maker below returns at once
+//     refused = vkorder.settle()           // all of them made, but those the device refused
+//
+// Outside begin and settle a pipeline is made where it is asked for, as it
+// always was, and the answer is the device's own.
+//
+// `set_tick` names what is called again and again on the way: a start's
+// events answered and its loading screen drawn, while the threads work.
+//
+// What `graphics` gives back is the order, not the VkPipeline: `bind` and
+// `free_pipeline` take it, and wait for it if it is still being made. The
+// shader modules an order is made from are let go through `free_shader`,
+// which keeps them until nothing outstanding can be reading them.
+//
+// One wanted beside frames that go on without it is ordered by itself, apart
+// from begin and settle and from what they count, and has its shader modules
+// for its own:
+//
+//     p = vkorder.order_alone(info, vertex, fragment)   // returns at once
 //     ...
-//     if vkorder.made(o) { pipeline = vkorder.take(o) }
+//     if vkorder.is_made(p) { ... }                      // asked once a frame
 //
 // vkCreateGraphicsPipelines may be called from any number of threads on one
 // pipeline cache: the device synchronises it unless it is made externally
-// synchronised, which ae3d.vkdevice's is not.
+// synchronised, which ae3d.vkdevice's is not. The compute pipelines are
+// small and are made in turn (vkdevice.compute_pipelines).
 
 import contrib.vulkan.vk
 import ae3d.vkdevice
+import ae3d.profiler
 import ae3d.jobs
 import aephysics.native
 
-exports (Order, order, made, take, lanes)
+exports (
+    graphics, bind, handle, free_pipeline, free_shader,
+    begin, settle, finish, stop, stopped, set_tick, ordering, ordered, made, refused, spent,
+    order_alone, is_made, lanes
+)
 
 extern calloc(count: int, size: int) -> ptr
 extern free(p: ptr)
 extern memcpy(to: ptr, from: ptr, n: long) -> ptr
 
-// No job of the pool's has it yet: it had no slot when it was ordered.
-const WAITING = 0 - 1
+// No job of the pool's has it: it waits for a slot of the lane, or is done.
+const WAITING = 0 - 3
+const DONE = 0 - 4
 
 struct Order {
-    pipeline: ptr       // the VkPipeline once made; null before, and when refused
-    info: ptr           // its create info and everything it points at, the order's own
-    vertex: ptr         // its shader modules, the order's own
-    fragment: ptr
+    pipeline: ptr       // the VkPipeline, once made; null before and when refused
+    info: ptr           // its create info and everything it points at, the order's own; null once made
     device: ptr
     cache: ptr
-    job: int            // ae3d.jobs' handle, or WAITING
+    job: int            // ae3d.jobs' handle, or WAITING, or DONE
+    result: int
+    seconds: float      // of one thread, making it
+    alone: bool         // ordered by itself (order_alone): on no list
+    vertex: ptr         // its own shader modules then, null once made
+    fragment: ptr
 }
 
-// How many are worth having out at once: half the pool's threads, so that
-// the frame's own passes keep the other half, and one at the least.
+var g_ordering = false
+var g_stopped = false
+var g_orders: ptr = null         // ptr[g_room]: the orders not known to be done, oldest first
+var g_room = 0
+var g_out = 0
+var g_shaders: ptr = null        // ptr[g_shader_room]: the modules to let go when nothing is outstanding
+var g_shader_room = 0
+var g_shader_count = 0
+var g_ordered = 0
+var g_made = 0
+var g_refused = 0
+var g_spent = 0.0
+var g_tick: ptr = null           // fn(ptr), or null
+var g_tick_context: ptr = null
+
+// `tick(context)` called as pipelines are ordered and while they are waited
+// for, on the thread that waits; null for none.
+set_tick(tick: @keep ptr, context: @keep ptr) {
+    g_tick = tick
+    g_tick_context = context
+}
+
+fn ticked() {
+    if g_tick == null {
+        native.yield_thread()
+        return
+    }
+    turn = g_tick as fn(ptr) -> void
+    turn(g_tick_context)
+}
+
+// --- the maker --------------------------------------------------------------------------------------------------
+
+// vkCreateGraphicsPipelines for the one pipeline `info`
+// (VkGraphicsPipelineCreateInfo) describes, on the engine's cache. Null when
+// the device is known to refuse it: one still to be made is not known yet.
+// `info` and all it points at are the caller's to free at once.
+graphics(info: ptr) -> ptr {
+    o = calloc(1, sizeof(Order)) as *Order
+    o.device = vkdevice.device()
+    if !g_ordering {
+        cell = calloc(1, 8)
+        o.result = vkdevice.graphics_pipelines(o.device, 1, info, null, cell)
+        o.job = DONE
+        if o.result == vk.SUCCESS { o.pipeline = (cell as ptr[])[0..1][0] }
+        free(cell)
+        if o.pipeline == null {
+            free(o as ptr)
+            return null
+        }
+        return o as ptr
+    }
+    g_ordered = g_ordered + 1
+    if g_stopped {
+        dropped(o)
+        return o as ptr
+    }
+    o.cache = vkdevice.pipeline_cache()
+    o.info = graphics_copy(info)
+    o.job = WAITING
+    if g_out == g_room { g_orders, g_room = grown(g_orders, g_room) }
+    (g_orders as ptr[])[0..g_room][g_out] = o as ptr
+    g_out = g_out + 1
+    hand_out()
+    if g_tick != null { ticked() }
+    return o as ptr
+}
+
+// One order made: the pool's body, on whichever thread takes it.
+make_one(context: ptr) {
+    o = context as *Order
+    // Still in the pool's queue when the rest was let go (stop).
+    if g_stopped && !o.alone {
+        o.result = vk.ERROR_INITIALIZATION_FAILED
+        return
+    }
+    from = vkdevice.seconds()
+    cell = calloc(1, 8)
+    o.result = vk.vkCreateGraphicsPipelines(o.device, o.cache, 1, o.info, null, cell)
+    if o.result == vk.SUCCESS { o.pipeline = (cell as ptr[])[0..1][0] }
+    free(cell)
+    o.seconds = vkdevice.seconds() - from
+}
+
+// --- what has been ordered --------------------------------------------------------------------------------------
+
+// Pipelines asked for from now on are ordered, until settle.
+begin() {
+    g_ordering = true
+    g_stopped = false
+    g_ordered = 0
+    g_made = 0
+    g_refused = 0
+    g_spent = 0.0
+}
+
+ordering() -> bool { return g_ordering }
+
+// How many have been ordered since begin, how many of them are made, how
+// many of those the device refused, and the seconds of one thread they took.
+ordered() -> int { return g_ordered }
+made() -> int {
+    look()
+    return g_made
+}
+refused() -> int { return g_refused }
+spent() -> float { return g_spent }
+
+// Every order made, and pipelines made where they are asked for from here
+// on. How many were refused: `handle` gives null for those.
+settle() -> int {
+    g_ordering = false
+    if g_out == 0 { return g_refused }
+    from = vkdevice.seconds()
+    began = profiler.now()
+    while g_out > 0 {
+        look()
+        if g_out > 0 { ticked() }
+    }
+    vkdevice.pipelines_waited(vkdevice.seconds() - from, began)
+    return g_refused
+}
+
+// The same whether or not anything was ordered: no thread is left using the
+// device.
+finish() {
+    if g_out == 0 && !g_ordering { return }
+    _refused = settle()
+}
+
+// Nothing more made of what was ordered, nor of what still is before the
+// next begin: every order no thread has taken up is as one the device
+// refused. The driver cannot be stopped at one it is making, so settle still
+// waits for those. For a start nobody waits for any more (its window closed).
+stop() {
+    if !g_ordering && g_out == 0 { return }
+    g_stopped = true
+    if g_out == 0 { return }
+    orders = (g_orders as ptr[])[0..g_room]
+    kept = 0
+    i = 0
+    while i < g_out {
+        o = orders[i] as *Order
+        if o.job == WAITING {
+            graphics_free(o.info)
+            o.info = null
+            dropped(o)
+        } else {
+            orders[kept] = o as ptr
+            kept = kept + 1
+        }
+        i = i + 1
+    }
+    g_out = kept
+    if g_out == 0 { shaders_gone() }
+}
+
+// Whether what begin began was stopped.
+stopped() -> bool { return g_stopped }
+
+fn dropped(o: *Order) {
+    o.job = DONE
+    o.result = vk.ERROR_INITIALIZATION_FAILED
+    g_made = g_made + 1
+    g_refused = g_refused + 1
+}
+
+// The orders the lane had no slot for, given one as it has.
+fn hand_out() {
+    orders = (g_orders as ptr[])[0..g_room]
+    i = 0
+    while i < g_out {
+        o = orders[i] as *Order
+        if o.job == WAITING {
+            taken = jobs.submit(make_one, o as ptr)
+            if taken == 0 - 1 { return }
+            o.job = taken
+        }
+        i = i + 1
+    }
+}
+
+// The orders looked over: those made taken off the list, and the shader
+// modules let go when none is left.
+fn look() {
+    if g_out == 0 { return }
+    orders = (g_orders as ptr[])[0..g_room]
+    kept = 0
+    i = 0
+    while i < g_out {
+        o = orders[i] as *Order
+        if o.job != WAITING && jobs.done(o.job) {
+            taken_off(o)
+        } else {
+            orders[kept] = o as ptr
+            kept = kept + 1
+        }
+        i = i + 1
+    }
+    g_out = kept
+    if g_out > 0 { hand_out() } else { shaders_gone() }
+}
+
+// `o` made: its job's slot given back, its create info freed.
+fn taken_off(o: *Order) {
+    jobs.wait(o.job)
+    o.job = DONE
+    graphics_free(o.info)
+    o.info = null
+    g_made = g_made + 1
+    g_spent = g_spent + o.seconds
+    if o.pipeline == null { g_refused = g_refused + 1 }
+}
+
+// --- one ordered by itself --------------------------------------------------------------------------------------
+
+// How many are worth having out at once beside frames that go on: half the
+// pool's threads, so that the frame's own passes keep the other half, and
+// one at the least.
 lanes() -> int {
     half = jobs.workers() / 2
     if half < 1 { return 1 }
     return half
 }
 
-// The pipeline `info` (VkGraphicsPipelineCreateInfo) describes, being made.
-// `info` and what it points at are the caller's to free at once; the shader
-// modules are the order's from here (`fragment` null for none). With no pool
-// it is made before this returns.
-order(info: ptr, vertex: @keep ptr, fragment: @keep ptr) -> *Order {
+// The pipeline `info` describes, being made, begin and settle or not. The
+// shader modules are the order's from here (`fragment` null for none), and
+// `info` and what it points at the caller's to free at once. With no pool it
+// is made before this returns.
+order_alone(info: ptr, vertex: @keep ptr, fragment: @keep ptr) -> ptr {
     o = calloc(1, sizeof(Order)) as *Order
     o.device = vkdevice.device()
     o.cache = vkdevice.pipeline_cache()
-    o.info = info_copy(info)
+    o.info = graphics_copy(info)
+    o.alone = true
     o.vertex = vertex
     o.fragment = fragment
-    o.job = jobs.submit(make_one, o as ptr)
-    return o
+    o.job = WAITING
+    alone_out(o)
+    return o as ptr
 }
 
-// The pool's body, on whichever thread takes it.
-make_one(context: ptr) {
-    o = context as *Order
-    cell = calloc(1, 8)
-    if vk.vkCreateGraphicsPipelines(o.device, o.cache, 1, o.info, null, cell) == vk.SUCCESS { o.pipeline = (cell as ptr[])[0..1][0] }
-    free(cell)
+// Handed to the pool, where it has a slot.
+fn alone_out(o: *Order) {
+    taken = jobs.submit(make_one, o as ptr)
+    if taken != 0 - 1 { o.job = taken }
 }
 
-// Whether it is made, or refused. One the pool had no slot for is handed to
-// it here.
-made(o: *Order) -> bool {
-    if o.job == WAITING {
-        o.job = jobs.submit(make_one, o as ptr)
-        return false
-    }
-    return jobs.done(o.job)
+// Whether `pipeline` is made, or refused: `handle` tells which, and does not
+// wait then. One the pool had no slot for is handed to it here.
+is_made(pipeline: ptr) -> bool {
+    if pipeline == null { return true }
+    o = pipeline as *Order
+    if !o.alone { look() }
+    if o.job == DONE { return true }
+    if !o.alone { return false }
+    if o.job == WAITING { alone_out(o) }
+    if o.job == WAITING || !jobs.done(o.job) { return false }
+    alone_taken(o)
+    return true
 }
 
-// The VkPipeline, waited for if it is still being made, and the order gone.
-// Null when the device refused it.
-take(o: *Order) -> ptr {
+// Waited for to its end: its job's slot given back, its create info and its
+// shader modules gone.
+fn alone_taken(o: *Order) {
+    if o.job == DONE { return }
     while o.job == WAITING {
-        o.job = jobs.submit(make_one, o as ptr)
+        alone_out(o)
         if o.job == WAITING { native.yield_thread() }
     }
     jobs.wait(o.job)
-    pipeline = o.pipeline
-    info_free(o.info)
+    o.job = DONE
+    graphics_free(o.info)
+    o.info = null
     if o.vertex != null { vk.vkDestroyShaderModule(o.device, o.vertex, null) }
     if o.fragment != null { vk.vkDestroyShaderModule(o.device, o.fragment, null) }
-    free(o as ptr)
-    return pipeline
+    o.vertex = null
+    o.fragment = null
+}
+
+// --- the orders used --------------------------------------------------------------------------------------------
+
+// The VkPipeline of `pipeline`, waited for if it is still being made. Null
+// for none, and for one the device refused.
+handle(pipeline: ptr) -> ptr {
+    if pipeline == null { return null }
+    o = pipeline as *Order
+    if o.alone { alone_taken(o) }
+    while o.job != DONE {
+        look()
+        if o.job != DONE { native.yield_thread() }
+    }
+    return o.pipeline
+}
+
+// `pipeline` bound for the draws that follow.
+bind(commands: ptr, pipeline: ptr) {
+    vk.vkCmdBindPipeline(commands, vk.PIPELINE_BIND_POINT_GRAPHICS, handle(pipeline))
+}
+
+// `pipeline` destroyed, the device done with it; nothing for null.
+free_pipeline(pipeline: ptr) {
+    if pipeline == null { return }
+    own = handle(pipeline)
+    if own != null { vk.vkDestroyPipeline((pipeline as *Order).device, own, null) }
+    free(pipeline)
+}
+
+// A shader module the caller has built what it wants from: destroyed now,
+// or when the pipelines being made are. Nothing for null.
+free_shader(shader: @keep ptr) {
+    if shader == null { return }
+    if g_out == 0 {
+        vk.vkDestroyShaderModule(vkdevice.device(), shader, null)
+        return
+    }
+    if g_shader_count == g_shader_room { g_shaders, g_shader_room = grown(g_shaders, g_shader_room) }
+    (g_shaders as ptr[])[0..g_shader_room][g_shader_count] = shader
+    g_shader_count = g_shader_count + 1
+}
+
+fn shaders_gone() {
+    if g_shader_count == 0 { return }
+    held = (g_shaders as ptr[])[0..g_shader_room]
+    i = 0
+    while i < g_shader_count {
+        vk.vkDestroyShaderModule(vkdevice.device(), held[i], null)
+        i = i + 1
+    }
+    g_shader_count = 0
+}
+
+// A list of pointers twice as long, and its length.
+fn grown(list: ptr, room: int) -> (ptr, int) {
+    more = room * 2
+    if more < 128 { more = 128 }
+    longer = calloc(more, 8)
+    if list != null {
+        memcpy(longer, list, (room * 8) as long)
+        free(list)
+    }
+    return longer, more
 }
 
 // --- a create info of its own -----------------------------------------------------------------------------------
@@ -109,9 +426,11 @@ fn stage_at(stages: @keep const ptr, k: int) -> *VkPipelineShaderStageCreateInfo
     return (stages + k * sizeof(VkPipelineShaderStageCreateInfo)) as *VkPipelineShaderStageCreateInfo
 }
 
-// A stage keeps the name it is given, a constant's text; its specialization
-// constants are copied. A screen pass has no depth state.
-fn info_copy(from: ptr) -> ptr {
+// The stages keep the names and the modules they are given: a name is a
+// constant's text, and a module outlives the order (free_shader) or is its
+// own. Their specialization constants are copied. A screen pass has no depth
+// state.
+fn graphics_copy(from: ptr) -> ptr {
     info = copied(from, 1, sizeof(VkGraphicsPipelineCreateInfo)) as *VkGraphicsPipelineCreateInfo
     info.pStages = copied(info.pStages, info.stageCount as int, sizeof(VkPipelineShaderStageCreateInfo))
     for k in 0..info.stageCount as int {
@@ -142,7 +461,7 @@ fn info_copy(from: ptr) -> ptr {
     return info as ptr
 }
 
-fn info_free(from: ptr) {
+fn graphics_free(from: ptr) {
     info = from as *VkGraphicsPipelineCreateInfo
     for k in 0..info.stageCount as int {
         stage = stage_at(info.pStages, k)

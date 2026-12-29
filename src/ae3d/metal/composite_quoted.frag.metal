@@ -50,6 +50,12 @@ struct HazePoint {
     float w;
 };
 
+struct GradeTaps {
+    float3 low;
+    float3 high;
+    float share;
+};
+
 struct ae_composite_in {
     float4 ae_frag_coord [[position]];
     float2 uv [[user(locn0)]];
@@ -97,6 +103,22 @@ static float3 ae3d_shaders_composite_aces(float3 x) {
 
 static float ae3d_shaders_composite_srgb_encode(float c) {
     return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+}
+
+static GradeTaps ae3d_shaders_composite_grade_taps(float3 colour, float steps) {
+    float3 p = colour * (steps - 1.0);
+    float3 cell = min(floor(p), float3(steps - 2.0));
+    float3 f = p - cell;
+    float most = max(f.x, max(f.y, f.z));
+    float least = min(f.x, min(f.y, f.z));
+    float middle = f.x + f.y + f.z - most - least;
+    float3 over = float3(step(f.y, f.x), step(f.z, f.y), step(f.x, f.z));
+    float3 under = float3(1.0 - over.z, 1.0 - over.x, 1.0 - over.y);
+    float3 second = min(over, under);
+    float3 third = max(over, under);
+    float3 low = cell + second * ((most - middle) / max(1.0 - middle, 1e-6));
+    float3 high = cell + third + (float3(1.0) - third) * (least / max(middle, 1e-6));
+    return GradeTaps{(low + float3(0.5)) / steps, (high + float3(0.5)) / steps, middle};
 }
 
 fragment ae_composite_frag_out ae_composite_fragment(
@@ -184,9 +206,11 @@ fragment ae_composite_frag_out ae_composite_fragment(
     float3 shown = tone_mapper == 1 ? ae3d_shaders_composite_pbr_neutral(exposed) : ae3d_shaders_composite_aces(exposed);
     shown = float3(ae3d_shaders_composite_srgb_encode(shown.x), ae3d_shaders_composite_srgb_encode(shown.y), ae3d_shaders_composite_srgb_encode(shown.z));
     if (grade_on != 0) {
-        float3 graded = grade_a.sample(ae_smp_grade_a, (shown * ((grade_steps.x - 1.0) / grade_steps.x) + float3(0.5 / grade_steps.x))).rgb;
+        GradeTaps in_a = ae3d_shaders_composite_grade_taps(shown, grade_steps.x);
+        float3 graded = mix(grade_a.sample(ae_smp_grade_a, in_a.low).rgb, grade_a.sample(ae_smp_grade_a, in_a.high).rgb, in_a.share);
         if (grade_mix > 0.0) {
-            float3 toward = grade_b.sample(ae_smp_grade_b, (shown * ((grade_steps.y - 1.0) / grade_steps.y) + float3(0.5 / grade_steps.y))).rgb;
+            GradeTaps in_b = ae3d_shaders_composite_grade_taps(shown, grade_steps.y);
+            float3 toward = mix(grade_b.sample(ae_smp_grade_b, in_b.low).rgb, grade_b.sample(ae_smp_grade_b, in_b.high).rgb, in_b.share);
             graded = mix(graded, toward, grade_mix);
         }
         shown = graded;

@@ -222,9 +222,24 @@ Streamline's runtime (`sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll`,
 [rendering.md](rendering.md#the-denoiser)) wants `sl.dlss_d.dll` and
 `nvngx_dlssd.dll` there as well; without them DLSS runs and the denoiser is
 refused in words. Low latency (`engine.set_low_latency`) wants `sl.reflex.dll`,
-`sl.pcl.dll` and `NvLowLatencyVk.dll`. Each of the two is loaded for a program
-that asks for it before `engine.run` and for no other. An `ae3d_dlss.dll` of an
-older engine is refused the same way: build it again.
+`sl.pcl.dll` and `NvLowLatencyVk.dll`, and frame generation
+(`engine.set_frame_generation`) those with `sl.dlss_g.dll` and
+`nvngx_dlssg.dll`. Each of the three is loaded for a program that asks for it
+before `engine.run` and for no other.
+
+A game whose menu switches one of them on later names it before the start:
+
+```
+engine.prepare(e, engine.PART_UPSCALER | engine.PART_DENOISER | engine.PART_LOW_LATENCY)
+```
+
+`PART_FRAME_GENERATION` is the fourth. Its part of the runtime is loaded and
+nothing is switched on; asked again, the parts add up. An upscaler and a denoiser
+want a frame without multisampling as well (`engine.set_msaa(e, 0)`). A program
+that asks for the runtime itself (`vulkan.request_dlss`) may name the parts
+before that or after: everything named by the time Vulkan starts is loaded with
+it. An `ae3d_dlss.dll` of an older engine is refused the same way: build it
+again.
 
 Run `tests/test_dlss.ae` with a Vulkan swapchain to check brightness in
 both display curves against their native references. The surface-less
@@ -349,6 +364,7 @@ to read them.
 | `AE3D_CLUSTERS=auto\|on\|off` | a big mesh drawn at the detail its distance needs, chosen on the device each frame ([rendering.md](rendering.md#the-cluster-cut)); `auto` wherever the device can |
 | `AE3D_DLSS=n` | DLSS at mode `n` (1 performance, 2 balanced, 3 quality, 4 ultra performance, 6 DLAA) |
 | `AE3D_LOW_LATENCY=n` | a frame held back until the card is nearly free, its input read then ([rendering.md](rendering.md#low-latency)): 1 on, 2 on and boost, 0 only timed |
+| `AE3D_FRAME_GENERATION=n` | `n` frames made between each two that are drawn ([rendering.md](rendering.md#frame-generation)); wants `AE3D_PRESENT=mailbox` or `immediate` |
 | `AE3D_DENOISE=1` | the device's denoiser for the rays, where it has one |
 | `AE3D_COLOURS=n` | the Vulkan device as one that draws into no more than `n` colours at once (Vulkan promises 4; the denoiser's guides need 6) |
 | `AE3D_GUIDE=n` | with the denoiser on, one of its guides in the frame's place (1 diffuse albedo, 2 specular, 3 facing, 4 the ray's distance) |

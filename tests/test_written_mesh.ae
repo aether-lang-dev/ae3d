@@ -1,0 +1,455 @@
+// A mesh whose vertices the program writes every frame, on Vulkan (#2018): a
+// sheet that waves over a floor. Each frame used to upload it as a new mesh:
+// its buffers and its structure for the rays made again, its indices sent
+// again, the ones before waiting to be freed. Now its vertices go over the
+// ones it has (ae3d.vkmesh, mesh_rewrite), and its structure is updated from
+// them, or built from nothing at its turn (ae3d.vkrays).
+//
+// Held here:
+//   - no frame past the second edit takes device memory, uploads a mesh or
+//     makes a staging chunk, and the mesh keeps its handle;
+//   - its structure is updated once a frame, and built once in seventeen;
+//   - what is drawn, shadow and all, is what a sheet made in that shape draws;
+//   - another model of the same bytes keeps its shape;
+//   - a vertex that is no number, which an update may not take in, a
+//     triangle more and other colours are each taken as they have to be;
+//   - a mesh made anew every frame keeps buffers with room (#2021), starts
+//     empty and empties, and draws what one made in its last shape draws;
+//   - two models on one mesh are drawn from one write a frame (#2024).
+// Headless; SKIP where there is no Vulkan driver. The rays' part where the
+// device traces.
+
+import std.mem
+import ae3d.core
+import ae3d.geometry
+import ae3d.loader
+import ae3d.rendering
+import ae3d.vulkan
+import ae3d.vkhost
+import ae3d.vkmesh
+import ae3d.vkrays
+
+extern exit(code: int)
+extern malloc(size: long) -> ptr
+extern free(p: ptr)
+extern memcpy(dst: ptr, src: ptr, n: long) -> ptr
+extern sin(x: float) -> float
+extern sqrt(x: float) -> float
+
+const WIDTH = 320
+const HEIGHT = 240
+const BYTES = 307200                 // WIDTH * HEIGHT * 4
+const SIDE = 33
+const SPACING = 4.0
+// Frames drawn, and the first of those counted: by then the sheet has been
+// edited twice, and each frame in flight has drawn it.
+const FRAMES = 48
+const SETTLED = 4
+
+var g_checks = 0
+var g_failures = 0
+
+check(name: string, ok: bool) {
+    g_checks = g_checks + 1
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        g_failures = g_failures + 1
+        println("  FAIL ${name}")
+    }
+}
+
+// The sheet as it hangs at step `k`: a wave that runs over it, the whole of
+// it carried along x, so its shadow travels.
+wave(m: *Model, k: int) {
+    x = 0
+    while x < SIDE {
+        z = 0
+        while z < SIDE {
+            along = (x as float) * SPACING
+            core.mesh_set_position(m.mesh, x * SIDE + z,
+                core.vec3(along + (k as float) * 0.5, 8.0 * sin(along * 0.08 + (k as float) * 0.3), (z as float) * SPACING))
+            z = z + 1
+        }
+        x = x + 1
+    }
+    core.mesh_recalculate_normals(m.mesh)
+}
+
+sheet(z: float) -> *Model {
+    m = loader.plane(SIDE, SPACING)
+    core.model_set_position(m, 0.0 - 64.0, 60.0, z)
+    core.model_matte(m, 0.8, 0.3, 0.2)
+    return m
+}
+
+lit_by(m: *Model) {
+    config = rendering.default_config()
+    config.advanced_shadows = true
+    config.shadow_intensity = 0.25
+    config.shadow_softness = 1.0
+    rendering.apply(m, config)
+}
+
+// The frame as it stands after three more of it, a copy.
+picture(backend: *Backend, cam: *Camera, light: *Light) -> ptr {
+    i = 0
+    while i < 3 {
+        core.backend_render(backend, cam, light)
+        i = i + 1
+    }
+    out = malloc(BYTES as long)
+    memcpy(out, core.backend_frame_pixels(backend), BYTES as long)
+    return out
+}
+
+// How many pixels differ.
+differ(a: ptr, b: ptr) -> int {
+    n = 0
+    i = 0
+    while i < BYTES {
+        if mem.get_byte(a, i) != mem.get_byte(b, i) || mem.get_byte(a, i + 1) != mem.get_byte(b, i + 1) ||
+           mem.get_byte(a, i + 2) != mem.get_byte(b, i + 2) { n = n + 1 }
+        i = i + 4
+    }
+    return n
+}
+
+written(backend: *Backend, cam: *Camera, light: *Light, rays: bool) {
+    label = "map"
+    if rays { label = "rays" }
+    println(" shadows by ${label}")
+    m = sheet(0.0 - 64.0)
+    lit_by(m)
+    core.backend_add_model(backend, m)
+    // Another of the same bytes, drawn from the same buffers, out of view.
+    twin = sheet(4000.0)
+    lit_by(twin)
+    core.backend_add_model(backend, twin)
+    check("two sheets of the same bytes share their buffers", m.vbo != 0 && m.vbo == twin.vbo)
+    shared = m.vbo
+
+    held = 0
+    allocations = 0
+    uploads = 0
+    chunks = 0
+    writes = 0
+    builds = 0
+    refits = 0
+    address = 0 as long
+    moved_handle = 0
+    k = 0
+    while k < FRAMES {
+        if k == SETTLED {
+            held = m.vbo
+            address = vkmesh.blas_address(m.vbo)
+            allocations = vkhost.allocations()
+            uploads = vkmesh.uploads()
+            chunks = vkmesh.chunks_made()
+            writes = vkmesh.writes()
+            builds = vkrays.mesh_builds()
+            refits = vkrays.mesh_refits()
+        }
+        wave(m, k)
+        core.backend_render(backend, cam, light)
+        if k >= SETTLED && m.vbo != held { moved_handle = moved_handle + 1 }
+        k = k + 1
+    }
+    counted = FRAMES - SETTLED
+    allocations = vkhost.allocations() - allocations
+    uploads = vkmesh.uploads() - uploads
+    chunks = vkmesh.chunks_made() - chunks
+    writes = vkmesh.writes() - writes
+    builds = vkrays.mesh_builds() - builds
+    refits = vkrays.mesh_refits() - refits
+    check("the device is asked for no memory in ${counted} frames (${allocations})", allocations == 0)
+    check("no mesh is uploaded (${uploads}) and no staging chunk made (${chunks})", uploads == 0 && chunks == 0)
+    check("the sheet is written over in each (${writes}) under one handle (${moved_handle} changes)", writes == counted && moved_handle == 0)
+    check("the other sheet keeps the buffers they shared", twin.vbo == shared && m.vbo != shared)
+    if vkrays.query() {
+        // One structure's turn comes every seventeenth change.
+        check("its structure is updated in place (${refits}) and built from nothing at its turn (${builds})",
+              builds + refits == counted && builds >= counted / 17 && builds <= counted / 17 + 1 &&
+              vkmesh.blas_address(m.vbo) == address && address != 0)
+    }
+    drawn = picture(backend, cam, light)
+    core.backend_remove_model(backend, m)
+
+    // The same shape, made so.
+    fresh = sheet(0.0 - 64.0)
+    lit_by(fresh)
+    wave(fresh, FRAMES - 1)
+    core.backend_add_model(backend, fresh)
+    uploaded = picture(backend, cam, light)
+    apart = differ(drawn, uploaded)
+    check("what is drawn is what a sheet made in that shape draws (${apart} pixels apart)", apart == 0)
+    // And not what it was made in: else the check above says nothing.
+    wave(fresh, 0)
+    first = picture(backend, cam, light)
+    check("which is not the shape it had at first (${differ(drawn, first)} pixels)", differ(drawn, first) > 1000)
+
+    // A vertex that is no number takes its triangles out of the structure:
+    // no update may, in or out (the specification's rule), so each is a
+    // build from nothing.
+    wave(fresh, 1)
+    core.backend_render(backend, cam, light)
+    builds = vkrays.mesh_builds()
+    writes = vkmesh.writes()
+    middle = SIDE * SIDE / 2
+    core.mesh_set_position(fresh.mesh, middle, core.vec3(sqrt(0.0 - 1.0), 0.0, 0.0))
+    core.backend_render(backend, cam, light)
+    hollow = vkrays.mesh_builds() - builds
+    wave(fresh, 2)
+    core.backend_render(backend, cam, light)
+    whole = vkrays.mesh_builds() - builds
+    check("written over with a vertex that is no number, and back", vkmesh.writes() - writes == 2)
+    if vkrays.query() { check("each builds its structure from nothing (${hollow}, ${whole})", hollow == 1 && whole == 2) }
+
+    // Another triangle, and another stream, are another mesh.
+    uploads = vkmesh.uploads()
+    core.mesh_push_triangle(fresh.mesh, 0, 1, 2)
+    wave(fresh, 3)
+    core.backend_render(backend, cam, light)
+    check("with a triangle more it is uploaded anew", vkmesh.uploads() - uploads == 1)
+    _set = core.mesh_set_color(fresh.mesh, 0, 1.0, 0.0, 0.0, 1.0)
+    wave(fresh, 4)
+    core.backend_render(backend, cam, light)
+    check("and with a vertex coloured", vkmesh.uploads() - uploads == 2 && vkmesh.skinned(fresh.vbo))
+    wave(fresh, 5)
+    core.backend_render(backend, cam, light)
+    check("whose vertices are written over from then on", vkmesh.uploads() - uploads == 2)
+
+    core.backend_remove_model(backend, fresh)
+    core.backend_remove_model(backend, twin)
+    i = 0
+    while i < 6 {
+        core.backend_render(backend, cam, light)
+        i = i + 1
+    }
+    check("nothing of them waits to go (${vkmesh.retired()})", vkmesh.retired() == 0)
+    free(drawn)
+    free(uploaded)
+    free(first)
+    core.model_free(m)
+    core.model_free(twin)
+    core.model_free(fresh)
+}
+
+// A sheet of 40,000 vertices, one of them moved a frame: 1.4 MB staged each
+// time, so a chunk is full after eleven frames, while the last of them may
+// not have run. The three that are kept go round.
+big_sheet(backend: *Backend, cam: *Camera, light: *Light) {
+    println(" a sheet of 40,000 vertices")
+    m = loader.plane(200, 1.0)
+    core.model_set_position(m, 0.0 - 100.0, 30.0, 0.0 - 100.0)
+    core.backend_add_model(backend, m)
+    allocations = 0
+    chunks = 0
+    k = 0
+    while k < 60 {
+        if k == SETTLED {
+            allocations = vkhost.allocations()
+            chunks = vkmesh.chunks_made()
+        }
+        core.mesh_set_position(m.mesh, k, core.vec3(0.0, k as float, 0.0))
+        core.backend_render(backend, cam, light)
+        k = k + 1
+    }
+    allocations = vkhost.allocations() - allocations
+    chunks = vkmesh.chunks_made() - chunks
+    check("${60 - SETTLED} frames of it stage 80 MB through two chunks more at most (${chunks}), and take no other memory (${allocations})",
+          chunks <= 2 && allocations == chunks)
+    core.backend_remove_model(backend, m)
+    core.model_free(m)
+}
+
+// A pool's surface made anew: `side` by `side` tiles over the floor, each its
+// own four corners.
+pool(m: *Model, side: int) {
+    geometry.mesh_clear(m.mesh)
+    n = 0
+    while n < side * side {
+        x = ((n % side) as float) * 6.0
+        z = ((n / side) as float) * 6.0
+        at = core.mesh_vertex_count(m.mesh)
+        k = 0
+        while k < 4 {
+            _i = core.mesh_push_vertex(m.mesh, core.vec3(x + 6.0 * ((k % 2) as float), sin(x * 0.2 + z * 0.1), z + 6.0 * ((k / 2) as float)),
+                                       0.0, 0.0, core.vec3(0.0, 1.0, 0.0))
+            k = k + 1
+        }
+        core.mesh_push_triangle(m.mesh, at, at + 2, at + 1)
+        core.mesh_push_triangle(m.mesh, at + 1, at + 2, at + 3)
+        n = n + 1
+    }
+}
+
+// The tiles a side at frame `k`: a pool that fills and drains, between none
+// and 24.
+tide(k: int) -> int {
+    step = k % 48
+    if step > 24 { step = 48 - step }
+    return step
+}
+
+// A mesh made anew in every frame, a liquid's (#2021): it keeps buffers with
+// room, and asks for more a handful of times in its life. It starts empty and
+// empties again, and is there again after both.
+liquid(backend: *Backend, cam: *Camera, light: *Light) {
+    println(" a pool made anew in every frame")
+    m = core.model_new()
+    core.model_set_position(m, 0.0 - 70.0, 40.0, 0.0 - 70.0)
+    core.model_matte(m, 0.2, 0.4, 0.9)
+    lit_by(m)
+    core.backend_add_model(backend, m)
+    uploads = vkmesh.uploads()
+    settled = 0
+    chunks = 0
+    full = 0
+    k = 1
+    while k <= 192 {
+        pool(m, tide(k))
+        core.backend_render(backend, cam, light)
+        // The most it will have has been seen.
+        if k == 25 {
+            settled = vkhost.allocations()
+            chunks = vkmesh.chunks_made()
+            full = vkmesh.uploads()
+        }
+        k = k + 1
+    }
+    // By the rule its room grows by: 4 vertices, 16, 36, then doubled as it
+    // passes them, to the 2,304 of 24 by 24 tiles.
+    check("filled and drained four times it is uploaded nine times in 192 frames (${vkmesh.uploads() - uploads})",
+          vkmesh.uploads() - uploads == 9 && vkmesh.uploads() == full)
+    // A staging chunk may still be made: what is sent goes on.
+    taken = vkhost.allocations() - settled - (vkmesh.chunks_made() - chunks)
+    check("and once it has been full it takes no memory (${taken})", taken == 0)
+    check("it is empty, and holds its place", tide(192) == 0 && m.vbo != 0 && vkmesh.index_count(m.vbo) == 0)
+    pool(m, 17)
+    drawn = picture(backend, cam, light)
+    core.backend_remove_model(backend, m)
+    fresh = core.model_new()
+    core.model_set_position(fresh, 0.0 - 70.0, 40.0, 0.0 - 70.0)
+    core.model_matte(fresh, 0.2, 0.4, 0.9)
+    lit_by(fresh)
+    pool(fresh, 17)
+    core.backend_add_model(backend, fresh)
+    uploaded = picture(backend, cam, light)
+    core.backend_remove_model(backend, fresh)
+    bare = picture(backend, cam, light)
+    apart = differ(drawn, uploaded)
+    check("filled again it draws what one made so draws (${apart} pixels apart)", apart == 0)
+    check("which is not nothing (${differ(drawn, bare)} pixels)", differ(drawn, bare) > 1000)
+    free(drawn)
+    free(uploaded)
+    free(bare)
+    core.model_free(m)
+    core.model_free(fresh)
+}
+
+// Two sheets that draw one mesh (#2024): one write a frame for both.
+shared_sheets(backend: *Backend, cam: *Camera, light: *Light) {
+    println(" two sheets on one mesh")
+    a = sheet(0.0 - 64.0)
+    b = sheet(0.0 - 20.0)
+    core.model_share_mesh(b, a)
+    core.model_set_position(b, 0.0 - 40.0, 90.0, 0.0 - 20.0)
+    core.backend_add_model(backend, a)
+    core.backend_add_model(backend, b)
+    writes = 0
+    uploads = 0
+    allocations = 0
+    apart = 0
+    k = 0
+    while k < 24 {
+        if k == SETTLED {
+            writes = vkmesh.writes()
+            uploads = vkmesh.uploads()
+            allocations = vkhost.allocations()
+        }
+        wave(a, k)
+        core.backend_render(backend, cam, light)
+        if a.vbo != b.vbo { apart = apart + 1 }
+        k = k + 1
+    }
+    check("one write a frame for both (${vkmesh.writes() - writes}), no upload (${vkmesh.uploads() - uploads}) and no memory",
+          vkmesh.writes() - writes == 24 - SETTLED && vkmesh.uploads() == uploads && vkhost.allocations() == allocations)
+    check("under one handle from the first edit on (${apart} frames under two)", apart == 0)
+    drawn = picture(backend, cam, light)
+    core.backend_remove_model(backend, a)
+    core.backend_remove_model(backend, b)
+    // The same, each its own mesh made in that shape. One has another UV,
+    // which nothing here reads: of the same bytes they would be merged into
+    // one instanced draw, which the two above are not.
+    c = sheet(0.0 - 64.0)
+    d = sheet(0.0 - 20.0)
+    core.model_set_position(d, 0.0 - 40.0, 90.0, 0.0 - 20.0)
+    wave(c, 23)
+    wave(d, 23)
+    core.mesh_set_uv(d.mesh, 0, 0.5, 0.5)
+    core.backend_add_model(backend, c)
+    core.backend_add_model(backend, d)
+    made = picture(backend, cam, light)
+    check("both are drawn in its shape (${differ(drawn, made)} pixels apart)", differ(drawn, made) == 0)
+    core.backend_remove_model(backend, c)
+    core.backend_remove_model(backend, d)
+    free(drawn)
+    free(made)
+    core.model_free(a)
+    core.model_free(b)
+    core.model_free(c)
+    core.model_free(d)
+}
+
+main() {
+    println("written_mesh: a mesh the program writes every frame, on Vulkan")
+    if !vulkan.available() {
+        println("written_mesh: SKIP no Vulkan driver (${vulkan.last_error()})")
+        return
+    }
+    renderer = vulkan.renderer_new()
+    backend = vulkan.backend(renderer)
+    if !core.backend_init(&backend, null, WIDTH, HEIGHT) {
+        println("written_mesh: SKIP Vulkan would not start (${vulkan.last_error()})")
+        vulkan.renderer_free(renderer)
+        return
+    }
+    core.backend_set_clear_color(&backend, 0.1, 0.1, 0.1)
+    floor = loader.plane(24, 16.0)
+    core.model_set_position(floor, 0.0 - 192.0, 0.0, 0.0 - 192.0)
+    core.model_matte(floor, 0.85, 0.85, 0.85)
+    lit_by(floor)
+    core.backend_add_model(&backend, floor)
+    cam = core.camera_new(WIDTH, HEIGHT)
+    core.camera_set_position(cam, core.vec3(0.0, 220.0, 120.0))
+    core.camera_look_at(cam, core.vec3(0.0, 0.0, 0.0))
+    light = core.light_sun(core.vec3(0.6, 1.0, 0.0))
+    light.intensity = 1.2
+    core.backend_set_shadows(&backend, true)
+
+    written(&backend, cam, light, false)
+    big_sheet(&backend, cam, light)
+    liquid(&backend, cam, light)
+    shared_sheets(&backend, cam, light)
+    if vulkan.renderer_ray_query(renderer) {
+        vulkan.renderer_set_ray_shadows(renderer, true)
+        written(&backend, cam, light, true)
+        liquid(&backend, cam, light)
+        shared_sheets(&backend, cam, light)
+    } else {
+        println("  the device does not trace rays: the map's part alone")
+    }
+
+    core.backend_cleanup(&backend)
+    core.model_free(floor)
+    core.light_free(light)
+    core.camera_free(cam)
+    vulkan.renderer_free(renderer)
+    if g_failures == 0 {
+        println("written_mesh: all checks passed (${g_checks})")
+    } else {
+        println("written_mesh: ${g_failures} of ${g_checks} checks FAILED")
+        exit(1)
+    }
+}
