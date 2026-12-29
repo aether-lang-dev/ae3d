@@ -1920,9 +1920,36 @@ else
                 # killed left no line saying how far it got.
                 line_buffered=""
                 command -v stdbuf >/dev/null 2>&1 && line_buffered="stdbuf -oL -eL"
-                timeout 900 $line_buffered ./build/drive_editor --backend "$driver_backend" \
+                # A drive takes 100 to 136 s on a runner. One still going after
+                # DRIVE_READ seconds is hung, and it may be the drive that is:
+                # three hung before their first line, where it only asks for
+                # trees, each with 3 s to answer (#2052). So its own threads
+                # are read before the backstop kills it.
+                DRIVE_READ=420
+                drive_threads="$(mktemp)"
+                ( sleep "$DRIVE_READ"
+                  command -v gdb >/dev/null 2>&1 || exit 0
+                  as_root=""
+                  sudo -n true 2>/dev/null && as_root="sudo -n"
+                  for drive_pid in $(pgrep -x drive_editor 2>/dev/null); do
+                      $as_root gdb -batch -nx -p "$drive_pid" -ex "thread apply all bt 30" >>"$drive_threads" 2>&1
+                  done ) >/dev/null 2>&1 &
+                drive_reader=$!
+                timeout 600 $line_buffered ./build/drive_editor --backend "$driver_backend" \
                         --port 8797 >"$driver_log" 2>&1
                 driver_status=$?
+                pkill -P "$drive_reader" 2>/dev/null
+                kill "$drive_reader" 2>/dev/null
+                wait "$drive_reader" 2>/dev/null
+                if [ -s "$drive_threads" ]; then
+                    echo "        --- the drive's own threads, ${DRIVE_READ} s in (gdb) ---"
+                    if grep -qE '^#' "$drive_threads"; then
+                        grep -E '^Thread|^#' "$drive_threads" | head -80 | sed 's/^/        /'
+                    else
+                        tail -12 "$drive_threads" | sed 's/^/        /'
+                    fi
+                fi
+                rm -f "$drive_threads"
                 # A drive the backstop stopped leaves its editor running, cut
                 # off from the driver that would have stopped it: where its
                 # threads are is the reason it stopped answering. Read with
