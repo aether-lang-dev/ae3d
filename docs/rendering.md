@@ -2220,10 +2220,19 @@ it is asked for.
 
 What is left: bright, thin things far off, a lamp's ring in a satin floor,
 keep some grain, for few rays meet them; and a silhouette seen at a grazing
-angle is beaded, where a pixel has few beside it that face its way (#2125).
+angle is beaded, where a pixel has few beside it that face its way (#2125). A
+wet road shows things by one lobe at its whole roughness, wider than the water
+over it has (#2133).
+
+![A thin post in a wet road, four times as bright: one ray a pixel, and filtered](images/glossy-post.webp)
+
+*A post 8 cm wide in a wet, uneven road, driven up to: cracks that change shape
+every frame with one ray a pixel (left), a soft streak filtered (right).*
 
 `tests/test_glossy_reflections.ae` holds the edge's width against the mean of
-256 frames of bare rays, a still frame's grain and a moving camera's.
+256 frames of bare rays, a still frame's grain and a moving camera's, and that
+post: what it does to a pixel of the road changes by 0.62 levels of 255 from a
+frame to the next, and by 2.56 with one ray down the middle.
 
 ### Low latency
 

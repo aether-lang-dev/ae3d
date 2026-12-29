@@ -15,6 +15,9 @@
   rays have 0.06 and 0.63 and the ray down the middle had one pixel at both. A
   still frame is 0.075 of the light off the rays' mean a pixel, one frame of
   rays 0.546; from a camera going by, 0.141 against 0.590.
+- A post 8 cm wide in a wet, uneven road, driven up to at 6 m/s: one ray a pixel
+  drew it as dark cracks of another shape in each frame, 2.56 levels of 255 a
+  pixel from a frame to the next. It is a soft streak now, and changes by 0.62.
 - `engine.glossy_reflections_drawn` says whether the frames are drawn with it
   yet, `engine.glossy_reflections_refused` why not. `docs/rendering.md` says
   what blended things, views and multisampling do.
