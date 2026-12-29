@@ -163,7 +163,7 @@ void ae3d_dlss_denoiser_release(void);
    docs/rendering.md, "Low latency". */
 
 /* Before ae3d_dlss_load: the parts wanted beside DLSS. */
-enum { AE3D_DLSS_WANT_LATENCY = 1 };
+enum { AE3D_DLSS_WANT_LATENCY = 1, AE3D_DLSS_WANT_DENOISER = 2 };
 void ae3d_dlss_want(int parts);
 
 /* Where in its frame a program is: sl::PCLMarker's own numbers. */
