@@ -15,7 +15,7 @@
 # The library from the last run, while nothing it is built from has changed:
 # kept under AE3D_AETHERC_CACHE (the workflow restores and saves that
 # directory with the compile cache), with a stamp that hashes every file
-# under src/ and deps/aephysics plus the native platform sources and DLSS
+# under src/, deps/aephysics and deps/ae2d plus the native platform sources and DLSS
 # stub used by ae build, path and content, the ae and aetherc it was
 # built by, and how. Built anew on every shard of every run, it was the
 # longest thing in a warm linux-3's build step: 361 s, where the 48 suites
@@ -28,6 +28,9 @@
 # instead (one copy of aephysics in the library, another in the suite), the
 # 17 suites that import aephysics compiled the whole engine again on every
 # runner: about 7 min each on a macOS leg (#1682).
+# deps/ae2d is compiled in, for ae3d.scene2d, and not exported: --package wants
+# <package>/<module>/module.ae and ae2d's modules are ae2d/<module>.ae. A suite
+# that imports ae2d.* itself is built from source (test_scene2d).
 # Its C compiled as four units at the same time (aether#4174): one compiler
 # over the one file kept one core, and was most of the build. Linux and macOS
 # only, where this library is built: MinGW's emulated thread-locals do not
@@ -43,7 +46,7 @@ engine_library_stamp() {
         if [ -n "${AETHER_CFLAGS_EXTRA:-}${AETHER_LDFLAGS_EXTRA:-}" ]; then
             printf '%s\n' "${AETHER_CFLAGS_EXTRA:-}" "${AETHER_LDFLAGS_EXTRA:-}"
         fi
-        find src deps/aephysics native/platform native/dlss/stub.c native/dlss/streamline.h \
+        find src deps/aephysics deps/ae2d native/platform native/dlss/stub.c native/dlss/streamline.h \
             -type f ! -path '*/.git/*' ! -name .git | LC_ALL=C sort |
             tr '\n' '\0' | xargs -0 $lib_sum
     } | $lib_sum | cut -d' ' -f1
