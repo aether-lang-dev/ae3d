@@ -213,6 +213,17 @@ The feature list in full, with the reasoning behind each. The [README](../README
   waterline. From underneath, the
   surface is the sky through the swell and the seabed is lit by a two-scale
   caustic web with a chromatic fringe.
+- **The sun's glint by the wind (#2117).** A calm lake throws the sun back as
+  a glint about as sharp as its disc. `water.simulation_set_wind(w, metres a
+  second)` adds the slopes of the ripples too small to be drawn, 0.00356 U -
+  0.005 by Cox and Munk's photographs of the sun's glitter (1954), and the
+  same light goes wider and dimmer: at 5 m/s the glint's top is a five
+  hundredth of a calm's and it sends up 0.95 of the light
+  (`tests/test_gpu_sea.ae`). `water.simulation_set_glitter(w, roughness)`
+  sets a calm's own roughness (0.07 by default, the least), and
+  `water.simulation_roughness(w)` says what the two come to. The lamps' paths
+  of light take the same. The drawn waves do not follow this wind: they are
+  the water's own settings. Both are saved in scene files.
 - **Water lit as the ground beside it is (#1190-#1194, Vulkan).** The sea's
   pixel shader reads the frame's camera and world sets as every lit surface
   does, with nothing copied: the sun's (or the moon's) cascades and the key
@@ -2673,16 +2684,30 @@ from it, each at its own place: beside a camera at speed they lie along the
 road, ahead of it they spread from the point it drives at, and one coming
 straight at the eye is a dot. The model's scale is how wide it is drawn: `x`
 far off, so that it does not break up there, and `y`, its own width, close to;
-between them 0.0025 of its distance, two pixels and a half of 1080 lines.
+between them two pixels and a third of a 1080 line picture, through whatever
+lens: 0.0025 of its distance at 60 degrees and 0.0002 at 5.
 
 ![Rain from inside a helmet at 113 km/h, the visor wet](images/rain-streaks.png)
 
 A longer streak is the same drop's light over more of the picture, so it is
-fainter. `rest` is the length the model's opacity was chosen at. Past it, half
-of the loss near the eye is taken by the opacity and half by how many are
-drawn; where a streak is under a pixel wide, which is where most of them are,
-all of it is taken by how many. The light is the same and the pixels covered,
-which are the cost, hardly grow with the speed.
+fainter (Garg and Nayar: a drop `w` wide that goes at `v` past a shutter open
+for `T` hides `w / (v T)` of what is behind it). `rest` is the length whose
+opacity is the model's; one `n` times as long has an nth of it, whether the
+shutter was open longer or the camera goes faster (#2123). So a longer shutter
+has longer, paler lines and a shorter one few clear strokes, with the same
+light in all. A streak goes down to 0.04 of the opacity, and to 0.1 where it is
+under a pixel wide, which is where most of them are; past that nobody would see
+it, so there are as many fewer, and the pixels covered, which are the cost, stop
+growing with the speed.
+
+**The lens.** With depth of field on (`engine.set_depth_of_field`), a streak
+before or behind the distance in focus is as wide as the disc a point there is
+spread over, and its light over as much more of the picture (#2123): through a
+long lens set on something far off, the drops a few metres before it are a faint
+veil and not white spikes. The passes of the depth of field cannot do it, since
+what blends is not in the depth they read. The disc is not held to `max_radius`,
+which is there for those passes' cost. A view has no depth of field, and its
+streaks are sharp; OpenGL's are too.
 
 Nothing is drawn nearer the eye than `nearest` metres: a streak is gone there
 and whole at twice it. For a place that is dry inside, a car's cabin, a tent
@@ -2702,6 +2727,7 @@ step is a cut, and gives no streak), and a view's from its own camera
 weather.set(w, weather.RAIN, 0.8)
 weather.set_shutter(w, 1.0 / 48.0)                    // a film camera's; 1/18 s is the default
 weather.set_nearest(w, 0.8)                           // metres; 0.5 is the default
+weather.set_opacity(w, 0.7)                           // paler at every length; 1 is the default
 weather.set_dry_box(w, 0, cabin_middle, turn, half)   // the cabin
 ```
 
@@ -2834,8 +2860,33 @@ way. One is not where one drop that was seen came down: the drops drawn stand fo
 90 m, and a splash for each would be two or three a second on a square metre. Of
 the drops that fall about one in thirteen has one (J. S. Marshall and W. Palmer,
 "The distribution of raindrops with size", 1948). None is drawn less than two
-pixels and a half of 1080 lines wide, and there are as many fewer. There are
+pixels and a third of 1080 lines wide, and there are as many fewer. There are
 none of snow or dust, and the wet ground is not changed by where they fall.
+
+No two next to each other are alike (#2101). Each has one of seven pictures,
+half of them mirrored: a whole crown, a leaning one, a low rim, a few thrown
+droplets, since on a wet rough road few drops make the crown of the photographs.
+Most are small and few large, as the drops are: half of them are under 0.57 of
+the size given. Where water stands, from a ground film of 0.7 up
+(`weather.give_ground`), a share of them are rings that open on it, lying flat.
+The model's flipbook is the sheet, its last frame the ring
+(`core.model_set_flipbook`).
+
+`core.model_set_splashes_past(m, eye, shutter, rings)` is the camera's own way,
+as for the streaks: each is drawn out by as far as the ground goes past while the
+shutter is open and is as much fainter. A camera that stands sees crowns, one
+that walks sees them smeared, and one at 100 km/h and more sees next to none, view
+by view. The weather does it by itself.
+
+```aether
+weather.set_splash_look(w, 0.05, 0.03, 0.4)   // a large one's width and height, metres, and its opacity
+core.model_set_soaks(lawn, true)              // grass, sand, gravel: no splash on it
+```
+
+`model_set_soaks` says that a model takes the water in. It keeps the rain off
+what is under it as before; there are splashes only where something else is the
+first thing under the sky. While a scene has any such model the splashes have a
+second tile of the map, its texels the first's, drawn without them.
 
 `engine.shelter_stats(e)` counts the tiles, how often one was placed, its still
 layer drawn and copied, and what moves drawn over it. `tests/test_shelter.ae`
