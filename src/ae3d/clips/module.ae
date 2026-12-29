@@ -31,7 +31,7 @@ import ae3d.pose
 exports (
     Take, CONTACT_UP, SLIP_SPEED,
     from_scene, from_frames, take_free, name, frames, rate, duration, looping, set_looping, mirror, seal_loop, straighten,
-    loop_cut, crop, span, travel_length, distance_at, speed_at, time_at_distance, time_at_distance_left, moving_at, still_at, calmest, braking, braking_speed, stop_steps, stop_path,
+    loop_cut, crop, span, place_loop, stand_first, soles_over, raise, travel_length, distance_at, speed_at, time_at_distance, time_at_distance_left, moving_at, still_at, calmest, braking, braking_speed, stop_steps, stop_path,
     add_event, event_count, event_time, event_name, event_found, FOOT_LEFT, FOOT_RIGHT,
     frame, sample, sample_frame, extract_root, root_under_pelvis, root_joint, travel, velocity, root_delta, has_root_motion,
     stance_share, time_at_phase_laid, laid_rate, lays,
@@ -1676,6 +1676,182 @@ span(t: *Take, rig: *Rig, from_s: float, to_s: float, title: string, loop: bool)
     string.free(out.name)
     out.name = string.copy(title)
     return out
+}
+
+// Seconds `from_s` to `to_s` of `t` (either under 0 for its end there) as a loop
+// played in one place, a take of its own named `title`: a posture held or a
+// job done where one stands, cut from a capture (#2111). A person holding a
+// posture is never twice in the same pose, so the last `blend_s` seconds of
+// the span go over into its first `blend_s`, eased in and out: the loop
+// begins `blend_s` into the span, is that much shorter than it, and goes
+// through its seam at the pace it has there. (Played back and forth instead,
+// a breath goes in backward and a hand puts down what it was picking up.)
+// At most half of the span is blended. Nothing of it is root motion: what
+// it travels is its body's sway over its feet, about where it stands first.
+place_loop(t: *Take, rig: *Rig, from_s: float, to_s: float, blend_s: float, title: string) -> *Take {
+    cut = span(t, rig, from_s, to_s, title, false)
+    if cut == null { return null }
+    root_into_pose(cut)
+    stand_first(cut, rig)
+    m = (blend_s * cut.rate + 0.5) as int
+    if m > (cut.frames - 1) / 2 { m = (cut.frames - 1) / 2 }
+    if m < 1 {
+        cut.looping = true
+        _sealed = seal_loop(cut, rig)
+        find_contacts(cut, rig)
+        cut.speed = 0.0
+        return cut
+    }
+    n = cut.frames - m
+    out = blank_take(rig, title, n, cut.rate)
+    out.looping = true
+    like = blank_take(rig, title, n, cut.rate)
+    from_c = (cut.contacts as float[])[0..cut.frames * 2]
+    from_f = (cut.flat as float[])[0..cut.frames * 2]
+    f = 0
+    while f < n {
+        at = m + f
+        // Frames past the last whole one, of m: at m it is the loop's first.
+        over = f - (n - 1 - m)
+        if over <= 0 {
+            pose.copy(rig, frame(cut, at), frame(out, f))
+        } else {
+            u = (over as float) / (m as float)
+            w = u * u * u * (u * (6.0 * u - 15.0) + 10.0)
+            pose.blend(rig, frame(cut, at), frame(cut, over), w, frame(out, f))
+        }
+        side = 0
+        while side < 2 {
+            down = from_c[at * 2 + side]
+            flat = from_f[at * 2 + side]
+            // Down through the seam only where it is in both.
+            if over > 0 {
+                if from_c[over * 2 + side] < down { down = from_c[over * 2 + side] }
+                if from_f[over * 2 + side] < flat { flat = from_f[over * 2 + side] }
+            }
+            (like.contacts as float[])[0..n * 2][f * 2 + side] = down
+            (like.flat as float[])[0..n * 2][f * 2 + side] = flat
+            side = side + 1
+        }
+        f = f + 1
+    }
+    contacts_like(out, rig, like)
+    out.speed = 0.0
+    take_free(like)
+    i = 0
+    while i < list.size(cut.events) {
+        ev = list.get_raw(cut.events, i) as *Event
+        at_s = ev.at - (m as float) / cut.rate
+        if !ev.found && at_s >= 0.0 { insert_event(out, at_s, ev.name, false) }
+        i = i + 1
+    }
+    take_free(cut)
+    return out
+}
+
+// A take's root motion given back to its pose, and none left.
+root_into_pose(t: *Take) {
+    if t.root < 0 { return }
+    m = (t.motion as float[])[0..t.frames * 4]
+    f = 0
+    while f < t.frames {
+        row_at = f * 4
+        row = m[row_at..row_at + 4]
+        p = frame(t, f)
+        turn = core.quat_rotate(row[2], t.up)
+        pose.set_translation(p, t.root, core.v3_add(pose.translation(p, t.root), core.vec3(row[0], 0.0, row[1])))
+        pose.set_rotation(p, t.root, core.quat_normalize(core.quat_mul(turn, pose.rotation(p, t.root))))
+        row[0] = 0.0
+        row[1] = 0.0
+        row[2] = 0.0
+        row[3] = 0.0
+        f = f + 1
+    }
+    t.root = 0 - 1
+    t.under_pelvis = false
+}
+
+// A take whose root motion is not taken out moved and turned as one, so that
+// in its first frame its root (its pelvis, on a rig without one) stands over
+// the ground where it does at rest, facing the way it does. extract_root does
+// so for a take that travels; one that stays within MOVES it leaves where the
+// actor stood in the capture's volume, metres from the figure's object.
+stand_first(t: *Take, rig: *Rig) {
+    if t == null || t.root >= 0 || t.frames < 1 { return }
+    joint = pose.human(rig, pose.ROOT)
+    if joint < 0 { joint = pose.human(rig, pose.PELVIS) }
+    if joint < 0 { return }
+    up = up_of(rig)
+    first = pose.translation(frame(t, 0), joint)
+    rest_t = pose.translation(pose.rest(rig), joint)
+    facing0 = twist_about(core.quat_mul(pose.rotation(frame(t, 0), joint), core.quat_conjugate(pose.rotation(pose.rest(rig), joint))), up)
+    back = core.quat_rotate(0.0 - facing0, up)
+    // Over the ground alone: its height is the take's.
+    held = core.v3_sub(rest_t, core.v3_mul(up, core.v3_dot(rest_t, up)))
+    from = core.v3_sub(first, core.v3_mul(up, core.v3_dot(first, up)))
+    f = 0
+    while f < t.frames {
+        p = frame(t, f)
+        pose.set_translation(p, joint, core.v3_add(held, core.quat_apply(back, core.v3_sub(pose.translation(p, joint), from))))
+        pose.set_rotation(p, joint, core.quat_normalize(core.quat_mul(back, pose.rotation(p, joint))))
+        f = f + 1
+    }
+}
+
+// How far over the ground take `t` stands, metres: its lower sole, an ankle's
+// or a ball's height over the one it has at rest, in the middle one of its
+// frames. A capture's floor is where its volume was set up to have it.
+soles_over(t: *Take, rig: *Rig) -> float {
+    joints = [pose.human(rig, pose.FOOT_L), pose.human(rig, pose.FOOT_R), pose.human(rig, pose.BALL_L), pose.human(rig, pose.BALL_R)]
+    rests = [0.0, 0.0, 0.0, 0.0]
+    w = pose.new(rig)
+    pose.rest_world(rig, w)
+    k = 0
+    while k < 4 {
+        if joints[k] >= 0 { rests[k] = ground_point(rig, pose.translation(w, joints[k])).y }
+        k = k + 1
+    }
+    lows = (calloc(t.frames + 1, 8) as float[])[0..t.frames + 1]
+    n = 0
+    f = 0
+    while f < t.frames {
+        pose.world(rig, frame(t, f), w)
+        low = 1000000.0
+        k = 0
+        while k < 4 {
+            if joints[k] >= 0 {
+                y = ground_point(rig, pose.translation(w, joints[k])).y - rests[k]
+                if y < low { low = y }
+            }
+            k = k + 1
+        }
+        if low < 1000000.0 {
+            lows[n] = low
+            n = n + 1
+        }
+        f = f + 1
+    }
+    over = 0.0
+    if n > 0 { over = median_of(lows, n) }
+    free(lows as ptr)
+    pose.release(w)
+    return over
+}
+
+// Every frame of a take raised by `by` metres (down, under 0): the joints
+// with no parent, along the rig's up.
+raise(t: *Take, rig: *Rig, by: float) {
+    lift = core.v3_mul(up_of(rig), by)
+    f = 0
+    while f < t.frames {
+        p = frame(t, f)
+        j = 0
+        while j < t.count {
+            if pose.parent(rig, j) < 0 { pose.set_translation(p, j, core.v3_add(pose.translation(p, j), lift)) }
+            j = j + 1
+        }
+        f = f + 1
+    }
 }
 
 // As crop, a loop sealed unless a joint's ends are more than `most` radians
