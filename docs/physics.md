@@ -1078,13 +1078,35 @@ The caller supplies the meshes and the order in which seams are loaded.
   `tests/test_breakoff.ae`'s 150 kg engine on four 40 kN mounts, the car
   into a wall with 0.6 m of crush at 400 kN then rigid, lets go at 200
   km/h and holds at 40.
+- **A stiff joint** (#1404): `breakoff.bolt(p, local, axis, pull, shear)` is
+  a bolt with its axis (from what holds the part into the part) and its two
+  strengths, in newtons: along it and across it. The bolts of a part are one
+  group. A contact loads them by what keeps the part going as the body goes:
+  its mass, its turning and that of everything mounted on it, less the
+  contact's own push where the contact is on the part itself. The group takes
+  the force evenly and its moment by each bolt's arm. So a long part whose body
+  is stopped side on is broken off by bending: the bolts on one side are
+  pulled, those on the other pressed, and pressed they take nothing. Pull and
+  shear go together by an ellipse. A bolt past what it takes lets go and the
+  rest are asked again, so a joint tears open from one side and two bolts
+  left are a hinge. `mount_used(p, i)` is the most a bolt has been asked for,
+  1 at its strength.
+
+  ```aether
+  axis = core.vec3(-1.0, 0.0, 0.0)                    // from the tub back into the engine
+  breakoff.bolt(motor, core.vec3(0.3, 0.15, 0.15), axis, 90000.0, 60000.0)
+  ```
+
+  Use `mount` for a panel or a wing on clips, whose bolt beside a blow takes
+  the most of it, and `bolt` for an engine, a gearbox, a boom, a mast.
 - **Parts on parts** (#1404): `part_on(b, o, mass, holder)` mounts a part
   on another (its model a child of the holder's): a rear wing on the
   gearbox, a gearbox on the engine. Rigid with the body while its holder
   is; when the holder hangs it goes with it, a rigid part of the holder's
   own body (a breakoff of the holder's, heard by the same listeners), so
   the car loses both masses and the holder's body weighs both, and a blow
-  on the wing later tears it off the flying gearbox.
+  on the wing later tears it off the flying gearbox. The holder's mounts
+  hold the mass of all that is mounted on it.
 - **One box in the broad phase** (#1532): the body is put in an aephysics
   aggregate (PhysX's `PxAggregate`) as it attaches, with its hanging parts'
   bodies. The broad phase tests the box round all their shapes against the
