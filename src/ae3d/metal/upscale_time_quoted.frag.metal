@@ -8,7 +8,6 @@ struct ae_Params {
     float2 frame_size;
     float exposure;
     char ae_pad0[4];
-    float4 trial;
     float2 depth_w;
     char ae_pad1[8];
     float4x4 last_from_now;
@@ -16,16 +15,15 @@ struct ae_Params {
     float usual;
     char ae_pad2[8];
 };
-static_assert(sizeof(ae_Params) == 144, "ae_Params: std140");
+static_assert(sizeof(ae_Params) == 128, "ae_Params: std140");
 static_assert(__builtin_offsetof(ae_Params, nudge) == 0, "ae_Params.nudge: std140");
 static_assert(__builtin_offsetof(ae_Params, scene_size) == 8, "ae_Params.scene_size: std140");
 static_assert(__builtin_offsetof(ae_Params, frame_size) == 16, "ae_Params.frame_size: std140");
 static_assert(__builtin_offsetof(ae_Params, exposure) == 24, "ae_Params.exposure: std140");
-static_assert(__builtin_offsetof(ae_Params, trial) == 32, "ae_Params.trial: std140");
-static_assert(__builtin_offsetof(ae_Params, depth_w) == 48, "ae_Params.depth_w: std140");
-static_assert(__builtin_offsetof(ae_Params, last_from_now) == 64, "ae_Params.last_from_now: std140");
-static_assert(__builtin_offsetof(ae_Params, fresh) == 128, "ae_Params.fresh: std140");
-static_assert(__builtin_offsetof(ae_Params, usual) == 132, "ae_Params.usual: std140");
+static_assert(__builtin_offsetof(ae_Params, depth_w) == 32, "ae_Params.depth_w: std140");
+static_assert(__builtin_offsetof(ae_Params, last_from_now) == 48, "ae_Params.last_from_now: std140");
+static_assert(__builtin_offsetof(ae_Params, fresh) == 112, "ae_Params.fresh: std140");
+static_assert(__builtin_offsetof(ae_Params, usual) == 116, "ae_Params.usual: std140");
 
 struct ae_upscale_time_in {
     float2 uv [[user(locn0)]];
@@ -110,6 +108,14 @@ static float3 ae3d_shaders_upscaletime_read_state(float kept) {
     return float3(base * (1.0 + (rung + 0.5) / 32.0), bits - rung * 32.0, own);
 }
 
+static float ae3d_shaders_upscaletime_frames_kept(float2 at) {
+    float2 t = at + float2(0.5, 0.5);
+    t = t - floor(t);
+    float x = 4.0 * t.x * (1.0 - t.x);
+    float y = 4.0 * t.y * (1.0 - t.y);
+    return 1.0 / max(x * x + y * y, 1.0 / 31.0);
+}
+
 static float3 ae3d_shaders_upscaletime_cubic_read(texture2d<float> history, sampler ae_smp_history, float2 at, float2 size) {
     float2 t1 = floor(at - float2(0.5, 0.5)) + float2(0.5, 0.5);
     float2 f = at - t1;
@@ -155,7 +161,6 @@ fragment ae_upscale_time_frag_out ae_upscale_time_fragment(
     constant float2& scene_size = ae_params.scene_size;
     constant float2& frame_size = ae_params.frame_size;
     constant float& exposure = ae_params.exposure;
-    constant float4& trial = ae_params.trial;
     constant float2& depth_w = ae_params.depth_w;
     constant float4x4& last_from_now = ae_params.last_from_now;
     constant float& fresh = ae_params.fresh;
@@ -187,7 +192,7 @@ fragment ae_upscale_time_frag_out ae_upscale_time_fragment(
             low = min(low, c);
             high = max(high, c);
             float span = length(off * scale);
-            float near = exp((0.0 - trial.x) * span * span);
+            float near = exp(-3.0 * span * span);
             sum = sum + c * near;
             knows = knows + near;
             float d = depth.read(uint2(int2(texel)), 0).x;
@@ -231,7 +236,7 @@ fragment ae_upscale_time_frag_out ae_upscale_time_fragment(
             }
         }
     }
-    float frames = old.y * (1.0 - nearer * clamp(parted, 0.0, 1.0));
+    float frames = min(old.y * (1.0 - nearer * clamp(parted, 0.0, 1.0)), ae3d_shaders_upscaletime_frames_kept(before * frame_size));
     float3 past = ae3d_shaders_taa_to_ycocg(ae3d_shaders_taa_fold(ae3d_shaders_upscaletime_cubic_read(history, ae_smp_history, before * frame_size, frame_size), exposure));
     float3 held = ae3d_shaders_taa_clip_toward(past, low, high);
     float state = ae3d_shaders_upscaletime_keep_state(z, min(floor(frames + 1.5), 31.0), own);
@@ -250,12 +255,7 @@ fragment ae_upscale_time_frag_out ae_upscale_time_fragment(
         }
     }
     now = mix(now, sum * (1.0 / knows), clamp(frames, 0.0, 1.0));
-    float2 between = before * frame_size + float2(0.5, 0.5);
-    between = between - floor(between);
-    float worn_x = 4.0 * between.x * (1.0 - between.x);
-    float worn_y = 4.0 * between.y * (1.0 - between.y);
-    frames = min(frames, 1.0 / max(trial.y * (worn_x * worn_x + worn_y * worn_y), 0.001));
-    float weight = knows / (knows + frames * usual * 2.0 / trial.x);
+    float weight = knows / (knows + frames * usual);
     ae_out.FragColor = float4(max(ae3d_shaders_taa_unfold(ae3d_shaders_taa_from_ycocg(mix(held, now, weight)), exposure), float3(0.0, 0.0, 0.0)), state);
     return ae_out;
 }

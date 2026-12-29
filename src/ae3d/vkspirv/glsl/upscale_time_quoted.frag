@@ -6,7 +6,6 @@ layout(std140, set = 0, binding = 0) uniform Params {
     vec2 scene_size;
     vec2 frame_size;
     float exposure;
-    vec4 trial;
     vec2 depth_w;
     mat4 last_from_now;
     float fresh;
@@ -92,6 +91,14 @@ vec3 ae3d_shaders_upscaletime_read_state(float kept) {
     return vec3(base * (1.0 + (rung + 0.5) / 32.0), bits - rung * 32.0, own);
 }
 
+float ae3d_shaders_upscaletime_frames_kept(vec2 at) {
+    vec2 t = at + vec2(0.5, 0.5);
+    t = t - floor(t);
+    float x = 4.0 * t.x * (1.0 - t.x);
+    float y = 4.0 * t.y * (1.0 - t.y);
+    return 1.0 / max(x * x + y * y, 1.0 / 31.0);
+}
+
 vec3 ae3d_shaders_upscaletime_cubic_read(sampler2D history, vec2 at, vec2 size) {
     vec2 t1 = floor(at - vec2(0.5, 0.5)) + vec2(0.5, 0.5);
     vec2 f = at - t1;
@@ -155,7 +162,7 @@ void main() {
             low = min(low, c);
             high = max(high, c);
             float span = length(off * scale);
-            float near = exp((0.0 - trial.x) * span * span);
+            float near = exp(-3.0 * span * span);
             sum = sum + c * near;
             knows = knows + near;
             float d = texelFetch(depth, ivec2(texel), 0).x;
@@ -199,7 +206,7 @@ void main() {
             }
         }
     }
-    float frames = old.y * (1.0 - nearer * clamp(parted, 0.0, 1.0));
+    float frames = min(old.y * (1.0 - nearer * clamp(parted, 0.0, 1.0)), ae3d_shaders_upscaletime_frames_kept(before * frame_size));
     vec3 past = ae3d_shaders_taa_to_ycocg(ae3d_shaders_taa_fold(ae3d_shaders_upscaletime_cubic_read(history, before * frame_size, frame_size), exposure));
     vec3 held = ae3d_shaders_taa_clip_toward(past, low, high);
     float state = ae3d_shaders_upscaletime_keep_state(z, min(floor(frames + 1.5), 31.0), own);
@@ -218,11 +225,6 @@ void main() {
         }
     }
     now = mix(now, sum * (1.0 / knows), clamp(frames, 0.0, 1.0));
-    vec2 between = before * frame_size + vec2(0.5, 0.5);
-    between = between - floor(between);
-    float worn_x = 4.0 * between.x * (1.0 - between.x);
-    float worn_y = 4.0 * between.y * (1.0 - between.y);
-    frames = min(frames, 1.0 / max(trial.y * (worn_x * worn_x + worn_y * worn_y), 0.001));
-    float weight = knows / (knows + frames * usual * 2.0 / trial.x);
+    float weight = knows / (knows + frames * usual);
     FragColor = vec4(max(ae3d_shaders_taa_unfold(ae3d_shaders_taa_from_ycocg(mix(held, now, weight)), exposure), vec3(0.0, 0.0, 0.0)), state);
 }

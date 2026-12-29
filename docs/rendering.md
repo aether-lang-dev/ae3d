@@ -1226,8 +1226,8 @@ stands before a far wall was looked for halfway between the two as the camera
 passed. In a frame whose vectors something reads (the temporal pass, the
 upscaler over time, DLSS, motion blur) a Vulkan frame's vectors are resolved
 by a pass of their own instead, each pixel's that of its nearest sample
-(`motion_resolve` in `ae3d.shaders.resolve`, #2078), as its depth is. OpenGL
-keeps the mean.
+(`motion_resolve` in `ae3d.shaders.resolve`, #2078), as its depth is: 0.1 ms
+more at 2560x1440 with four samples on an RTX 4070 Ti. OpenGL keeps the mean.
 
 ### Render scale
 
@@ -1339,7 +1339,7 @@ Each frame:
   at half, 18 at two thirds), and its textures are sampled one mip finer than
   the window's density.
 - **This frame's light at a pixel** is the nine texels about it, each weighed by
-  exp(-4 d^2) of its true distance d in pixels of the window, the nudge taken
+  exp(-3 d^2) of its true distance d in pixels of the window, the nudge taken
   out, and what it is worth is those weights added up. The frames together are
   so one mean of every texel that fell near the pixel, as sharp as the window's
   size allows, where a curve through the scene's own texels stays as wide as
@@ -1385,14 +1385,25 @@ that turns to it while it runs keeps the samples it has, with a softer picture.
 So what it does **not** know: a thin line that differs from the ground in light
 and not in depth (paint on a road) is held to the nine texels, and flickers more
 than DLSS leaves it; smoke, rain and glass write no motion vectors, and are held
-by the nine's range alone.
+by the nine's range alone. And in a pan by parts of a pixel it has few frames to
+go by: a row of straight edges between two strong lights is then drawn better by
+the spatial one, which turns its filter along them (0.065 from the full-size
+picture against 0.086, of white's root).
 
 It holds two window-size, scene-format targets while it draws, and a third for
 the sharpen (`rcas` above, skipped at a sharpness of 0). A program's own pass
 before the tone curve is handed the light with that state in its alpha when the
 sharpness is 0. By reading, a pixel of the window costs 9 reads of the light, 10
-of depth and motion and 6 of the history, 4 more where a thin thing is kept; the
-time is not measured yet (#2028).
+of depth and motion and 6 of the history, 4 more where a thin thing is kept. On an
+RTX 4070 Ti, 2560x1440 from 1280x720 in `examples/race_track`, the passes after
+the scene take 0.18 to 0.24 ms with its sharpen, where the spatial upscaler's
+two take 0.18 to 0.20 and the bilinear picture 0.01.
+
+A quarter of the window's pixels, standing still (above) and panning at 3.6 m/s
+(below): bilinear, the spatial upscaler, the one over time, and the picture of
+many samples it is held to:
+
+![Four pictures of a grid of cubes, still and panning](images/upscale-over-time.png)
 
 `tests/test_gpu_upscale_time` runs the pass on the CPU over pictures with known
 answers (a still disc, stripes finer than a texel, a wall that passes, ground
@@ -3709,6 +3720,13 @@ night. A highlight keeps its whole peak, a metal mirrors in its own colour, and
 the side away from a lamp is dark:
 
 ![Eight materials under the sun, against it and by a lamp, before and after](images/materials-one-rule.jpg)
+
+The same rule in `examples/nocturne` (above) and `examples/atrium` (below),
+before on the left and after on the right. Bronze and gold are as deep as their
+own colour, and a lamp's mirror image on a polished floor is as bright as the
+lamp makes it:
+
+![Two halls lit by lamps, before and after](images/lamps-one-rule.jpg)
 
 A program that simulates the water on its ground, because its grip goes by it,
 gives it to the weather:
