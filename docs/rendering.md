@@ -2333,13 +2333,20 @@ image tool, and cut the strip back out. On both renderers (#1118):
   grade to noon's. `b` 0 is `a` alone, and `a` 0 is no grade.
   `engine.free_grade` lets one go.
 
-The table is a 3D texture read trilinearly in the composite. The lookup
+The table is a 3D texture read by tetrahedra in the composite, the usual way
+to read a grade: each cell of the lattice is cut into six about its grey
+diagonal, and a colour is a mean of the four corners of its own sixth. A grey
+therefore meets only the two greys beside it. A trilinear read mixes in all
+eight corners, colours among them, and tinted the greys between a film
+table's points by up to 2 of 255 (#2047). The lookup
 happens on the colour the pixel shows: after exposure, tone mapping and sRGB
 encoding, and before the grain, FXAA, and the program's own after-tone-map
 pass. A grade authored on a screenshot therefore applies exactly as
-authored. Colour c is looked up at c·(n−1)/n + 0.5/n, so 0 and 1 land on the
-first and last texel centres, and the neutral table returns every colour
-within half an 8-bit step. The cost is one or two texture taps a pixel.
+authored. The lattice's points are the texels' centres, 0 and 1 the first and
+the last, and the neutral table returns every colour
+within half an 8-bit step. The cost is two texture taps a pixel for each
+table: two of the lines between the four corners are edges of the lattice,
+along which the texture's own filter is exact.
 `grade.lookup(table, colour)` is the same lookup on the CPU, for colouring a
 HUD to match or checking a table.
 
