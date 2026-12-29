@@ -1,0 +1,778 @@
+// ci: consumer-optimised -- its cost checks time the layer, which -O0 makes several times slower
+// A figure at work beside solids (#2127, ae3d.beside), on the UE5
+// mannequin. No window; the engine stepped by hand at 60 Hz.
+//
+// Three places a figure works at, each with its solid seen and unseen by the
+// layer, and once with no solid there at all:
+//
+//   - kneeling, both hands on the sides of a ring 0.65 m across that stands
+//     at a box's side, turning it a quarter turn;
+//   - standing bent over a box 0.9 m high, both hands 0.5 m in and down
+//     inside it;
+//   - the same box moved 0.2 m toward the figure at 0.3 m/s, the hands'
+//     marks with it.
+//
+// Held to, each step: no part of the flesh more than 5 mm in the solid, by
+// its capsules and by the drawn skin itself; each palm within 1 mm of its
+// mark once there, each ankle where it was; no joint turning faster than
+// 1.25 times what it does with no solid there. And a figure with nothing
+// near is posed as without the layer, to the bit; the state it carries goes
+// into the figure's and back; a body named or passed over is read or not;
+// and the cost, beside one box and beside one body of 101 hulls.
+// AE3D_BESIDE_TRACE=1 prints each step.
+
+import std.string
+import ae3d.core
+import ae3d.engine
+import ae3d.behaviour
+import ae3d.figure
+import ae3d.pose
+import ae3d.skin
+import ae3d.clips
+import ae3d.animator
+import ae3d.ikrig
+import ae3d.physics
+import ae3d.beside
+import aephysics.hull
+
+extern exit(code: int)
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern asin(x: float) -> float
+extern clock_ns() -> long
+
+const STEP = 0.016666666666666666
+const MANNEQUIN = "tests/fixtures/people/mannequin.glb"
+
+// What a part may be in a solid, metres, and a palm off its mark.
+const DEEP_MOST = 0.005
+const PALM_MOST = 0.001
+const FOOT_MOST = 0.001
+// How much faster a joint may turn than in the same scene with no solid.
+const FASTER_MOST = 1.25
+// Microseconds a figure at work beside a solid may cost over one that is not.
+const COST_MOST = 30.0
+
+const KNEELING = 0
+const BENT = 1
+const MOVED = 2
+const SCENES = 3
+
+// The solid: none, there but unseen by the layer (off), seen.
+const NONE = 0
+const UNSEEN = 1
+const SEEN = 2
+
+// Steps: as posed, the hands put on their marks, the work, held at its end.
+const STAND = 20
+const REACH = 60
+const WORK = 120
+const HOLD = 60
+
+const RING = 0.325
+const BOX_HIGH = 0.9
+const BOX_SPEED = 0.3
+const BOX_GOES = 0.2
+
+var g_checks = 0
+var g_failures = 0
+
+check(name: string, ok: bool) {
+    g_checks = g_checks + 1
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        g_failures = g_failures + 1
+        println("  FAIL ${name}")
+    }
+}
+
+mm(x: float) -> float { return core.floor_of(x * 10000.0 + 0.5) / 10.0 }
+
+scene_name(which: int) -> string {
+    if which == KNEELING { return "kneeling at a ring" }
+    if which == BENT { return "bent over a box" }
+    return "the box moved at it"
+}
+
+// --- the solids ---------------------------------------------------------------------------------
+
+// Boxes of one body, each its middle and its half size in the body's frame.
+struct Solid {
+    o: *GameObject
+    boxes: float[]
+    count: int
+}
+
+box_put(s: *Solid, middle: Vec3, half: Vec3) {
+    k = s.count * 6
+    s.boxes[k] = middle.x
+    s.boxes[k + 1] = middle.y
+    s.boxes[k + 2] = middle.z
+    s.boxes[k + 3] = half.x
+    s.boxes[k + 4] = half.y
+    s.boxes[k + 5] = half.z
+    s.count = s.count + 1
+}
+
+// The body of the boxes in `s`, a hull each.
+solid_made(e: *Engine, s: *Solid, at: Vec3) {
+    s.o = engine.object(e, "Solid", null)
+    behaviour.object_set_position(s.o, at)
+    _body = physics.rigidbody(s.o, physics.KINEMATIC)
+    k = 0
+    while k < s.count {
+        i = k * 6
+        h = hull.make_box_hull(s.boxes[i + 3], s.boxes[i + 4], s.boxes[i + 5])
+        _id = physics.placed_hull_collider(s.o, h, core.vec3(s.boxes[i], s.boxes[i + 1], s.boxes[i + 2]), core.quat_ident(), physics.material(0.6, 0.0))
+        hull.destroy_hull(h)
+        k = k + 1
+    }
+}
+
+// A closed box 2 m wide and 0.9 m high, its side at the body's own z 0.
+solid_block(s: *Solid) { box_put(s, core.vec3(0.0, BOX_HIGH * 0.5, 0.6), core.vec3(1.0, BOX_HIGH * 0.5, 0.6)) }
+
+// The same open at its top: its near wall 0.12 m thick, its floor 0.3 m
+// under its edge.
+solid_open(s: *Solid) {
+    box_put(s, core.vec3(0.0, BOX_HIGH * 0.5, 0.06), core.vec3(1.0, BOX_HIGH * 0.5, 0.06))
+    box_put(s, core.vec3(0.0, 0.3, 0.66), core.vec3(1.0, 0.3, 0.54))
+}
+
+// A closed box of 101 plates, 4.2 m by 0.9 by 1.8: its sides ten by three
+// plates each, its top ten by four, its floor one.
+solid_plates(s: *Solid) {
+    side = 0
+    while side < 2 {
+        i = 0
+        while i < 10 {
+            j = 0
+            while j < 3 {
+                box_put(s, core.vec3(0.0 - 1.89 + 0.42 * (i as float), 0.15 + 0.3 * (j as float), 0.025 + 1.75 * (side as float)), core.vec3(0.21, 0.15, 0.025))
+                j = j + 1
+            }
+            i = i + 1
+        }
+        side = side + 1
+    }
+    i = 0
+    while i < 10 {
+        j = 0
+        while j < 4 {
+            box_put(s, core.vec3(0.0 - 1.89 + 0.42 * (i as float), BOX_HIGH - 0.025, 0.225 + 0.45 * (j as float)), core.vec3(0.21, 0.025, 0.225))
+            j = j + 1
+        }
+        i = i + 1
+    }
+    box_put(s, core.vec3(0.0, 0.025, 0.9), core.vec3(2.1, 0.025, 0.9))
+}
+
+// How far point `p` of the world is in the solid, 0 out: read here by
+// itself, not by the physics.
+solid_depth(s: *Solid, p: Vec3) -> float {
+    d = core.v3_sub(p, behaviour.object_position(s.o))
+    worst = 0.0 - 1000.0
+    k = 0
+    while k < s.count {
+        i = k * 6
+        out = box_off(core.vec3(d.x - s.boxes[i], d.y - s.boxes[i + 1], d.z - s.boxes[i + 2]), core.vec3(s.boxes[i + 3], s.boxes[i + 4], s.boxes[i + 5]))
+        if 0.0 - out > worst { worst = 0.0 - out }
+        k = k + 1
+    }
+    return worst
+}
+
+// How far `p` is off a box of half size `h` about nothing, less than none in it.
+box_off(p: Vec3, h: Vec3) -> float {
+    q = core.vec3(core.abs_of(p.x) - h.x, core.abs_of(p.y) - h.y, core.abs_of(p.z) - h.z)
+    over = core.vec3(above(q.x), above(q.y), above(q.z))
+    within = q.x
+    if q.y > within { within = q.y }
+    if q.z > within { within = q.z }
+    if within > 0.0 { within = 0.0 }
+    return core.v3_len(over) + within
+}
+above(x: float) -> float {
+    if x > 0.0 { return x }
+    return 0.0
+}
+
+// --- the figure ---------------------------------------------------------------------------------
+
+struct Work {
+    e: *Engine
+    o: *GameObject
+    a: *Animator
+    r: *pose.Rig
+    h: *Hands
+    body: *Body
+    b: *Beside
+    solid: Solid
+    has_solid: bool
+    which: int
+    w: ptr
+    was: ptr                       // the last step's pose
+    known: bool
+    feet: float[]                  // where the ankles are asked to be, float[6]
+}
+
+placed(p: *Work, slot: int) -> Vec3 { return ikrig.to_ground(p.r, pose.translation(p.w, pose.human(p.r, slot))) }
+
+// The pose it works from: the standing take's first frame, or that kneeling
+// on both knees, thighs upright, toes tucked under.
+stance(a: *Animator, r: *pose.Rig, kneels: bool) -> *Take {
+    stand = animator.take(a, "Idle_No_Loop", false)
+    t = clips.from_frames(r, "Stance_Loop", 2, 30.0)
+    p = clips.frame(t, 0)
+    pose.copy(r, clips.frame(stand, 0), p)
+    if kneels {
+        w = pose.new(r)
+        pose.world(r, p, w)
+        pelvis = pose.human(r, pose.PELVIS)
+        hip = ikrig.to_ground(r, pose.translation(w, pose.human(r, pose.THIGH_L)))
+        knee = ikrig.to_ground(r, pose.translation(w, pose.human(r, pose.CALF_L)))
+        ankle = ikrig.to_ground(r, pose.translation(w, pose.human(r, pose.FOOT_L)))
+        thigh = core.v3_len(core.v3_sub(knee, hip))
+        shin = core.v3_len(core.v3_sub(ankle, knee))
+        // A knee's flesh is about 6 cm round; 0.98 of the thigh, short of straight.
+        down = hip.y - (0.06 + thigh * 0.98)
+        up = pose.parent(r, pelvis)
+        by = ikrig.dir_to_rig(r, core.vec3(0.0, 0.0 - down, 0.0))
+        if up >= 0 {
+            s = pose.scale(w, up)
+            by = core.quat_apply(core.quat_conjugate(pose.rotation(w, up)), by)
+            by = core.vec3(by.x / s.x, by.y / s.y, by.z / s.z)
+        }
+        pose.set_translation(p, pelvis, core.v3_add(pose.translation(p, pelvis), by))
+        pose.world(r, p, w)
+        side = 0
+        while side < 2 {
+            l = ikrig.leg_limb(r, side)
+            root = ikrig.to_ground(r, pose.translation(w, l.upper))
+            target = ikrig.to_rig(r, core.vec3(root.x, 0.14, root.z - shin * 0.95))
+            // The foot stood on its toes: pitched a quarter turn down.
+            axis = core.v3_normalize(ikrig.dir_to_rig(r, core.vec3(1.0, 0.0, 0.0)))
+            turn = core.quat_mul(core.quat_rotate(1.4, axis), pose.rotation(w, l.end))
+            _reached = ikrig.limb_solve(l, r, p, w, target, core.quat_normalize(turn))
+            pose.world(r, p, w)
+            ikrig.limb_free(l)
+            side = side + 1
+        }
+        pose.release(w)
+    }
+    pose.copy(r, p, clips.frame(t, 1))
+    clips.set_looping(t, true)
+    return t
+}
+
+// How far before the figure's origin the solid's side is.
+gap(which: int) -> float {
+    if which == KNEELING { return 0.5 }
+    return 0.32
+}
+
+work_up(which: int, solid: int) -> Work {
+    e = engine.new()
+    engine.set_fixed_step(e, STEP)
+    _p = physics.attach(e)
+    ground = engine.object(e, "Ground", null)
+    behaviour.object_set_position(ground, core.vec3(0.0, 0.0 - 0.5, 0.0))
+    _g = physics.rigidbody(ground, physics.STATIC)
+    _c = physics.box_collider(ground, core.vec3(20.0, 0.5, 20.0), physics.material(0.6, 0.0))
+    o = figure.figure(e, "Person", MANNEQUIN)
+    a = animator.attach(e, o)
+    r = animator.rig(a)
+    s = animator.add_state(a, "stance", animator.add_take(a, stance(a, r, which == KNEELING), false), true)
+    animator.play(a, s, 0.0)
+    h = ikrig.hands_new(r)
+    animator.set_hands(a, h)
+    ikrig.hands_hold_reach(h, 0, true)
+    ikrig.hands_hold_reach(h, 1, true)
+    p = Work { e: e, o: o, a: a, r: r, h: h, body: null, b: null, has_solid: solid != NONE, which: which, w: pose.new(r), was: pose.new(r), known: false, feet: floats(6) }
+    p.solid = Solid { o: null, boxes: floats(101 * 6), count: 0 }
+    if which != KNEELING {
+        p.body = ikrig.body_new(r)
+        ikrig.body_hold_feet(p.body, true)
+        ikrig.body_crouch(p.body, 0.2)
+        animator.set_body(a, p.body)
+    }
+    p.b = beside.beside_new(r, physics.of(e))
+    beside.beside_set_on(p.b, solid == SEEN)
+    animator.set_beside(a, p.b)
+    return p
+}
+
+floats(n: int) -> float[] { return (calloc(n, 8) as float[])[0..n] }
+
+// The solid put there, as the scene has it, or `plates` of 101 hulls.
+solid_there(p: *Work, plates: bool) {
+    s = &p.solid
+    if plates {
+        solid_plates(s)
+    } else if p.which == KNEELING {
+        solid_block(s)
+    } else {
+        solid_open(s)
+    }
+    solid_made(p.e, s, core.vec3(0.0, 0.0, gap(p.which)))
+}
+
+work_down(p: *Work) {
+    pose.release(p.w)
+    pose.release(p.was)
+    animator.animator_free(p.a)
+    figure.figures_free(p.e)
+    engine.free(p.e)
+    free(p.feet)
+    free(p.solid.boxes)
+}
+
+smooth(t: float) -> float {
+    u = core.clampf(t, 0.0, 1.0)
+    return u * u * (3.0 - 2.0 * u)
+}
+
+// How far the box has come by step `n`.
+come(which: int, n: int) -> float {
+    if which != MOVED { return 0.0 }
+    return core.clampf(((n - STAND - REACH) as float) * STEP * BOX_SPEED, 0.0, BOX_GOES)
+}
+
+// Hand `side`'s mark at step `n`: where its palm is to be, what it faces and
+// where its fingers point.
+mark(which: int, n: int, side: int) -> (Vec3, Vec3, Vec3) {
+    out = 1.0 - 2.0 * (side as float)
+    if which == KNEELING {
+        // On the ring's round, an eighth of a turn under level to one over:
+        // the figure's left is x.
+        turned = 0.0 - 0.7853981633974483 + 1.5707963267948966 * smooth(((n - STAND - REACH) as float) / (WORK as float))
+        way = core.v3_mul(core.vec3(core.cos_of(turned), core.sin_of(turned), 0.0), out)
+        at = core.v3_add(core.vec3(0.0, 0.36, gap(which) - 0.15), core.v3_mul(way, RING))
+        return at, core.v3_mul(way, 0.0 - 1.0), core.vec3(0.0, 0.0, 1.0)
+    }
+    at = core.vec3(0.13 * out, 0.72, gap(which) + 0.5 - come(which, n))
+    along = core.v3_normalize(core.vec3(0.0, 0.0 - 0.5, 1.0))
+    return at, core.v3_normalize(core.vec3(0.0, 0.0 - 1.0, 0.0 - 0.5)), along
+}
+
+// Step `n` of the scene, the hands and the box where it has them.
+work_step(p: *Work, n: int) {
+    if p.has_solid { behaviour.object_set_position(p.solid.o, core.vec3(0.0, 0.0, gap(p.which) - come(p.which, n))) }
+    on = smooth(((n - STAND) as float) / (REACH as float))
+    side = 0
+    while side < 2 {
+        at, facing, along = mark(p.which, n, side)
+        ikrig.hands_hold(p.h, side, 0 - 1, at, facing, along, 0.3, on)
+        ikrig.hands_weight_now(p.h, side, on)
+        // The whole body to where the wrist of a hand held so is, a palm's
+        // length back along it.
+        if p.body != null { ikrig.body_set(p.body, ikrig.BODY_HAND_L + side, core.v3_sub(at, core.v3_mul(along, 0.09)), on) }
+        side = side + 1
+    }
+    engine.update(p.e, STEP)
+    pose.world(p.r, animator.pose_shown(p.a), p.w)
+}
+
+struct Seen {
+    caps: float                    // the deepest a capsule of its flesh was, metres
+    caps_part: int
+    caps_step: int
+    skin: float                    // and the drawn skin
+    skin_at: Vec3
+    skin_joint: int
+    skin_step: int
+    palms: float                   // a palm off its mark once on it
+    feet: float                    // an ankle off where it was asked
+    fastest: float                 // rad/s
+    fastest_joint: int
+    fastest_step: int
+    said: float                    // what the layer says is left, the most
+    held: float                    // and at the end
+    held_part: int
+}
+
+// The deepest of the flesh by its capsules, 41 points along each.
+caps_depth(p: *Work) -> (float, int) {
+    worst = 0.0 - 1000.0
+    part = 0 - 1
+    c = 0
+    while c < beside.beside_caps(p.b) {
+        a, z, r, of = beside.beside_cap(p.b, c, p.w)
+        k = 0
+        while k <= 40 {
+            d = solid_depth(&p.solid, core.v3_lerp(a, z, (k as float) / 40.0)) + r
+            if d > worst {
+                worst = d
+                part = of
+            }
+            k = k + 1
+        }
+        c = c + 1
+    }
+    return worst, part
+}
+
+// The deepest of the skin as drawn, but the hands', the feet's and the
+// shins': the layer keeps none of those.
+skin_depth(p: *Work) -> (float, Vec3, int) {
+    n = pose.count(p.r)
+    kinds = (calloc(n + 1, 4) as int[])[0..n + 1]
+    c = 0
+    while c < n {
+        kinds[c] = skin.POINTS_ON
+        k = c
+        while k >= 0 {
+            if k == pose.human(p.r, pose.HAND_L) || k == pose.human(p.r, pose.HAND_R) || k == pose.human(p.r, pose.CALF_L) || k == pose.human(p.r, pose.CALF_R) { kinds[c] = 0 }
+            k = pose.parent(p.r, k)
+        }
+        c = c + 1
+    }
+    pts, of, total = skin.skeleton_points_of(pose.skeleton(p.r), kinds as ptr, n)
+    f = (pts as float[])[0..total * 3]
+    on = (of as int[])[0..total]
+    worst = 0.0 - 1000.0
+    at = core.vec3(0.0, 0.0, 0.0)
+    joint = 0 - 1
+    i = 0
+    while i < total {
+        q = core.vec3(f[i * 3], f[i * 3 + 1], f[i * 3 + 2])
+        d = solid_depth(&p.solid, q)
+        if d > worst {
+            worst = d
+            at = q
+            joint = on[i]
+        }
+        i = i + 1
+    }
+    free(kinds as ptr)
+    free(pts)
+    free(of)
+    return worst, at, joint
+}
+
+// The scene from its start to its end.
+run(which: int, solid: int) -> Seen {
+    p = work_up(which, solid)
+    if solid != NONE { solid_there(&p, false) }
+    out = Seen { caps: 0.0 - 1000.0, caps_part: 0 - 1, skin: 0.0 - 1000.0, skin_joint: 0 - 1, fastest_joint: 0 - 1, held_part: 0 - 1 }
+    trace = core.env_int("AE3D_BESIDE_TRACE", 0) == 1
+    n = 0
+    while n < STAND + REACH + WORK + HOLD {
+        work_step(&p, n)
+        side = 0
+        while side < 2 {
+            at = placed(&p, pose.FOOT_L + side * (pose.FOOT_R - pose.FOOT_L))
+            if n == 1 {
+                p.feet[side * 3] = at.x
+                p.feet[side * 3 + 1] = at.y
+                p.feet[side * 3 + 2] = at.z
+            }
+            if n > 1 { out.feet = more(out.feet, core.v3_len(core.v3_sub(at, core.vec3(p.feet[side * 3], p.feet[side * 3 + 1], p.feet[side * 3 + 2])))) }
+            if n > STAND + REACH {
+                palm, _faces = ikrig.hands_palm(p.h, p.r, p.w, side)
+                point, _f, _a = mark(which, n, side)
+                out.palms = more(out.palms, core.v3_len(core.v3_sub(palm, point)))
+            }
+            side = side + 1
+        }
+        if n > 1 { rates(&p, &out, n) }
+        pose.copy(p.r, animator.pose_shown(p.a), p.was)
+        if solid != NONE && n > 1 {
+            d, part = caps_depth(&p)
+            if d > out.caps {
+                out.caps = d
+                out.caps_part = part
+                out.caps_step = n
+            }
+            if n % 6 == 0 {
+                sd, at, joint = skin_depth(&p)
+                if sd > out.skin {
+                    out.skin = sd
+                    out.skin_at = at
+                    out.skin_joint = joint
+                    out.skin_step = n
+                }
+            }
+            out.said = more(out.said, beside.beside_depth(p.b))
+            if trace {
+                turned, went = beside.beside_moved(p.b)
+                println("    ${n} caps ${mm(d)} ${beside.beside_part_name(part)} said ${mm(beside.beside_depth(p.b))} ${beside.beside_part_name(beside.beside_part(p.b))} trunk ${turned} hips ${mm(went)} near ${beside.beside_near(p.b)} fastest ${out.fastest} at ${out.fastest_step}")
+            }
+        }
+        n = n + 1
+    }
+    out.held = beside.beside_depth(p.b)
+    out.held_part = beside.beside_part(p.b)
+    work_down(&p)
+    return out
+}
+
+more(a: float, b: float) -> float {
+    if a > b { return a }
+    return b
+}
+
+// The fastest any joint turned in its parent this step.
+rates(p: *Work, out: *Seen, n: int) {
+    shown = animator.pose_shown(p.a)
+    j = 0
+    while j < pose.count(p.r) {
+        q = pose.rotation(shown, j)
+        o = pose.rotation(p.was, j)
+        rate = 2.0 * asin(core.clampf(core.v3_len(turn_axis(q, o)), 0.0, 1.0)) / STEP
+        if rate > out.fastest {
+            out.fastest = rate
+            out.fastest_joint = j
+            out.fastest_step = n
+        }
+        j = j + 1
+    }
+}
+turn_axis(q: Quat, o: Quat) -> Vec3 {
+    d = core.quat_mul(core.quat_conjugate(o), q)
+    return core.vec3(d.x, d.y, d.z)
+}
+
+scenes() {
+    r = figure_rig()
+    which = 0
+    while which < SCENES {
+        name = scene_name(which)
+        println("${name}:")
+        bare = run(which, NONE)
+        off = run(which, UNSEEN)
+        on = run(which, SEEN)
+        println("                      no solid   layer off    layer on")
+        println("  capsules in, mm            -   ${mm(off.caps)}   ${mm(on.caps)}   (${beside.beside_part_name(off.caps_part)}, ${beside.beside_part_name(on.caps_part)} at step ${on.caps_step})")
+        println("  skin in, mm                -   ${mm(off.skin)}   ${mm(on.skin)}   (${pose.name(r.rig, off.skin_joint)}, ${pose.name(r.rig, on.skin_joint)} at step ${on.skin_step}: ${on.skin_at.x} ${on.skin_at.y} ${on.skin_at.z})")
+        println("  palms off, mm              ${bare.palms * 1000.0}   ${off.palms * 1000.0}   ${on.palms * 1000.0}")
+        println("  ankles off, mm             ${bare.feet * 1000.0}   ${off.feet * 1000.0}   ${on.feet * 1000.0}")
+        println("  fastest joint, rad/s       ${bare.fastest}   ${off.fastest}   ${on.fastest}   (${pose.name(r.rig, bare.fastest_joint)} at ${bare.fastest_step}, ${pose.name(r.rig, on.fastest_joint)} at ${on.fastest_step})")
+        println("  left, as it says, mm       -   -   ${mm(on.said)}, at the end ${mm(on.held)} ${beside.beside_part_name(on.held_part)}")
+        check("${name}: without the layer it is in the solid (${mm(off.caps)} mm)", off.caps > DEEP_MOST)
+        check("${name}: no part more than 5 mm in (${mm(on.caps)} mm)", on.caps <= DEEP_MOST)
+        check("${name}: nor its skin as drawn (${mm(on.skin)} mm)", on.skin <= DEEP_MOST)
+        check("${name}: each palm on its mark (${on.palms * 1000.0} mm)", on.palms <= PALM_MOST || on.palms <= bare.palms)
+        check("${name}: each ankle where it was (${on.feet * 1000.0} mm)", on.feet <= FOOT_MOST || on.feet <= bare.feet)
+        check("${name}: no joint faster than ${FASTER_MOST} times with no solid (${on.fastest / bare.fastest})", on.fastest <= bare.fastest * FASTER_MOST)
+        which = which + 1
+    }
+    figure_rig_free(r)
+}
+
+struct Named {
+    e: *Engine
+    a: *Animator
+    rig: *pose.Rig
+}
+figure_rig() -> Named {
+    e = engine.new()
+    a = animator.attach(e, figure.figure(e, "Person", MANNEQUIN))
+    return Named { e: e, a: a, rig: animator.rig(a) }
+}
+figure_rig_free(n: Named) {
+    animator.animator_free(n.a)
+    figure.figures_free(n.e)
+    engine.free(n.e)
+}
+
+// The flesh as the layer has it.
+flesh() {
+    println("the flesh, as fitted:")
+    p = work_up(BENT, NONE)
+    work_step(&p, 0)
+    c = 0
+    while c < beside.beside_caps(p.b) {
+        a, z, r, part = beside.beside_cap(p.b, c, p.w)
+        println("  ${beside.beside_part_name(part)}: ${mm(r)} mm round, ${mm(core.v3_len(core.v3_sub(z, a)))} long, at ${a.x} ${a.y} ${a.z} to ${z.x} ${z.y} ${z.z}")
+        c = c + 1
+    }
+    check("17 capsules", beside.beside_caps(p.b) == 17)
+    work_down(&p)
+}
+
+// Whether two poses are the same to the bit.
+same(r: *pose.Rig, a: ptr, b: ptr) -> bool {
+    n = pose.size(r)
+    x = (a as float[])[0..n]
+    y = (b as float[])[0..n]
+    i = 0
+    while i < n {
+        if x[i] != y[i] { return false }
+        i = i + 1
+    }
+    return true
+}
+
+// With nothing near, and beside a solid passed over: the pose of the figure
+// that has no such layer.
+nothing_near() {
+    println("nothing near, nothing changed:")
+    p = work_up(BENT, SEEN)
+    q = work_up(BENT, UNSEEN)
+    animator.set_beside(q.a, null)
+    alike = true
+    n = 0
+    while n < STAND + REACH + 30 {
+        work_step(&p, n)
+        work_step(&q, n)
+        if !same(p.r, animator.pose_shown(p.a), animator.pose_shown(q.a)) { alike = false }
+        n = n + 1
+    }
+    check("the pose the same to the bit, ${n} steps", alike && beside.beside_near(p.b) == 0)
+    // The box it is over passed over, then read, then another named alone.
+    solid_there(&p, false)
+    p.has_solid = true
+    check("the box passed over", beside.beside_ignore(p.b, p.solid.o as ptr))
+    work_step(&p, n)
+    work_step(&q, n)
+    n = n + 1
+    work_step(&p, n)
+    work_step(&q, n)
+    n = n + 1
+    check("a box passed over leaves the pose the same", same(p.r, animator.pose_shown(p.a), animator.pose_shown(q.a)) && beside.beside_near(p.b) == 0)
+    work_down(&p)
+    work_down(&q)
+    p = work_up(BENT, SEEN)
+    solid_there(&p, false)
+    other = engine.object(p.e, "Other", null)
+    check("another body named", beside.beside_name(p.b, other as ptr))
+    n = 0
+    while n < STAND + REACH + 5 {
+        work_step(&p, n)
+        n = n + 1
+    }
+    check("with another body named, the box is not read", beside.beside_near(p.b) == 0 && beside.beside_depth(p.b) == 0.0)
+    beside.beside_name_clear(p.b)
+    check("the box named", beside.beside_name(p.b, p.solid.o as ptr))
+    k = 0
+    while k < 5 {
+        work_step(&p, n)
+        n = n + 1
+        k = k + 1
+    }
+    turned, went = beside.beside_moved(p.b)
+    check("the box named is read (${beside.beside_near(p.b)} of it near, the trunk turned ${turned}, the hips gone ${mm(went)} mm)", beside.beside_near(p.b) > 0 && turned + went > 0.0)
+    // Switched off, it eases back to the pose as asked.
+    beside.beside_set_on(p.b, false)
+    k = 0
+    while k < 180 {
+        work_step(&p, n)
+        k = k + 1
+    }
+    turned, went = beside.beside_moved(p.b)
+    check("switched off, it goes back to the pose asked", turned == 0.0 && went == 0.0)
+    work_down(&p)
+}
+
+// The state it carries, in the figure's and back.
+carried() {
+    println("its state:")
+    p = work_up(BENT, SEEN)
+    solid_there(&p, false)
+    n = 0
+    while n < STAND + REACH + 5 {
+        work_step(&p, n)
+        n = n + 1
+    }
+    size = animator.state_size(p.a)
+    kept = floats(size + 8)
+    wrote = animator.state_write(p.a, kept, 0)
+    check("the figure's state is no longer than it says (${wrote} of ${size})", wrote <= size)
+    was = pose.new(p.r)
+    k = 0
+    while k < 3 {
+        work_step(&p, n)
+        k = k + 1
+    }
+    pose.copy(p.r, animator.pose_shown(p.a), was)
+    read = animator.state_read(p.a, kept, 0, 0.0)
+    check("and is read back whole (${read})", read == wrote)
+    k = 0
+    while k < 3 {
+        work_step(&p, n)
+        k = k + 1
+    }
+    check("the steps after are the same to the bit", same(p.r, animator.pose_shown(p.a), was))
+    pose.release(was)
+    free(kept)
+    work_down(&p)
+}
+
+// Microseconds the layer costs a step, the least and the middle of 400, at
+// the end of the scene's reach with the pose as asked in every time.
+cost_of(which: int, solid: bool, plates: bool) -> (float, float, int) {
+    p = work_up(which, UNSEEN)
+    if solid { solid_there(&p, plates) } else { p.has_solid = false }
+    n = 0
+    while n < STAND + REACH + 2 {
+        work_step(&p, n)
+        n = n + 1
+    }
+    b = beside.beside_new(p.r, physics.of(p.e))
+    asked = pose.new(p.r)
+    pose.copy(p.r, animator.pose_shown(p.a), asked)
+    q = pose.new(p.r)
+    w = pose.new(p.r)
+    took = floats(400)
+    i = 0
+    while i < 400 {
+        pose.copy(p.r, asked, q)
+        t = clock_ns()
+        beside.beside_solve(b, p.h, p.body, q, w, STEP, 0.0)
+        took[i] = ((clock_ns() - t) as float) / 1000.0
+        i = i + 1
+    }
+    near = beside.beside_near(b)
+    // In order.
+    i = 1
+    while i < 400 {
+        x = took[i]
+        k = i - 1
+        while k >= 0 && took[k] > x {
+            took[k + 1] = took[k]
+            k = k - 1
+        }
+        took[k + 1] = x
+        i = i + 1
+    }
+    least = took[0]
+    middle = took[200]
+    free(took)
+    pose.release(asked)
+    pose.release(q)
+    pose.release(w)
+    beside.beside_free(b)
+    work_down(&p)
+    return least, middle, near
+}
+
+costs() {
+    println("its cost, microseconds a figure a step (least, middle):")
+    least, middle, near = cost_of(KNEELING, false, false)
+    println("  nothing near but the ground: ${least} ${middle} (${near} near)")
+    l2, m2, near2 = cost_of(KNEELING, true, false)
+    println("  kneeling at one box: ${l2} ${m2} (${near2} near)")
+    l3, m3, near3 = cost_of(KNEELING, true, true)
+    println("  kneeling at one body of 101 hulls: ${l3} ${m3} (${near3} near)")
+    l4, m4, near4 = cost_of(BENT, true, false)
+    println("  bent over an open box: ${l4} ${m4} (${near4} near)")
+    check("under ${COST_MOST} us beside one box, kneeling (${m2}) and bent (${m4})", m2 < COST_MOST && m4 < COST_MOST)
+    check("under ${COST_MOST} us beside a body of 101 hulls (${m3})", m3 < COST_MOST)
+}
+
+main() {
+    println("beside_solids: a working figure's flesh out of the solids beside it (#2127)")
+    flesh()
+    nothing_near()
+    carried()
+    scenes()
+    costs()
+    if g_failures == 0 {
+        println("beside_solids: all checks passed (${g_checks})")
+        exit(0)
+    }
+    println("beside_solids: ${g_failures} of ${g_checks} checks FAILED")
+    exit(1)
+}
