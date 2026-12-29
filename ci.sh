@@ -590,7 +590,84 @@ suite_failure() {   # suite_failure <output>
     # Each FAIL line with the lines before it: a suite says what it measured,
     # and on which seed, just above the check that holds it (#1976).
     printf '%s\n' "$quiet" | grep -E -B 3 'FAIL' | sed 's/^/        /' | cut -c1-400 | head -40
-    printf '%s\n' "$quiet" | sed 's/^/        /' | tail -12
+    # A crash says why just above its stack, and the stack alone is longer than
+    # the last lines: test_knockdowns' was printed from its fourth frame on.
+    if printf '%s\n' "$quiet" | grep -q 'native crash, signal'; then
+        crash_lines "$quiet"
+    else
+        printf '%s\n' "$quiet" | sed 's/^/        /' | tail -12
+    fi
+}
+
+# A crashed program's last words: the lines before it, and its stack.
+crash_lines() {   # crash_lines <output>
+    printf '%s\n' "$1" | grep -B 6 -A 24 'native crash, signal' | cut -c1-200 | sed 's/^/        /' | head -40
+}
+
+# The part of a suite that crashed, alone, for a suite too long to run again
+# whole under a checker: its setting for that, or nothing.
+crash_env() {   # crash_env <binary>
+    case "${1##*/}" in
+        test_knockdowns) echo AE3D_KNOCK_BATCH=3 ;;
+    esac
+}
+
+have_valgrind() {
+    command -v valgrind >/dev/null 2>&1 || sudo -n apt-get install -y -q valgrind >/dev/null 2>&1 || true
+    command -v valgrind >/dev/null 2>&1
+}
+
+# The part of a passing suite read for memory it does not own, on Linux: a
+# start, a walk and a stop on a kerb (#1925), and a figure's state laid into a
+# second engine (#2022). A read past a block's end or into a freed one passes
+# unseen until the memory happens to hold something else: #2022's was found
+# only once it had damaged the heap, and #1925's run differs one time in 15.
+memory_env() {   # memory_env <suite>
+    case "$1" in
+        test_feet_edges) echo AE3D_EDGES_ONLY=30 ;;
+        test_knockdowns) echo AE3D_KNOCK_BATCH=3 ;;
+    esac
+}
+
+# That part run under valgrind: 0 where it touched nothing it does not own,
+# was not asked, or could not be read (said). What it touched is printed. Only
+# that: which bits are undefined is not read, the drivers' own are.
+memory_sound() {   # memory_sound <suite>
+    [ "$TIER" = suites ] && [ "$(uname)" = Linux ] || return 0
+    memory_part="$(memory_env "$1")"
+    [ -n "$memory_part" ] || return 0
+    if ! have_valgrind; then
+        echo "        | $1, $memory_part: no valgrind here, its memory not read"
+        return 0
+    fi
+    memory_started=$SECONDS
+    memory_says="$(bounded "$RUN_LIMIT" env "$memory_part" valgrind -q --undef-value-errors=no --num-callers=20 --error-exitcode=99 ./build/"$1" 2>&1)"
+    memory_status=$?
+    echo "        | $1, $memory_part, under valgrind: status $memory_status, $((SECONDS - memory_started)) s"
+    # 126 and 127: it never ran. A check of the suite's own that fails here,
+    # slowed 30 times, or a run past its limit, is said above and no more.
+    case "$memory_status" in 99|126|127) ;; *) return 0 ;; esac
+    printf '%s\n' "$memory_says" | grep -E '^==[0-9]+==' | cut -c1-200 | sed 's/^/        /' | head -60
+    return 1
+}
+
+# An abort inside an allocation is a heap damaged before it, by something else.
+# Run again under valgrind, the write that damaged it is named with its stack,
+# and the block it hit with the stacks that made and freed it; without valgrind,
+# under glibc's checking allocator, which stops as the damaged block is freed.
+# Linux only, and only for a program that has aborted.
+trace_heap() {   # trace_heap <status> <binary>
+    [ "$1" -eq 134 ] && [ "$(uname)" = Linux ] || return 0
+    heap_part="$(crash_env "$2")"
+    if have_valgrind; then
+        heap_says="$(env ${heap_part:+"$heap_part"} timeout "$RUN_LIMIT" valgrind -q --undef-value-errors=no --num-callers=20 "$2" 2>&1)"
+        echo "        --- run again under valgrind${heap_part:+, $heap_part}: status $? ---"
+        printf '%s\n' "$heap_says" | grep -E '^==[0-9]+==' | cut -c1-200 | sed 's/^/        /' | head -90
+        return 0
+    fi
+    heap_says="$(env ${heap_part:+"$heap_part"} LD_PRELOAD=libc_malloc_debug.so.0 GLIBC_TUNABLES=glibc.malloc.check=3 timeout "$RUN_LIMIT" "$2" 2>&1)"
+    echo "        --- run again with every block checked as it is freed${heap_part:+, $heap_part}: status $? ---"
+    crash_lines "$heap_says"
 }
 
 # The lines a suite asks the log to keep, passing or failing: each one
@@ -1078,13 +1155,13 @@ run_suite() {   # run_suite <name> <backends>
     elif [ "$suite_status" -ne 0 ]; then
         fail "$1$(died_on "$suite_status")"
         suite_failure "$output"
-        [ "$reporting" = 1 ] || trace_crash "$suite_status" ./build/"$1"
+        [ "$reporting" = 1 ] || { trace_heap "$suite_status" ./build/"$1"; trace_crash "$suite_status" ./build/"$1"; }
     elif printf '%s' "$output" | grep -q "all checks passed"; then
         if [ -n "$trail" ] && [ -s "$trail.part" ] &&
            [[ "$output" != *"could not write the trail"* ]]; then
             mv "$trail.part" "$trail" || echo "        trail unavailable for $1, will regenerate"
         fi
-        pass "$1"
+        if memory_sound "$1"; then pass "$1"; else fail "$1 (touches memory it does not own)"; fi
     elif printf '%s' "$output" | grep -q "SKIP" && ! printf '%s' "$output" | grep -q "FAIL"; then
         # A suite that cannot run where it finds itself, for want of a display,
         # a GPU or a driver, is not a suite that failed.
