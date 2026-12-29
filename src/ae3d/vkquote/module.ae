@@ -20,6 +20,11 @@
 // sets. A draw past the ring is refused, never wrapped onto a set the GPU
 // may still be reading.
 //
+// A list the shader captures (Vec4s, Floats) and gpu.capture_binding puts in
+// set 0 is the pass's own: what it holds when the pass is made is copied into
+// the device's memory, and every draw reads that. A small network's weights
+// (ae3d.neural) are one.
+//
 // The words come from ae3d.vkspirv, made from a tree of the hash given. A
 // shader whose tree hashes otherwise ends the program (fresh): its uniforms
 // would be laid out for one shader and read by another, and the build that
@@ -60,7 +65,7 @@
 
 import contrib.vulkan.vk
 import ae3d.vkhost
-import ae3d.vkhost (HostBuffer)
+import ae3d.vkhost (HostBuffer, DeviceBuffer)
 import ae3d.vkdesc
 import ae3d.vkdevice
 import ae3d.vkpipes
@@ -114,6 +119,79 @@ struct QuotedPass {
                           // traces rays (#2038)
     sampled: int          // the textures its shader samples, own and placed; -1 until read (sampling)
     placed: long          // a bit for each of them a scene set binds: found by name, read once (#1190)
+    lists: int            // the lists of its own set
+    list_buffers: ptr     // ptr[lists * 2]: each one's VkBuffer and its memory
+}
+
+// The lists a pass's own set holds.
+own_lists(s: *GpuShader) -> int {
+    n = 0
+    k = 0
+    while k < gpu.buffers_count(s) {
+        if gpu.buffers_own(s, k) >= 0 { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+// The bytes list `k` of the shader takes.
+list_bytes(s: *GpuShader, k: int) -> int {
+    if gpu.buffers_type(s, k) == "vec4" { return gpu.buffers_length(s, k) * 16 }
+    return gpu.buffers_length(s, k) * 4
+}
+
+// Its lists copied into the device's memory, as they are now.
+make_lists(p: *QuotedPass) -> bool {
+    if p.lists < 1 { return true }
+    s = p.shader as *GpuShader
+    p.list_buffers = calloc(p.lists * 2, 8)
+    held = (p.list_buffers as ptr[])[0..p.lists * 2]
+    n = 0
+    k = 0
+    while k < gpu.buffers_count(s) {
+        if gpu.buffers_own(s, k) >= 0 {
+            bytes = list_bytes(s, k)
+            if gpu.buffers_data(s, k) == null || bytes < 1 {
+                io.stderr_write("ae3d: ${gpu.shader_name(s)}: its list ${gpu.buffers_capture(s, k)} is empty\n")
+                return false
+            }
+            made = vkhost.upload(gpu.buffers_data(s, k), bytes, vk.BUFFER_USAGE_STORAGE_BUFFER_BIT)
+            if made.buffer == null { return false }
+            held[n * 2] = made.buffer
+            held[n * 2 + 1] = made.memory
+            n = n + 1
+        }
+        k = k + 1
+    }
+    return true
+}
+
+// The set `set` told where the pass's lists are.
+name_lists(p: *QuotedPass, set: ptr) {
+    s = p.shader as *GpuShader
+    n = 0
+    k = 0
+    while k < gpu.buffers_count(s) && n < p.lists {
+        at = gpu.buffers_own(s, k)
+        if at >= 0 {
+            info = calloc(1, sizeof(VkDescriptorBufferInfo)) as *VkDescriptorBufferInfo
+            info.buffer = (p.list_buffers as ptr[])[0..p.lists * 2][n * 2]
+            info.offset = 0
+            info.range = list_bytes(s, k)
+            write = calloc(1, sizeof(VkWriteDescriptorSet)) as *VkWriteDescriptorSet
+            write.sType = vk.STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
+            write.dstSet = set
+            write.dstBinding = at
+            write.descriptorCount = 1
+            write.descriptorType = vk.DESCRIPTOR_TYPE_STORAGE_BUFFER
+            write.pBufferInfo = info as ptr
+            vk.vkUpdateDescriptorSets(vkhost.device(), 1, write as ptr, 0, null)
+            free(write as ptr)
+            free(info as ptr)
+            n = n + 1
+        }
+        k = k + 1
+    }
 }
 
 // The textures a pass's own set holds: those its shader samples that no
@@ -153,8 +231,10 @@ pass_blended_new(s: *GpuShader, vert: int, frag: int, hash: long, render_pass: @
     p.size = gpu.params_size(s)
     p.textures = gpu.samplers_count(s)
     // What a shader of the screen's reads beside its values and textures is
-    // the scene's: its structure, its tables.
-    p.scene = gpu.buffers_count(s) > 0
+    // the scene's:
+    // its structure, its tables, but for the lists that are its own.
+    p.lists = own_lists(s)
+    p.scene = gpu.buffers_count(s) > p.lists
     p.base = 0
     if p.size > 0 { p.base = 1 }
     p.image_layout = vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
@@ -162,7 +242,7 @@ pass_blended_new(s: *GpuShader, vert: int, frag: int, hash: long, render_pass: @
     if p.draws < 1 { p.draws = 1 }
     p.sets = calloc(vkdesc.FRAMES * p.draws, 8)
     p.blocks = calloc(vkdesc.FRAMES * p.draws, 8)
-    if !make_layouts(p) || !make_sets(p) {
+    if !make_layouts(p) || !make_lists(p) || !make_sets(p) {
         pass_free(p)
         return null
     }
@@ -407,7 +487,7 @@ pipeline_of_modules(p: *QuotedPass, v: @keep ptr, f: @keep ptr, render_pass: @ke
 // fragment stage) and the pipeline layout over it.
 make_layouts(p: *QuotedPass) -> bool {
     d = vkhost.device()
-    bindings = calloc(p.base + p.textures, sizeof(VkDescriptorSetLayoutBinding))
+    bindings = calloc(p.base + p.textures + p.lists, sizeof(VkDescriptorSetLayoutBinding))
     if p.base == 1 {
         b0 = bindings as *VkDescriptorSetLayoutBinding
         b0.binding = 0
@@ -424,9 +504,22 @@ make_layouts(p: *QuotedPass) -> bool {
         bt.stageFlags = vk.SHADER_STAGE_FRAGMENT_BIT
         t = t + 1
     }
+    k = 0
+    while p.lists > 0 && k < gpu.buffers_count(p.shader as *GpuShader) {
+        at = gpu.buffers_own(p.shader as *GpuShader, k)
+        if at >= 0 {
+            bl = (bindings + t * sizeof(VkDescriptorSetLayoutBinding)) as *VkDescriptorSetLayoutBinding
+            bl.binding = at
+            bl.descriptorType = vk.DESCRIPTOR_TYPE_STORAGE_BUFFER
+            bl.descriptorCount = 1
+            bl.stageFlags = vk.SHADER_STAGE_FRAGMENT_BIT
+            t = t + 1
+        }
+        k = k + 1
+    }
     info = calloc(1, sizeof(VkDescriptorSetLayoutCreateInfo)) as *VkDescriptorSetLayoutCreateInfo
     info.sType = vk.STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO
-    info.bindingCount = p.base + p.textures
+    info.bindingCount = p.base + p.textures + p.lists
     info.pBindings = bindings
     cell = calloc(1, 8)
     r = vk.vkCreateDescriptorSetLayout(d, info as ptr, null, cell)
@@ -499,8 +592,9 @@ make_sets(p: *QuotedPass) -> bool {
     count = vkdesc.FRAMES * p.draws
     // A size for each kind of descriptor the pass has, none of 0: the
     // samplers where it samples a texture (a program's pass may not), the
-    // uniform buffers where it has a block.
-    sizes = calloc(2, sizeof(VkDescriptorPoolSize))
+    // uniform buffers where it has a block, the storage buffers where it has
+    // lists.
+    sizes = calloc(3, sizeof(VkDescriptorPoolSize))
     kinds = 0
     if p.textures > 0 {
         s0 = sizes as *VkDescriptorPoolSize
@@ -512,6 +606,12 @@ make_sets(p: *QuotedPass) -> bool {
         s1 = (sizes + kinds * sizeof(VkDescriptorPoolSize)) as *VkDescriptorPoolSize
         s1.type = vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER
         s1.descriptorCount = count
+        kinds = kinds + 1
+    }
+    if p.lists > 0 {
+        s2 = (sizes + kinds * sizeof(VkDescriptorPoolSize)) as *VkDescriptorPoolSize
+        s2.type = vk.DESCRIPTOR_TYPE_STORAGE_BUFFER
+        s2.descriptorCount = count * p.lists
         kinds = kinds + 1
     }
     info = calloc(1, sizeof(VkDescriptorPoolCreateInfo)) as *VkDescriptorPoolCreateInfo
@@ -570,6 +670,7 @@ make_sets(p: *QuotedPass) -> bool {
             free(write as ptr)
             free(buffer as ptr)
         }
+        if ok && p.lists > 0 { name_lists(p, set) }
         at = at + 1
     }
     free(cell)
@@ -833,6 +934,15 @@ pass_free(p: *QuotedPass) {
             vblock = vertex_blocks[at]
             if vblock != null { vkhost.host_buffer_free(vblock as *HostBuffer) }
         }
+    }
+    if p.list_buffers != null {
+        held = (p.list_buffers as ptr[])[0..p.lists * 2]
+        k = 0
+        while k < p.lists {
+            vkhost.device_buffer_free(DeviceBuffer { buffer: held[k * 2], memory: held[k * 2 + 1] })
+            k = k + 1
+        }
+        free(p.list_buffers)
     }
     // The sets go with their pool.
     if p.pool != null { vk.vkDestroyDescriptorPool(d, p.pool, null) }
