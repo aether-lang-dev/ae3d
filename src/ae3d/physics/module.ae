@@ -84,6 +84,7 @@ exports (
     heightfield_height, heightfield_normal, heightfield_covers, heightfield_at, heightfield_columns, heightfield_rows, heightfield_cell, heightfield_shape, heightfield_friction, heightfield_object, heightfield_bytes, heightfield_builds,
     heightfield_mesh, heightfield_draw,
     overlap_volume, sight_clear,
+    Solids, SolidTouch, SOLID_TOUCHES, SOLID_TOP, solids_new, solids_free, solids_gather, solids_meet, solids_object, solids_touch,
     vehicle, vehicle_free, vehicle_drive, vehicle_speed, vehicle_chassis, vehicle_wheel,
     ragdoll, ragdoll_free, ragdoll_destroy, ragdoll_bone, ragdoll_set_order_keys, ragdoll_set_solver_iterations, ragdoll_human,ragdoll_set_velocity, ragdoll_still, ragdoll_kick,
     ragdoll_stand, ragdoll_release, ragdoll_stands, ragdoll_keep_animation, ragdoll_set_object, ragdoll_is_standing, ragdoll_turn, ragdoll_of_shape, hit_event_count, hit_event, physics_report_touch, physics_forget_touches, physics_hear_touches, physics_unhear_touches,
@@ -15385,6 +15386,380 @@ heightfield_draw(hf: *Heightfield) -> *Model {
     core.model_set_mesh(m, heightfield_mesh(hf))
     engine.add_model(e, m)
     return m
+}
+
+// --- the solids beside a thing ----------------------------------------------------------------------------------
+//
+// The colliders whose bounds touch a box, still and moving, gathered once and
+// then read many times (ae3d.beside keeps a figure's flesh out of them): the
+// broad phase is asked once, and each reading is of one capsule against one
+// collider, in the collider's own frame. A body with a hundred colliders
+// gives those near, not the whole of it.
+
+struct Solids {
+    physics: ptr                   // *Physics
+    most: int
+    count: int
+    missed: int                    // met past the room for them, left out
+    ahead: float                   // seconds the moving bodies are taken on by
+    seen: ptr                      // *Overlaps: the mask, what is passed over, still or moving (or null: everything)
+    only: ptr                      // ptr[only_count]: the bodies' data read alone, or null
+    only_count: int
+    ids: ptr                       // ShapeId[most]
+    at: ptr                        // Transform[most]: each one's body's
+    boxes: ptr                     // float[most * 6]: each one's bounds, lower then upper
+    planes: ptr                    // PlaneResult[SOLID_PLANES]
+    points: ptr                    // LocalManifoldPoint[2]
+    ends: ptr                      // Vec3[2]: a capsule's ends in a collider's frame
+}
+
+// What a capsule meets of a collider: how deep it is in it (under 0, how far
+// off), the way out (a unit way) and the point of its axis that is.
+struct SolidTouch {
+    depth: float
+    way: Vec3
+    at: Vec3
+}
+// Touches a capsule and a collider give at the most: both its ends on a
+// face, or as many triangles of a mesh.
+const SOLID_TOUCHES = 3
+const SOLID_PLANES = 32
+// How upright a face is to be stood or leant on from over it: 45 degrees.
+const SOLID_TOP = 0.7071067811865476
+
+solids_new(p: *Physics, most: int) -> *Solids {
+    s = heap.new(Solids)
+    s.physics = p as ptr
+    s.most = most
+    if s.most < 1 { s.most = 1 }
+    s.ids = calloc(s.most, sizeof(ShapeId))
+    s.at = calloc(s.most, sizeof(Transform))
+    s.boxes = calloc(s.most * 6, 8)
+    s.planes = calloc(SOLID_PLANES, sizeof(PlaneResult))
+    s.points = calloc(2, sizeof(LocalManifoldPoint))
+    s.ends = calloc(2, sizeof(Vec3))
+    return s
+}
+
+solids_free(s: *Solids) {
+    if s == null { return }
+    free(s.ids)
+    free(s.at)
+    free(s.boxes)
+    free(s.planes)
+    free(s.points)
+    free(s.ends)
+    heap.free(s)
+}
+
+// The body's data (its *Rigidbody) of an object, or null: what solids_gather
+// tells a named thing by.
+object_data(o: *GameObject) -> ptr {
+    if o == null { return null }
+    return rigidbody_of(o) as ptr
+}
+
+solids_visitor(shape_id: ShapeId, context: ptr) -> bool {
+    s = context as *Solids
+    if dynamics.shape_is_sensor(shape_id) { return true }
+    body = dynamics.shape_get_body(shape_id)
+    data = dynamics.body_get_user_data(body)
+    still = dynamics.body_get_type(body) == dynamics.BODY_STATIC
+    seen = s.seen as *Overlaps
+    if seen != null {
+        if still && !overlap.wants_static(seen) { return true }
+        if !still && !overlap.wants_moving(seen) { return true }
+        k = 0
+        while k < seen.excluded_count {
+            if data != null && object_data(seen.excluded[k] as *GameObject) == data { return true }
+            k = k + 1
+        }
+    }
+    if s.only_count > 0 {
+        named = (s.only as ptr[])[0..s.only_count]
+        found = false
+        k = 0
+        while k < s.only_count && !found {
+            found = data != null && object_data(named[k] as *GameObject) == data
+            k = k + 1
+        }
+        if !found { return true }
+    }
+    // A figure's bodies are no solid: figures keep off each other by their
+    // capsules, and touch when they mean to.
+    if !still && ragdoll_of_shape(s.physics as *Physics, shape_id) != null { return true }
+    if s.count >= s.most {
+        s.missed = s.missed + 1
+        return true
+    }
+    t = dynamics.body_get_transform(body)
+    box = dynamics.shape_get_aabb(shape_id)
+    lower = box.lower
+    upper = box.upper
+    if !still && s.ahead > 0.0 {
+        moved = core.v3_mul(dynamics.body_get_linear_velocity(body), s.ahead)
+        t.p = core.v3_add(t.p, moved)
+        t.q = math.integrate_rotation(t.q, core.v3_mul(dynamics.body_get_angular_velocity(body), s.ahead))
+        lower = math.min_vec3(lower, core.v3_add(lower, moved))
+        upper = math.max_vec3(upper, core.v3_add(upper, moved))
+    }
+    ids = (s.ids as ShapeId[])[0..s.most]
+    ats = (s.at as Transform[])[0..s.most]
+    b = (s.boxes as float[])[0..s.most * 6]
+    ids[s.count] = shape_id
+    ats[s.count] = t
+    row_at = s.count * 6
+    row = b[row_at..row_at + 6]
+    row[0] = lower.x
+    row[1] = lower.y
+    row[2] = lower.z
+    row[3] = upper.x
+    row[4] = upper.y
+    row[5] = upper.z
+    s.count = s.count + 1
+    return true
+}
+
+// The colliders touching the box from `lower` to `upper`, moving ones where
+// they are `ahead` seconds on; how many.
+solids_gather(s: *Solids, lower: Vec3, upper: Vec3, ahead: float) -> int {
+    if s == null || s.physics == null { return 0 }
+    s.count = 0
+    s.missed = 0
+    s.ahead = ahead
+    filter = query_filter(ALL_LAYERS)
+    if s.seen != null { filter = query_filter(overlap.mask_of(s.seen as *Overlaps)) }
+    physics_world.overlap_aabb((s.physics as *Physics).world_id, AABB { lower: lower, upper: upper }, filter, solids_visitor, s as ptr)
+    return s.count
+}
+
+// Whether collider `k`'s bounds touch the box from `lower` to `upper`.
+solids_meet(s: *Solids, k: int, lower: Vec3, upper: Vec3) -> bool {
+    row_at = k * 6
+    row = (s.boxes as float[])[row_at..row_at + 6]
+    return row[0] <= upper.x && row[3] >= lower.x && row[1] <= upper.y && row[4] >= lower.y && row[2] <= upper.z && row[5] >= lower.z
+}
+
+// The object collider `k` is on, or null.
+solids_object(s: *Solids, k: int) -> ptr {
+    if s == null || k < 0 || k >= s.count { return null }
+    id = (s.ids as ShapeId[])[0..s.most][k]
+    if !dynamics.shape_is_valid(id) { return null }
+    data = dynamics.body_get_user_data(dynamics.shape_get_body(id))
+    p = s.physics as *Physics
+    i = 0
+    while i < list.size(p.rigidbodies) {
+        if list.get_raw(p.rigidbodies, i) == data { return (data as *Rigidbody).object }
+        i = i + 1
+    }
+    return null
+}
+
+// How the capsule from `a` to `b` of `radius` meets collider `k`, within
+// `margin` of it, into `out` (SolidTouch[SOLID_TOUCHES]); how many touches.
+// Outside a collider its nearest point gives the way out. With the capsule's
+// axis inside one, the way is out through a face that looks toward `from` (a
+// point the figure stands at) or up, whichever is nearest: the shortest way
+// out of a thin thing is through its far side, where nobody goes.
+solids_touch(s: *Solids, k: int, a: Vec3, b: Vec3, radius: float, margin: float, from: Vec3, out: ptr) -> int {
+    id = (s.ids as ShapeId[])[0..s.most][k]
+    t = (s.at as Transform[])[0..s.most][k]
+    ends = (s.ends as Vec3[])[0..2]
+    ends[0] = math.inv_transform_point(t, a)
+    ends[1] = math.inv_transform_point(t, b)
+    ws = dynamics.get_shape_full_id(dynamics.world_at(id.world0), id)
+    kind = ws.geometry.kind
+    if kind == shape.SHAPE_HULL {
+        solid = ws.geometry.hull
+        faces = hull.hull_planes(solid)
+        // A face the whole capsule is off by the margin parts them.
+        most = 0.0 - math.MAX_FLOAT
+        i = 0
+        while i < solid.face_count {
+            f = faces[i]
+            d = math.min_float(core.v3_dot(f.normal, ends[0]), core.v3_dot(f.normal, ends[1])) - f.offset
+            if d > most { most = d }
+            if d > radius + margin { return 0 }
+            i = i + 1
+        }
+        if most <= 0.0 && solid_holds(s, ws, t) { return touch_deep(s, faces, solid.face_count, t, radius, margin, from, out) }
+        m = LocalManifold { normal: math.vec3_zero(), triangle_normal: math.vec3_zero(), points: s.points, point_count: 0, triangle_index: 0, i1: 0, i2: 0, i3: 0,
+                            squared_distance: 0.0, feature: 0, triangle_flags: 0, seam_flags: 0, flat_seam: false }
+        cache = distance.empty_cache()
+        wide = radius + margin
+        manifold.collide_hull_and_capsule(&m, 2, solid, Capsule { center1: ends[0], center2: ends[1], radius: wide }, math.transform_identity(), &cache)
+        ps = (s.points as LocalManifoldPoint[])[0..2]
+        n = 0
+        i = 0
+        while i < m.point_count {
+            // The contact's point lies midway between the two surfaces: the
+            // axis is half of what they are apart, and the radius, further.
+            if ps[i].separation <= 0.0 {
+                q = core.v3_add(ps[i].point, core.v3_mul(m.normal, 0.5 * (ps[i].separation + 2.0 * wide)))
+                n = touch_put(out, n, t, 0.0 - ps[i].separation - margin, m.normal, q)
+            }
+            i = i + 1
+        }
+        return n
+    }
+    planes = (s.planes as PlaneResult[])[0..SOLID_PLANES]
+    met = shape.collide_mover(planes, SOLID_PLANES, &ws.geometry, t, Capsule { center1: a, center2: b, radius: radius + margin })
+    if met == 0 {
+        if kind == shape.SHAPE_MESH || kind == shape.SHAPE_HEIGHT_FIELD { return touch_crossed(ws, s, t, radius, margin, out) }
+        if kind == shape.SHAPE_COMPOUND || kind == shape.SHAPE_TRIANGLE_SOURCE || !solid_holds(s, ws, t) { return 0 }
+        // Inside a round thing: out through the sides of the box about it.
+        box = shape.compute_shape_aabb(&ws.geometry, math.transform_identity())
+        Plane[6] sides
+        i = 0
+        while i < 3 {
+            way = core.vec3(1.0, 0.0, 0.0)
+            hi = box.upper.x
+            lo = box.lower.x
+            if i == 1 {
+                way = core.vec3(0.0, 1.0, 0.0)
+                hi = box.upper.y
+                lo = box.lower.y
+            }
+            if i == 2 {
+                way = core.vec3(0.0, 0.0, 1.0)
+                hi = box.upper.z
+                lo = box.lower.z
+            }
+            sides[i * 2] = Plane { normal: way, offset: hi }
+            sides[i * 2 + 1] = Plane { normal: core.v3_mul(way, 0.0 - 1.0), offset: 0.0 - lo }
+            i = i + 1
+        }
+        return touch_deep(s, sides, 6, t, radius, margin, from, out)
+    }
+    // The deepest, then the next deepest that lies another way.
+    n = 0
+    while n < SOLID_TOUCHES {
+        best = 0 - 1
+        i = 0
+        while i < met {
+            taken = planes[i].plane.offset < 0.0
+            j = 0
+            while j < n && !taken {
+                taken = core.v3_dot(((out as SolidTouch[])[0..SOLID_TOUCHES][j]).way, planes[i].plane.normal) > SOLID_SAME
+                j = j + 1
+            }
+            if !taken && (best < 0 || planes[i].plane.offset > planes[best].plane.offset) { best = i }
+            i = i + 1
+        }
+        if best < 0 { return n }
+        way = planes[best].plane.normal
+        depth = planes[best].plane.offset - margin
+        q = core.v3_add(planes[best].point, core.v3_mul(way, radius - depth))
+        (out as SolidTouch[])[0..SOLID_TOUCHES][n] = SolidTouch { depth: depth, way: way, at: q }
+        n = n + 1
+    }
+    return n
+}
+// The cosine two ways out are taken for one past: 18 degrees apart.
+const SOLID_SAME = 0.95
+
+// A touch in a collider's frame, put into `out` in the world's.
+touch_put(out: ptr, n: int, t: Transform, depth: float, way: Vec3, at: Vec3) -> int {
+    (out as SolidTouch[])[0..SOLID_TOUCHES][n] = SolidTouch { depth: depth, way: core.quat_apply(t.q, way), at: math.transform_point(t, at) }
+    return n + 1
+}
+
+// Whether a convex collider holds a point of the axis between the ends.
+solid_holds(s: *Solids, ws: *WorldShape, t: Transform) -> bool {
+    own = shape.make_shape_proxy(&ws.geometry)
+    if own.count == 0 { return false }
+    input = DistanceInput { proxy_a: own, proxy_b: distance.shape_proxy(s.ends, 2, 0.0), transform: math.transform_identity(), use_radii: true }
+    cache = distance.empty_cache()
+    output = distance.shape_distance(&input, &cache, null, 0)
+    return output.distance <= 0.0000001
+}
+
+// The way out of a convex solid (`count` faces) for a capsule whose axis is
+// in it (solids_touch): each end's touch on the face chosen.
+touch_deep(s: *Solids, faces: Plane[], count: int, t: Transform, radius: float, margin: float, from: Vec3, out: ptr) -> int {
+    ends = (s.ends as Vec3[])[0..2]
+    stood = math.inv_transform_point(t, from)
+    up = core.quat_apply(core.quat_conjugate(t.q), core.vec3(0.0, 1.0, 0.0))
+    best = 0 - 1
+    best_off = 0.0
+    pass = 0
+    while pass < 2 && best < 0 {
+        i = 0
+        while i < count {
+            f = faces[i]
+            if pass == 1 || core.v3_dot(f.normal, stood) > f.offset || core.v3_dot(f.normal, up) >= SOLID_TOP {
+                d = math.min_float(core.v3_dot(f.normal, ends[0]), core.v3_dot(f.normal, ends[1])) - f.offset
+                if best < 0 || d > best_off {
+                    best = i
+                    best_off = d
+                }
+            }
+            i = i + 1
+        }
+        pass = pass + 1
+    }
+    if best < 0 { return 0 }
+    f = faces[best]
+    n = 0
+    i = 0
+    while i < 2 {
+        depth = radius - (core.v3_dot(f.normal, ends[i]) - f.offset)
+        if depth > 0.0 - margin { n = touch_put(out, n, t, depth, f.normal, ends[i]) }
+        i = i + 1
+    }
+    return n
+}
+
+// A capsule whose axis goes through a surface that has no inside (a mesh, a
+// field): out through the triangle it goes through, on the side it faces.
+struct Crossing {
+    a: Vec3
+    b: Vec3
+    radius: float
+    found: bool
+    depth: float
+    way: Vec3
+    at: Vec3
+}
+
+crossing_visitor(v1: Vec3, v2: Vec3, v3: Vec3, index: int, context: ptr) -> bool {
+    c = context as *Crossing
+    n = core.v3_cross(core.v3_sub(v2, v1), core.v3_sub(v3, v1))
+    if core.v3_len(n) < 0.000000000001 { return true }
+    n = core.v3_normalize(n)
+    da = core.v3_dot(n, core.v3_sub(c.a, v1))
+    db = core.v3_dot(n, core.v3_sub(c.b, v1))
+    if da * db > 0.0 || da == db { return true }
+    q = core.v3_lerp(c.a, c.b, da / (da - db))
+    if core.v3_dot(core.v3_cross(core.v3_sub(v2, v1), core.v3_sub(q, v1)), n) < 0.0 { return true }
+    if core.v3_dot(core.v3_cross(core.v3_sub(v3, v2), core.v3_sub(q, v2)), n) < 0.0 { return true }
+    if core.v3_dot(core.v3_cross(core.v3_sub(v1, v3), core.v3_sub(q, v3)), n) < 0.0 { return true }
+    least = da
+    at = c.a
+    if db < da {
+        least = db
+        at = c.b
+    }
+    if !c.found || c.radius - least > c.depth {
+        c.found = true
+        c.depth = c.radius - least
+        c.way = n
+        c.at = at
+    }
+    return true
+}
+
+touch_crossed(ws: *WorldShape, s: *Solids, t: Transform, radius: float, margin: float, out: ptr) -> int {
+    ends = (s.ends as Vec3[])[0..2]
+    c = Crossing { a: ends[0], b: ends[1], radius: radius, found: false, depth: 0.0, way: math.vec3_zero(), at: math.vec3_zero() }
+    box = AABB { lower: math.min_vec3(ends[0], ends[1]), upper: math.max_vec3(ends[0], ends[1]) }
+    if ws.geometry.kind == shape.SHAPE_MESH {
+        mesh.query_mesh(ws.geometry.mesh, box, crossing_visitor, (&c) as ptr)
+    } else {
+        height_field.query_height_field(ws.geometry.height_field, box, crossing_visitor, (&c) as ptr)
+    }
+    if !c.found { return 0 }
+    return touch_put(out, 0, t, c.depth, c.way, c.at)
 }
 
 // --- overlap queries -------------------------------------------------------------------------------------------
