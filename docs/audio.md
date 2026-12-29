@@ -218,8 +218,8 @@ one is open.
 What it costs goes by the pitch: its kernel takes 32 of the source's
 samples at a pitch of 1 or below, 64 at 2 and 256 at 8, so that nothing
 folds back. A loop is made so that it plays at a pitch near 1. The mixer
-steps a pitch by a thousandth, so a loop made to be played far below 1
-steps where it should glide: at a tenth, by 1 %.
+steps a pitch by a thousandth (aether#4266), so a loop made to be played far
+below 1 steps where it should glide: at a tenth, by 1 %.
 
 ### Sources nobody hears (#2033)
 
