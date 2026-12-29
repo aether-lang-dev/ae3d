@@ -406,6 +406,9 @@ list.add_raw(parts, leaves as ptr)
 _ok = impostor.stand_in(parts, far, impostor.distance(tree, core.lod_lens(), 1080.0))
 ```
 
+Make it in a script's `start`: the textures need the device, which starts with
+`engine.run`, and before that `engine.load_texture` gives 0 and says so.
+
 **Baked first.** `./build/bake_far oak.glb` writes `oak_far.png`,
 `oak_far_surface.png` and `oak_far.json` beside the model, with no window and
 no graphics device, and says the error in metres and the distance where that
@@ -4961,6 +4964,15 @@ cost to what it shows:
   `tests/test_views_together` holds the pictures to those of
   `engine.view_render` to the bit, and counts the structures: three a frame
   for a window and two views on their own, one together.
+- **What the frame shows can be asked** (#2071). `engine.shows(e, at,
+  radius)`, in the pose phase, says whether a ball may be in any picture of
+  the frame being made: in the window's camera's view or a view's drawn with
+  the frame, by its shadow in either, or near a camera while reflections are
+  traced. It is for work that is only worth doing for what is shown, as a
+  figure's pose ([performance.md](motion/performance.md#not-posed-while-nothing-shows-it)).
+  It says yes where it cannot tell. A view drawn in an update by
+  `engine.view_render` is not known beforehand: `engine.on_view(e, run,
+  state)` is told of it, with its camera, before it is drawn.
 - **Its rays carry no probe records** (#1653). Only the window's frame
   traces the probes, so a frame of a view on its own builds its ray
   structure without them (`vkrays.set_frame_probes`); one that shares the
