@@ -29,6 +29,7 @@
 // run in the frame's end, when its slot's fence has passed, and when the
 // images they were sized to go.
 
+import std.mem
 import contrib.vulkan.vk
 import ae3d.vkhost
 import ae3d.vkhost (HostBuffer)
@@ -98,7 +99,7 @@ import std.io
 import ae3d.profiler
 import std.string
 
-exports (frames_lost, stat_cpu_ms, fence_slow, picture_update, set_depth_range, set_lit_hooks, clear_lit_hooks, frame_serial_now,
+exports (frames_lost, stat_cpu_ms, fence_slow, picture_update, picture_update_parts, set_depth_range, set_lit_hooks, clear_lit_hooks, frame_serial_now,
     set_first_instance,
     set_light_only, light_only, STAGE_MEASURE, STAGE_DRAW, STAGE_READ, add_begin_hook, add_device_hooks, FRAMES, WINDOW_FRAMES, STAGES, mark_sorted, mark_rays_built, pick_begin, pick_end, pick_on,
     marks_begin, marks_end, set_marks, MARKS,
@@ -1813,44 +1814,99 @@ start(width: int, height: int, measure: bool = true) -> bool {
 
 struct PictureUpdate {
     handle: int
-    rgba: ptr           // its bytes, a copy
+    rgba: ptr           // its bytes, a copy, `width` by `height`
+    x: int
+    y: int
+    width: int
+    height: int
 }
 
-var g_pictures: ptr = null    // list of *PictureUpdate, sent at the next frame's start
+// The most parts of one picture kept for a frame that has not come: past
+// them the whole picture is kept instead.
+const PICTURE_PARTS = 64
+
+var g_pictures: ptr = null    // list of *PictureUpdate, sent at the next frame's start, in this order
 
 // A picture's new bytes, copied now, sent at the next frame's start; the last
 // given before then win. False, and nothing kept, when the handle is not a
 // texture's or `rgba` is null.
 picture_update(handle: int, rgba: ptr) -> bool {
     if handle == 0 || rgba == null || !vktexture.valid(handle) { return false }
-    bytes = vktexture.width_of(handle) * vktexture.height_of(handle) * 4
-    copy = calloc(bytes, 1)
-    memcpy(copy, rgba, bytes as long)
-    if g_pictures == null { g_pictures = list.new() }
-    i = 0
-    while i < list.size(g_pictures) {
-        u = list.get_raw(g_pictures, i) as *PictureUpdate
-        if u.handle == handle {
-            free(u.rgba)
-            u.rgba = copy
-            return true
+    // What was given of it before is under this.
+    if g_pictures != null {
+        i = 0
+        while i < list.size(g_pictures) {
+            u = list.get_raw(g_pictures, i) as *PictureUpdate
+            if u.handle == handle {
+                free(u.rgba)
+                free(u as ptr)
+                list.remove(g_pictures, i)
+            } else { i = i + 1 }
         }
-        i = i + 1
     }
-    u = calloc(1, sizeof(PictureUpdate)) as *PictureUpdate
-    u.handle = handle
-    u.rgba = copy
-    list.add_raw(g_pictures, u as ptr)
+    w = vktexture.width_of(handle)
+    keep_part(handle, rgba, w, 0, 0, w, vktexture.height_of(handle))
     return true
 }
 
+// Rectangles of a picture given new bytes, over what was given before them:
+// `parts` is int[count * 4], each x, y, width and height, read from the whole
+// picture at `rgba`. Only their bytes are copied. One that is not inside the
+// picture is left out.
+picture_update_parts(handle: int, rgba: ptr, parts: ptr, count: int) -> bool {
+    if handle == 0 || rgba == null || parts == null || count <= 0 || !vktexture.valid(handle) { return false }
+    waiting = 0
+    if g_pictures != null {
+        for i in 0..list.size(g_pictures) {
+            u = list.get_raw(g_pictures, i) as *PictureUpdate
+            if u.handle == handle { waiting = waiting + 1 }
+        }
+    }
+    if waiting + count > PICTURE_PARTS { return picture_update(handle, rgba) }
+    wide = vktexture.width_of(handle)
+    high = vktexture.height_of(handle)
+    for k in 0..count {
+        x = mem.get_int(parts, k * 16)
+        y = mem.get_int(parts, k * 16 + 4)
+        w = mem.get_int(parts, k * 16 + 8)
+        h = mem.get_int(parts, k * 16 + 12)
+        if x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > wide || y + h > high { continue }
+        keep_part(handle, rgba, wide, x, y, w, h)
+    }
+    return true
+}
+
+fn keep_part(handle: int, rgba: ptr, stride: int, x: int, y: int, w: int, h: int) {
+    u = calloc(1, sizeof(PictureUpdate)) as *PictureUpdate
+    u.handle = handle
+    u.x = x
+    u.y = y
+    u.width = w
+    u.height = h
+    u.rgba = calloc(w * h, 4)
+    for row in 0..h {
+        memcpy(u.rgba + row * w * 4, rgba + ((y + row) * stride + x) * 4, (w * 4) as long)
+    }
+    if g_pictures == null { g_pictures = list.new() }
+    list.add_raw(g_pictures, u as ptr)
+}
+
+// Each picture's parts written one after another and its mips made once.
 fn upload_pictures() {
     if g_pictures == null { return }
-    i = 0
-    while i < list.size(g_pictures) {
-        u = list.get_raw(g_pictures, i) as *PictureUpdate
-        if vktexture.valid(u.handle) { _u = vktexture.update_in_frame(u.handle, u.rgba, commands_now(), g_frame) }
-        i = i + 1
+    n = list.size(g_pictures)
+    for i in 0..n {
+        first = list.get_raw(g_pictures, i) as *PictureUpdate
+        handle = first.handle
+        if handle == 0 || !vktexture.valid(handle) { continue }
+        vktexture.write_begin(handle, commands_now())
+        for k in i..n {
+            u = list.get_raw(g_pictures, k) as *PictureUpdate
+            if u.handle != handle { continue }
+            _w = vktexture.write_part(handle, u.rgba, u.width, u.x, u.y, u.width, u.height, commands_now(), g_frame)
+            u.handle = 0
+        }
+        vktexture.write_end(handle, commands_now())
     }
     drop_pictures()
 }
