@@ -376,11 +376,12 @@ screen pass:
 
 ```aether,fragment
 import ae3d.quotegen
+import ae3d.quotelit
 import farm.crops
 
 main() {
     g = quotegen.begin("farm/crops_spirv/module.ae", "the farm's crops")
-    quotegen.add_lit(g, "wheat", crops.wheat(Pushers { count: 0 }, 0.0, splat3(0.0), 0.0, Texture { image: null }))
+    quotelit.add_lit(g, "wheat", crops.wheat(Pushers { count: 0 }, 0.0, splat3(0.0), 0.0, Texture { image: null }))
     os.exit(quotegen.finish(g))
 }
 ```
