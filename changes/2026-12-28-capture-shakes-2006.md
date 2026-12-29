@@ -1,4 +1,3 @@
-
 ### A limb that shakes for a frame or two in a capture is bridged as it is read
 
 - CMU 140's get-ups have a hand or a foot that goes out and comes back within
