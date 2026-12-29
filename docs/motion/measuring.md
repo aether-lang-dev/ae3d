@@ -60,7 +60,7 @@ Each suite prints its measurements and its verdict; `ci.sh` builds and runs ever
 | held items | `test_items`, `test_hold_pistol`, `test_aim_off`, `test_rifle_ready` |
 | mover and character | `test_humanoid`, `test_locomotion`, `test_stop_speeds`, `test_stop_settle`, `test_go_to`, `test_use`, `test_stances`, `test_character`, `test_character_walls`, `test_characters_meet`, `test_characters_avoid`, `test_frame_rates`, `test_ledges` |
 | physical animation | `test_physanim`, `test_hit_reaction`, `test_balance`, `test_knockdowns`, `test_get_up`, `test_get_up_feet`, `test_get_up_pair`, `test_car_strike`, `test_car_over_body`, `test_deaths`, `test_ragdoll_fit`, `test_character_bodies`, and the frozen `ae3d.motion`'s `test_motion`, `test_falls`, `test_stagger`, `test_writhe`, `test_crawl`, `test_sit`, `test_lie`, `test_kneel`, `test_eat` |
-| networking | `test_net_anim`, `test_net_handover` |
+| networking | `test_net_anim`, `test_net_use`, `test_net_handover` |
 | LOD and jobs | `test_animlod`, `test_jobs`, `benchmarks/bench_animlod.ae`, `benchmarks/bench_motion_matching.ae`, `benchmarks/bench_skin.ae` |
 
 A suite that runs seeds (`test_knockdowns` takes 100) prints its worst seed, so a failure replays with that seed alone.
