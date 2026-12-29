@@ -41,7 +41,7 @@ import ae3d.core
 exports (
     SCENE, RGBA, FLOATS, TABLE, ENVIRONMENT,
     texture_create, texture_create_cutout, cutout_levels, texture_create_array, texture_create_rgba, texture_create_picture, texture_create_paint, texture_create_float, texture_create_table, texture_create_environment, mip_chain, turn, turn_layers,
-    valid, view, sampler_of, image_of, memory_of, width_of, height_of, mean_of, cover_of, cover_width, cover_height,
+    valid, view, sampler_of, image_of, memory_of, width_of, height_of, mean_of, picture_of, picture_size, picture_vecs, picture_place, picture_placed, PICTURE_MOST, cover_of, cover_width, cover_height,
     cover_floats, COVER_MOST, cover_pack, adopt, adopt_target, destroy, retire, rebias, set_anisotropy, clear,
     update_in_frame, update_region_in_frame, collect_slot, set_blocks, blocks_on, in_blocks, scene_bytes, BLOCKS_FROM,
     Ahead, ahead_new, ahead_fill, ahead_texture, ahead_free
@@ -49,6 +49,7 @@ exports (
 
 extern calloc(count: int, size: int) -> ptr
 extern free(p: ptr)
+extern sqrt(x: float) -> float
 extern memcpy(dst: ptr, src: ptr, n: long) -> ptr
 extern memset(p: ptr, value: int, n: long) -> ptr
 
@@ -343,6 +344,8 @@ struct Ahead {
     blocks: bool                     // held in blocks (ae3d.blocks), where the device packs them
     cutout: float                    // 0 for none: its mips are blits
     mean: Vec3
+    picture: ptr                     // keep_picture's, of a colour texture where the device traces rays
+    picture_size: int
     cover: ptr
     cover_width: int
     cover_height: int
@@ -389,7 +392,10 @@ ahead_fill(a: *Ahead, rgba: ptr) {
         keep_cover_mask(a, all, a.width, a.height, levels, a.cutout)
         free(all)
     } else { memcpy(to, rgba, a.bytes as long) }
-    if a.srgb { a.mean = texel_mean(a.width, a.height, rgba) }
+    if a.srgb {
+        a.mean = texel_mean(a.width, a.height, rgba)
+        if vkdevice.ray_query() { keep_picture(a, a.width, a.height, rgba) }
+    }
 }
 
 // The texture, or 0; `a` is gone either way.
@@ -408,6 +414,9 @@ ahead_texture(a: *Ahead) -> int {
     if handle != 0 {
         t = slot_at(handle)
         if a.srgb { t.mean = a.mean }
+        t.picture = a.picture
+        t.picture_size = a.picture_size
+        a.picture = null
         t.cover = a.cover
         t.cover_width = a.cover_width
         t.cover_height = a.cover_height
@@ -422,6 +431,7 @@ ahead_free(a: *Ahead) {
     if a == null { return }
     vkhost.host_buffer_free(a.staging as *HostBuffer)
     free(a.cover)
+    free(a.picture)
     free(a as ptr)
 }
 
@@ -997,6 +1007,157 @@ texel_mean(width: int, height: int, rgba: ptr) -> Vec3 {
     return core.vec3(r / cover, g / cover, b / cover)
 }
 
+// The longer side of the picture a reflection by ray reads of a texture.
+const PICTURE_MOST = 64
+
+// Sixteen texels of a texture, or as many as there are, for each of the small
+// picture's.
+const PICTURE_TAPS = 4
+
+// A colour texture small, for the hits of the mirrors' rays (ae3d.vkcuts,
+// #2043): halved until neither side is past PICTURE_MOST, and every level of
+// that down to one texel, the mean light of what a texel stands for, weighed
+// by its cover as texel_mean's. A float a texel: the square root of its red in
+// 255ths, its green's times 256 and its blue's times 65536, a whole number a
+// float holds exactly; four a vec4, each level from a vec4 of its own. Its size is
+// its width, its height times 256 and its last level times 65536. None for a
+// texture of one colour, whose mean (which `t` has) says it all.
+keep_picture(t: *Ahead, width: int, height: int, rgba: ptr) {
+    w = width
+    h = height
+    while w > PICTURE_MOST || h > PICTURE_MOST {
+        if w > 1 { w = w / 2 }
+        if h > 1 { h = h / 2 }
+    }
+    vecs, last = picture_shape(w, h)
+    out = calloc(vecs * 4, 4)
+    level = calloc(w * h * 3, 4)
+    light = (calloc(256, 4) as f32[])[0..256]
+    for i in 0..256 { light[i] = core.srgb_decode_of((i as float) / 255.0) as f32 }
+    bytes = (rgba as uint8[])[0..width * height * 4]
+    lit = (level as f32[])[0..w * h * 3]
+    mean = t.mean
+    alike = true
+    for y in 0..h {
+        for x in 0..w {
+            r = 0.0
+            g = 0.0
+            b = 0.0
+            cover = 0.0
+            for j in 0..PICTURE_TAPS {
+                ty = (y * PICTURE_TAPS + j) * height / (h * PICTURE_TAPS)
+                for i in 0..PICTURE_TAPS {
+                    tx = (x * PICTURE_TAPS + i) * width / (w * PICTURE_TAPS)
+                    at = (ty * width + tx) * 4
+                    texel = bytes[at..at + 4]
+                    a = texel[3] as float
+                    r = r + (light[texel[0] as int] as float) * a
+                    g = g + (light[texel[1] as int] as float) * a
+                    b = b + (light[texel[2] as int] as float) * a
+                    cover = cover + a
+                }
+            }
+            c = mean
+            if cover > 0.0 { c = core.vec3(r / cover, g / cover, b / cover) }
+            if core.abs_of(c.x - mean.x) + core.abs_of(c.y - mean.y) + core.abs_of(c.z - mean.z) > 0.004 { alike = false }
+            o = (y * w + x) * 3
+            row = lit[o..o + 3]
+            row[0] = c.x as f32
+            row[1] = c.y as f32
+            row[2] = c.z as f32
+        }
+    }
+    free(light as ptr)
+    if alike {
+        free(out)
+        free(level)
+        return
+    }
+    t.picture = out
+    t.picture_size = w + h * 256 + last * 65536
+    words = (out as f32[])[0..vecs * 4]
+    first = 0
+    k = 0
+    while k <= last {
+        for i in 0..w * h {
+            row = lit[i * 3..i * 3 + 3]
+            words[first + i] = (root_step(row[0] as float) + root_step(row[1] as float) * 256.0 + root_step(row[2] as float) * 65536.0) as f32
+        }
+        first = first + (w * h + 3) / 4 * 4
+        // The next level over this one, each texel read before it is written.
+        nw = half_of(w)
+        nh = half_of(h)
+        for y in 0..nh {
+            for x in 0..nw {
+                for c in 0..3 {
+                    x0 = x * 2
+                    y0 = y * 2
+                    x1 = least(x0 + 1, w - 1)
+                    y1 = least(y0 + 1, h - 1)
+                    sum = (lit[(y0 * w + x0) * 3 + c] as float) + (lit[(y0 * w + x1) * 3 + c] as float) +
+                          (lit[(y1 * w + x0) * 3 + c] as float) + (lit[(y1 * w + x1) * 3 + c] as float)
+                    lit[(y * nw + x) * 3 + c] = (sum * 0.25) as f32
+                }
+            }
+        }
+        w = nw
+        h = nh
+        k = k + 1
+    }
+    free(level)
+}
+
+half_of(n: int) -> int {
+    if n > 1 { return n / 2 }
+    return 1
+}
+least(a: int, b: int) -> int {
+    if a < b { return a }
+    return b
+}
+root_step(light: float) -> float { return core.floor_of(sqrt(core.clampf(light, 0.0, 1.0)) * 255.0 + 0.5) }
+
+// How many vec4s every level of a picture `w` by `h` takes, and its last level.
+picture_shape(w: int, h: int) -> (int, int) {
+    vecs = (w * h + 3) / 4
+    last = 0
+    while w > 1 || h > 1 {
+        w = half_of(w)
+        h = half_of(h)
+        vecs = vecs + (w * h + 3) / 4
+        last = last + 1
+    }
+    return vecs, last
+}
+
+// A colour texture's small picture (keep_picture's floats), its size as
+// keep_picture says it, and its vec4s; null and 0 for a texture that has none.
+picture_of(handle: int) -> ptr {
+    if !valid(handle) { return null }
+    return slot_at(handle).picture
+}
+picture_size(handle: int) -> int {
+    if !valid(handle) { return 0 }
+    return slot_at(handle).picture_size
+}
+picture_vecs(handle: int) -> int {
+    size = picture_size(handle)
+    if size == 0 { return 0 }
+    vecs, _last = picture_shape(size % 256, size / 256 % 256)
+    return vecs
+}
+// Where ae3d.vkcuts has put it, while its table is the one of `turn`; -1 for
+// not yet.
+picture_place(handle: int, turn: int) -> int {
+    if !valid(handle) || slot_at(handle).picture_turn != turn { return 0 - 1 }
+    return slot_at(handle).picture_at
+}
+picture_placed(handle: int, turn: int, at: int) {
+    if !valid(handle) { return }
+    slot_at(handle).picture_turn = turn
+    slot_at(handle).picture_at = at
+}
+
 // RGBA bytes of two dimensions or, with `depth` past one, three: linear,
 // repeating, no mips.
 texture_create_rgba(width: int, height: int, depth: int, rgba: ptr) -> int {
@@ -1213,6 +1374,10 @@ struct VKTexture {
     mip_levels: int                  // a scene texture with a mip chain: its sampler takes the LOD bias
     bytes: long                      // a scene texture's texels, or its blocks, on the device
     mean: Vec3                      // a colour texture's mean light, by its texels' cover (white for data)
+    picture: ptr                     // a colour texture small (keep_picture), where the device traces rays; or null
+    picture_size: int
+    picture_at: int                  // where ae3d.vkcuts has it, in its table of `picture_turn`
+    picture_turn: int
     cover: ptr                       // a cutout texture's cover, packed (cover_pack); null for any other
     cover_width: int
     cover_height: int
@@ -1406,6 +1571,7 @@ destroy(handle: int) {
     if t.image != null { vk.vkDestroyImage(d, t.image, null) }
     if t.memory != null { vk.vkFreeMemory(d, t.memory, null) }
     if t.cover != null { free(t.cover) }
+    if t.picture != null { free(t.picture) }
     memset(t as ptr, 0, sizeof(VKTexture) as long)
 }
 
@@ -1418,6 +1584,7 @@ retire(handle: int) {
     t = slot_at(handle)
     vkhost.image_retire(vkhost.VKImage { image: t.image, memory: t.memory, view: t.view }, t.sampler)
     if t.cover != null { free(t.cover) }
+    if t.picture != null { free(t.picture) }
     memset(t as ptr, 0, sizeof(VKTexture) as long)
 }
 
@@ -1484,6 +1651,7 @@ clear() {
             if t.memory != null { vk.vkFreeMemory(d, t.memory, null) }
         }
         if t.cover != null { free(t.cover) }
+        if t.picture != null { free(t.picture) }
         memset(t as ptr, 0, sizeof(VKTexture) as long)
         h = h + 1
     }

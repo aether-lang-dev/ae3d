@@ -1,0 +1,251 @@
+// What a mirror costs at 1920x1080 in a room whose light is baked into its
+// surfaces (#2043): four walls, a ceiling and a polished floor with pictures of
+// 512 by 512, a mirror of 7 m by 2.6 m on the far wall, and a row of crates.
+//
+//   - the eye in the middle of the room, the mirror a third of the picture;
+//   - the eye close before it, the mirror all of it.
+//
+//   ./build.sh benchmarks/bench_mirror_room.ae && ./build/bench_mirror_room
+//
+// Each figure is the median of AE3D_BENCH_FRAMES frames (300). AE3D_ROOM_PNG,
+// a folder, takes the first view as a picture, and the room as it is seen
+// from behind the mirror's plane with the mirror gone, which is the same view
+// the other way about. Headless, offscreen, Vulkan with ray queries.
+
+import std.mem
+import std.os
+import ae3d.core
+import ae3d.loader
+import ae3d.picture
+import ae3d.png
+import ae3d.vkcuts
+import ae3d.vulkan
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern sin(x: float) -> float
+extern exp(x: float) -> float
+
+const WIDTH = 1920
+const HEIGHT = 1080
+const SIDE = 512
+const READ = 3
+
+const PAPER = 0
+const SHELVES = 1
+const WINDOWS = 2
+const CEILING = 3
+const TILES = 4
+const CRATE = 5
+
+near(x: float, at: float, wide: float) -> float { return exp(0.0 - (x - at) * (x - at) / (wide * wide)) }
+
+// Texel (u, v) of picture `kind`: its paint by the light that falls there, the
+// floor's and the crates' without.
+texel(kind: int, u: float, v: float) -> Vec3 {
+    // Darker toward the corners, as a room's light is.
+    edge = (1.0 - 0.6 * near(u, 0.0, 0.08)) * (1.0 - 0.6 * near(u, 1.0, 0.08)) * (1.0 - 0.5 * near(v, 0.0, 0.12)) * (1.0 - 0.4 * near(v, 1.0, 0.1))
+    if kind == PAPER {
+        // Striped paper over a dark panel, and two wall lamps' light on it.
+        stripe = 0.5 + 0.5 * sin(u * 6.2831853 * 24.0)
+        c = core.vec3(0.62 + 0.18 * stripe, 0.48 + 0.2 * stripe, 0.3 + 0.16 * stripe)
+        if v < 0.3 { c = core.vec3(0.2, 0.1, 0.05) }
+        lamp = 0.18 + 1.0 * (near(u, 0.25, 0.12) + near(u, 0.75, 0.12)) * near(v, 0.72, 0.3)
+        return core.v3_mul(c, lamp * edge)
+    }
+    if kind == SHELVES {
+        // Books on five shelves.
+        row = core.floor_of(v * 5.0)
+        up = v * 5.0 - row
+        if up < 0.08 { return core.v3_mul(core.vec3(0.25, 0.13, 0.06), 0.6 * edge) }
+        book = core.floor_of(u * 64.0)
+        hue = sin(book * 12.9898 + row * 78.233)
+        tall = 0.75 + 0.2 * sin(book * 4.1 + row * 2.7)
+        if up > tall { return core.v3_mul(core.vec3(0.06, 0.03, 0.02), edge) }
+        c = core.vec3(0.35 + 0.35 * hue, 0.22 + 0.2 * sin(book * 7.7 + row), 0.2 - 0.15 * hue)
+        return core.v3_mul(c, (0.35 + 0.65 * near(v, 0.8, 0.5)) * edge)
+    }
+    if kind == WINDOWS {
+        // Three windows, their frames, and the wall between them.
+        at = u * 3.0 - core.floor_of(u * 3.0)
+        if at > 0.22 && at < 0.78 && v > 0.32 && v < 0.88 {
+            if near(at, 0.5, 0.012) > 0.4 || near(v, 0.62, 0.012) > 0.4 { return core.vec3(0.2, 0.2, 0.2) }
+            return core.vec3(0.75 + 0.2 * v, 0.85 + 0.1 * v, 0.95)
+        }
+        return core.v3_mul(core.vec3(0.55, 0.52, 0.46), 0.35 * edge)
+    }
+    if kind == CEILING {
+        lamp = 0.25 + 0.9 * near(u, 0.5, 0.18) * near(v, 0.5, 0.18)
+        return core.v3_mul(core.vec3(0.8, 0.76, 0.68), lamp * edge)
+    }
+    if kind == TILES {
+        c = core.vec3(0.55, 0.52, 0.48)
+        if ((core.floor_of(u * 8.0) + core.floor_of(v * 8.0)) as int) % 2 == 0 { c = core.vec3(0.08, 0.09, 0.1) }
+        return core.v3_mul(c, 0.85 + 0.15 * sin(u * 90.0 + 5.0 * sin(v * 40.0)))
+    }
+    c = core.vec3(0.5, 0.32, 0.16)
+    if near(u, 0.0, 0.06) + near(u, 1.0, 0.06) + near(v, 0.0, 0.06) + near(v, 1.0, 0.06) > 0.4 { c = core.vec3(0.24, 0.13, 0.06) }
+    if u > 0.3 && u < 0.7 && v > 0.38 && v < 0.62 { c = core.vec3(0.75, 0.1, 0.08) }
+    return core.v3_mul(c, 0.8 + 0.2 * sin(v * 110.0))
+}
+
+paint(name: string, kind: int) {
+    texels = calloc(SIDE * SIDE, 4)
+    for y in 0..SIDE {
+        for x in 0..SIDE {
+            c = texel(kind, ((x as float) + 0.5) / (SIDE as float), ((y as float) + 0.5) / (SIDE as float))
+            at = (y * SIDE + x) * 4
+            mem.set_byte(texels, at, (core.srgb_encode_of(core.clampf(c.x, 0.0, 1.0)) * 255.0 + 0.5) as int)
+            mem.set_byte(texels, at + 1, (core.srgb_encode_of(core.clampf(c.y, 0.0, 1.0)) * 255.0 + 0.5) as int)
+            mem.set_byte(texels, at + 2, (core.srgb_encode_of(core.clampf(c.z, 0.0, 1.0)) * 255.0 + 0.5) as int)
+            mem.set_byte(texels, at + 3, 255)
+        }
+    }
+    _r = picture.register_rgba(name, texels, SIDE, SIDE)
+    free(texels)
+}
+
+// A flat piece of the room from corner `o` along `a` and `b`, seen from the
+// side `n` points to.
+piece(backend: *Backend, o: Vec3, a: Vec3, b: Vec3, n: Vec3) -> *Model {
+    mesh = core.mesh_create()
+    core.mesh_push_vertex(mesh, o, 0.0, 0.0, n)
+    core.mesh_push_vertex(mesh, core.v3_add(o, a), 1.0, 0.0, n)
+    core.mesh_push_vertex(mesh, core.v3_add(core.v3_add(o, a), b), 1.0, 1.0, n)
+    core.mesh_push_vertex(mesh, core.v3_add(o, b), 0.0, 1.0, n)
+    if core.v3_dot(core.v3_cross(a, b), n) > 0.0 {
+        core.mesh_push_triangle(mesh, 0, 1, 2)
+        core.mesh_push_triangle(mesh, 0, 2, 3)
+    } else {
+        core.mesh_push_triangle(mesh, 0, 2, 1)
+        core.mesh_push_triangle(mesh, 0, 3, 2)
+    }
+    m = core.model_new()
+    core.model_set_mesh(m, mesh)
+    core.backend_add_model(backend, m)
+    return m
+}
+
+// A surface that gives its picture's light and takes none: baked.
+baked(m: *Model, name: string) {
+    core.model_matte(m, 0.0, 0.0, 0.0)
+    core.model_set_specular(m, 0.0, 0.0, 0.0)
+    core.model_set_emissive(m, 1.0, 1.0, 1.0, 1.0)
+    core.model_set_emissive_map(m, name)
+}
+
+sort(v: float[], n: int) {
+    a = 1
+    while a < n {
+        x = v[a]
+        b = a - 1
+        while b >= 0 && v[b] > x {
+            v[b + 1] = v[b]
+            b = b - 1
+        }
+        v[b + 1] = x
+        a = a + 1
+    }
+}
+
+measure(backend: *Backend, r: *VKRenderer, cam: *Camera, light: *Light, what: string, frames: int) {
+    room = calloc(frames * READ, 8) as float[]
+    for i in 0..30 { core.backend_render(backend, cam, light) }
+    for i in 0..frames {
+        core.backend_render(backend, cam, light)
+        room[i] = vulkan.renderer_stage_ms(r, 5)
+        room[frames + i] = vulkan.renderer_stage_ms(r, 1)
+        room[frames * 2 + i] = vulkan.renderer_cpu_work_ms(r)
+    }
+    names = ["opaque", "scene", "processor"]
+    line = "  ${what}:"
+    for k in 0..READ {
+        v = room[k * frames..(k + 1) * frames]
+        sort(v, frames)
+        line = "${line} ${names[k]} ${v[frames / 2]} (one in a hundred ${v[frames - 1 - frames / 100]});"
+    }
+    println("${line} ms")
+    free(room as ptr)
+}
+
+main() {
+    r = vulkan.renderer_new()
+    pass = vulkan.backend(r)
+    if !core.backend_init(&pass, null, WIDTH, HEIGHT) || !vulkan.renderer_ray_query(r) {
+        println("bench_mirror_room: no Vulkan device that traces rays (${vulkan.last_error()})")
+        vulkan.renderer_free(r)
+        return
+    }
+    backend = &pass
+    frames = core.env_int("AE3D_BENCH_FRAMES", 300)
+    names = ["room://paper", "room://shelves", "room://windows", "room://ceiling", "room://tiles", "room://crate"]
+    for k in 0..6 { paint(names[k], k) }
+
+    // 8 m by 3 m by 9 m, the mirror on the wall at z -6.
+    baked(piece(backend, core.vec3(4.0, 0.0, 3.0), core.vec3(0.0 - 8.0, 0.0, 0.0), core.vec3(0.0, 3.0, 0.0), core.vec3(0.0, 0.0, 0.0 - 1.0)), names[SHELVES])
+    baked(piece(backend, core.vec3(0.0 - 4.0, 0.0, 3.0), core.vec3(0.0, 0.0, 0.0 - 9.0), core.vec3(0.0, 3.0, 0.0), core.vec3(1.0, 0.0, 0.0)), names[WINDOWS])
+    baked(piece(backend, core.vec3(4.0, 0.0, 0.0 - 6.0), core.vec3(0.0, 0.0, 9.0), core.vec3(0.0, 3.0, 0.0), core.vec3(0.0 - 1.0, 0.0, 0.0)), names[PAPER])
+    baked(piece(backend, core.vec3(0.0 - 4.0, 3.0, 0.0 - 6.0), core.vec3(8.0, 0.0, 0.0), core.vec3(0.0, 0.0, 9.0), core.vec3(0.0, 0.0 - 1.0, 0.0)), names[CEILING])
+    ends = piece(backend, core.vec3(0.0 - 4.0, 0.0, 0.0 - 6.05), core.vec3(8.0, 0.0, 0.0), core.vec3(0.0, 3.0, 0.0), core.vec3(0.0, 0.0, 1.0))
+    core.model_matte(ends, 0.0, 0.0, 0.0)
+    core.model_set_emissive(ends, 0.12, 0.1, 0.08, 1.0)
+    floor = piece(backend, core.vec3(0.0 - 4.0, 0.0, 0.0 - 6.0), core.vec3(8.0, 0.0, 0.0), core.vec3(0.0, 0.0, 9.0), core.vec3(0.0, 1.0, 0.0))
+    core.model_matte(floor, 1.0, 1.0, 1.0)
+    core.model_set_pbr(floor, 0.0, 0.08)
+    core.model_set_texture(floor, names[TILES])
+    glass = piece(backend, core.vec3(0.0 - 3.5, 0.2, 0.0 - 6.0), core.vec3(7.0, 0.0, 0.0), core.vec3(0.0, 2.6, 0.0), core.vec3(0.0, 0.0, 1.0))
+    core.model_matte(glass, 0.95, 0.95, 0.95)
+    core.model_set_pbr(glass, 1.0, 0.02)
+    crate = loader.cube(0.8)
+    core.model_matte(crate, 1.0, 1.0, 1.0)
+    core.model_set_texture(crate, names[CRATE])
+    for k in 0..5 {
+        m = core.model_clone(crate)
+        core.model_set_position(m, 0.0 - 3.0 + (k as float) * 1.5, 0.4, 0.0 - 3.6 - 0.5 * ((k % 2) as float))
+        core.model_set_rotation(m, core.quat_from_euler(0.0, 0.3 * (k as float), 0.0))
+        core.backend_add_model(backend, m)
+    }
+    // The floor and the crates by a lamp under the ceiling, its shadows by rays
+    // as in the mirror; no sun comes in.
+    light = core.light_directional(core.vec3(0.0, 1.0, 0.0), core.vec3(1.0, 1.0, 1.0), 0.0)
+    lamp = core.light_point(core.vec3(0.4, 2.6, 0.0 - 1.4), core.vec3(1.0, 0.93, 0.82), 10.0, 14.0)
+    core.backend_add_light(backend, lamp)
+    cam = core.camera_new(WIDTH, HEIGHT)
+    core.camera_set_fov(cam, 58.0)
+    core.backend_set_clear_color(backend, 0.0, 0.0, 0.0)
+    vulkan.renderer_set_gi(r, core.GI_SKY)
+    vulkan.renderer_set_ray_shadows(r, true)
+    vulkan.renderer_set_ray_lamp_limit(r, 1)
+    vulkan.renderer_set_ray_reflections(r, 30.0, 0.4)
+
+    println("bench_mirror_room: ${frames} frames each")
+    core.camera_set_position(cam, core.vec3(1.2, 1.6, 1.6))
+    core.camera_look_at(cam, core.vec3(0.0 - 0.4, 1.3, 0.0 - 6.0))
+    measure(backend, r, cam, light, "from the middle of the room", frames)
+    dir = core.text(os.getenv("AE3D_ROOM_PNG"))
+    if dir != "" { _w = png.write("${dir}/mirror.png", core.backend_frame_pixels(backend), WIDTH, HEIGHT) }
+    core.camera_set_position(cam, core.vec3(0.6, 1.5, 0.0 - 4.4))
+    core.camera_look_at(cam, core.vec3(0.3, 1.5, 0.0 - 6.0))
+    measure(backend, r, cam, light, "close before the mirror", frames)
+    if dir != "" {
+        _w = png.write("${dir}/close.png", core.backend_frame_pixels(backend), WIDTH, HEIGHT)
+        // The same from behind the mirror's plane, the mirror and its wall gone.
+        glass.visible = false
+        ends.visible = false
+        core.camera_set_position(cam, core.vec3(1.2, 1.6, 0.0 - 13.6))
+        core.camera_look_at(cam, core.vec3(0.0 - 0.4, 1.3, 0.0 - 6.0))
+        for i in 0..30 { core.backend_render(backend, cam, light) }
+        _w = png.write("${dir}/direct.png", core.backend_frame_pixels(backend), WIDTH, HEIGHT)
+        core.camera_set_position(cam, core.vec3(0.6, 1.5, 0.0 - 7.6))
+        core.camera_look_at(cam, core.vec3(0.3, 1.5, 0.0 - 6.0))
+        for i in 0..30 { core.backend_render(backend, cam, light) }
+        _w = png.write("${dir}/close_direct.png", core.backend_frame_pixels(backend), WIDTH, HEIGHT)
+    }
+    println("  kept for the rays: ${vkcuts.surfaces() * 16} bytes of pictures and cut-outs")
+    core.backend_remove_light(backend, lamp)
+    core.light_free(lamp)
+    core.light_free(light)
+    core.camera_free(cam)
+    core.backend_cleanup(backend)
+    vulkan.renderer_free(r)
+}

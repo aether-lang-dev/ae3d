@@ -2128,9 +2128,7 @@ ray_surface(r: *VKRenderer, m: *Model, level: *Model, source: int, mask: int) ->
             r.ray_cut_index = r.ray_cut_index + 1
         }
         if mirror {
-            shape = m
-            if level != null { shape = level }
-            corners = mirror_corners(shape)
+            corners = mirror_corners(m, level)
             if corners == null || record < 0 || !vkcuts.corners_fit(corners) {
                 met = met - vkrays.RAY_MIRROR
             } else {
@@ -2380,17 +2378,44 @@ figure_mask() -> int {
     return vkrays.RAY_SHADOW
 }
 
-// A model's triangles for the mirrors' rays, each with the group it is in:
-// made the first time its mesh is seen grouped so.
-mirror_corners(m: *Model) -> ptr {
+// The picture a mirror's ray reads of a material's colour, a texture's handle:
+// 0 for one with none, whose mean it takes, and for a colour that is not laid
+// by the mesh's own texture coordinates alone.
+colour_picture(material: *Material) -> int {
+    if material.layers > 0 || material.triplanar > 0.0 || material.tile_breakup { return 0 }
+    if vktexture.picture_size(material.texture_id) == 0 { return 0 }
+    return material.texture_id
+}
+
+// And of the light it gives.
+glow_picture(material: *Material) -> int {
+    if vktexture.picture_size(material.emissive_id) == 0 { return 0 }
+    if material.emissive.x + material.emissive.y + material.emissive.z <= 0.0 { return 0 }
+    return material.emissive_id
+}
+
+wears_picture(material: *Material) -> bool {
+    return material != null && material.exposure <= 10.0 && (colour_picture(material) != 0 || glow_picture(material) != 0)
+}
+
+// The triangles of a model, or of its distance level `level`, for the mirrors'
+// rays, each with the group it is in and, where one of its materials wears a
+// picture, its place on it: made the first time its mesh is seen so.
+mirror_corners(model: *Model, level: *Model) -> ptr {
+    m = model
+    if level != null { m = level }
     groups = core.model_group_count(m)
+    pictured = groups == 0 && wears_picture(level_material(model, level, null))
     key = groups
     g = 0
     while g < groups {
         group = core.model_group(m, g)
         key = (key * 31 + group.index_start) * 31 + group.index_count
+        if !pictured { pictured = wears_picture(level_material(model, level, group)) }
         g = g + 1
     }
+    key = key * 2
+    if pictured { key = key + 1 }
     found = vkmesh.corners(m.vbo, key)
     if found != null { return found }
     firsts = (calloc(groups + 1, 4) as int[])[0..groups + 1]
@@ -2402,14 +2427,14 @@ mirror_corners(m: *Model) -> ptr {
         counts[g] = group.index_count
         g = g + 1
     }
-    made = vkmesh.corners_make(m.vbo, m.mesh, key, groups, firsts, counts)
+    made = vkmesh.corners_make(m.vbo, m.mesh, key, groups, firsts, counts, pictured)
     free(firsts as ptr)
     free(counts as ptr)
     return made
 }
 
 // What a mirror's ray shades a hit on `m`, or on its distance level `level`,
-// with: a material a group (#1726), its colour its texture's mean. Past the
+// with: a material a group (#1726), and the pictures it wears (#2043). Past the
 // groups a triangle can name (vkcuts.GROUPS_MOST), the last is the mean of the
 // rest by their share of the indices.
 mirror_record(m: *Model, level: *Model, record: int, corners: @keep ptr) {
@@ -2417,15 +2442,17 @@ mirror_record(m: *Model, level: *Model, record: int, corners: @keep ptr) {
     shape = m
     if level != null { shape = level }
     groups = core.model_group_count(shape)
+    scale = 1.0
+    if vkcuts.corners_pictured(corners) { scale = scale_of(m) }
     if groups == 0 {
-        mirror_material(level_material(m, level, null))
+        mirror_material(level_material(m, level, null), corners, 0, scale)
         return
     }
     named = groups
     if groups > vkcuts.GROUPS_MOST { named = vkcuts.GROUPS_MOST - 1 }
     g = 0
     while g < named {
-        mirror_material(level_material(m, level, core.model_group(shape, g)))
+        mirror_material(level_material(m, level, core.model_group(shape, g)), corners, g, scale)
         g = g + 1
     }
     if named == groups { return }
@@ -2446,6 +2473,17 @@ mirror_record(m: *Model, level: *Model, record: int, corners: @keep ptr) {
     w0 = sums.weight
     if w0 <= 0.0 { w0 = 1.0 }
     vkcuts.bounce_material(sums.r / w0, sums.g / w0, sums.b / w0, 0.0, sums.glow_r / w0, sums.glow_g / w0, sums.glow_b / w0, vkcuts.gloss_word(1.0, 0.04, 0.0))
+    if vkcuts.corners_pictured(corners) { vkcuts.bounce_pictures(corners, named, scale, 0, 0, 0, 0) }
+}
+
+// How many times larger a model is drawn than its mesh, the mean over its
+// surface's directions.
+scale_of(m: *Model) -> float {
+    c = m.model_matrix
+    x = core.v3_len(core.vec3(c.m0, c.m1, c.m2))
+    y = core.v3_len(core.vec3(c.m4, c.m5, c.m6))
+    z = core.v3_len(core.vec3(c.m8, c.m9, c.m10))
+    return (x + y + z) / 3.0
 }
 
 // The light a material gives by itself, over the whole of it: its emissive
@@ -2457,12 +2495,25 @@ own_light(material: *Material) -> Vec3 {
     return core.vec3(material.emissive.x * share.x, material.emissive.y * share.y, material.emissive.z * share.z)
 }
 
-// One material of the entry begun; an emissive one (an exposure past 10)
-// glows its colour, as probe_surface takes it.
-mirror_material(material: *Material) {
+// One material of the entry begun, `group` of `corners`; an emissive one (an
+// exposure past 10) glows its colour, as probe_surface takes it. What it wears
+// is read at the hit where there is a small picture of it, and is its mean
+// otherwise.
+mirror_material(material: *Material, corners: @keep ptr, group: int, scale: float) {
+    pictured = vkcuts.corners_pictured(corners)
     if material != null && material.exposure <= 10.0 {
         tint = vktexture.mean_of(material.texture_id)
         own = own_light(material)
+        colour = 0 - 1
+        glow = 0 - 1
+        if pictured {
+            worn = colour_picture(material)
+            if worn != 0 { colour = vkcuts.picture_at(worn) }
+            lit = glow_picture(material)
+            if lit != 0 { glow = vkcuts.picture_at(lit) }
+            if colour >= 0 { tint = core.vec3(1.0, 1.0, 1.0) }
+            if glow >= 0 { own = material.emissive }
+        }
         // Its reflectance head on (head_on_of in ae3d.shaders.lit), grey: the
         // record has one float for it.
         head_on = core.clampf(0.16 * material.reflectivity * material.reflectivity, 0.04, 1.0) *
@@ -2470,11 +2521,19 @@ mirror_material(material: *Material) {
         vkcuts.bounce_material(material.diffuse.x * tint.x, material.diffuse.y * tint.y, material.diffuse.z * tint.z,
             material.metallic, own.x, own.y, own.z,
             vkcuts.gloss_word(material.roughness, head_on, material.grazing_loss))
+        if pictured {
+            colour_size = 0
+            glow_size = 0
+            if colour >= 0 { colour_size = vktexture.picture_size(material.texture_id) }
+            if glow >= 0 { glow_size = vktexture.picture_size(material.emissive_id) }
+            vkcuts.bounce_pictures(corners, group, scale, colour, colour_size, glow, glow_size)
+        }
         return
     }
     sums = ProbeSums { r: 0.0, g: 0.0, b: 0.0, glow_r: 0.0, glow_g: 0.0, glow_b: 0.0, weight: 0.0 }
     probe_surface(&sums, material, 1.0)
     vkcuts.bounce_material(sums.r, sums.g, sums.b, 0.0, sums.glow_r, sums.glow_g, sums.glow_b, vkcuts.gloss_word(1.0, 0.04, 0.0))
+    if pictured { vkcuts.bounce_pictures(corners, group, scale, 0, 0, 0, 0) }
 }
 
 // The probes' record of a model's surface (ae3d.vkddgi) for this frame,
