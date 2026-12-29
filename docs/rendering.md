@@ -388,7 +388,9 @@ in its place, lit by the scene's own lit shaders:
 ```aether,fragment
 tree = impostor.load("trees/oak_far")                     // tools/bake_far wrote it
 colour, surface = impostor.name_atlases("trees/oak_far")
-far = impostor.model(tree, engine.engine_load_texture(e, colour), engine.engine_load_data_texture(e, surface), impostorspirv.impostor())
+matter = 0                                                // the third picture, for one that has it
+if impostor.matter_size(tree) > 0 { matter = engine.engine_load_texture(e, impostor.name_matter("trees/oak_far")) }
+far = impostor.model(tree, engine.engine_load_texture(e, colour), engine.engine_load_data_texture(e, surface), matter, impostorspirv.impostor())
 parts = list.new()                                        // the tree's instanced models: its wood, its leaves
 list.add_raw(parts, wood as ptr)
 list.add_raw(parts, leaves as ptr)
@@ -396,7 +398,8 @@ _ok = impostor.stand_in(parts, far, impostor.distance(tree, core.lod_lens(), 108
 ```
 
 **Baked first.** `./build/bake_far oak.glb` writes `oak_far.png`,
-`oak_far_surface.png` and `oak_far.json` beside the model, with no window and
+`oak_far_surface.png`, `oak_far_matter.png` where it needs a third (below)
+and `oak_far.json` beside the model, with no window and
 no graphics device, and says the error in metres and the distance where that
 is a pixel. Ship the files. A program that makes its models itself bakes them
 as it runs: `impostor.bake_begin` reads the parts and hands the views to the
@@ -409,9 +412,9 @@ threads for a tree of 12,360 triangles, which is why it is the last choice at
 a start.
 
 **A file missing or old.** `impostor.load` returns null, with the reason in
-`impostor.last_error`, for a file of the three that is not there, pictures of
+`impostor.last_error`, for a file of its own that is not there, pictures of
 another size than the JSON says, and files baked by another
-`impostor.VERSION`; `impostor.model` returns null without both textures.
+`impostor.VERSION`; `impostor.model` returns null without all its textures.
 `impostor.stand_in` then changes no part and returns false, so the trees are
 drawn as they are.
 
@@ -427,9 +430,18 @@ oak does. One atlas holds the colour and the share of the texel covered, the
 other the normal and the depth. Texels nothing covers carry what is nearest
 them, so no filter or mip brings a foreign colour into an edge.
 
+**Light and roughness by texel.** A third atlas is made only for a model that
+needs one: its colour is the light the surface gives of itself (`emissive` and
+its map) over the brightest there is, its alpha the roughness, the map's
+counted. A block with lit windows has it as fine as the others; a model that
+gives no light, and whose surfaces are 0.1 apart in roughness or have a map of
+it, at half the texels each way; any other has none, and one roughness, the
+mean. `impostor.matter_size` is its texels a side, 0 for none.
+
 **The budget.** A kind of model is 1536 by 1536 texels twice, 6.3 MB on the
 device in blocks with their mips (`impostor.bytes`); a wood of eight kinds is
-50 MB however many trees it has. `--views` and `--cell` trade it: the size
+50 MB however many trees it has. The third atlas adds 0.8 MB for roughness
+and 3.1 MB for light. `--views` and `--cell` trade it: the size
 goes with the square of each, the error in metres with one over the cell.
 
 **Drawn.** The sheet is turned to the eye and pushed in and out by the depth
@@ -466,11 +478,16 @@ picture does.
 
 In the wind (`core.model_set_sway`) the stand-in leans as the first of the
 parts does, from the same foot at the same phase, so give the trunk the sway
-the leaves have.
+the leaves have. Its leaves flutter over that: each pixel looks into the
+pictures as far aside as the scene's own shake moves a leaf there, by how far
+its texel holds normals every way, its height and how far out it is.
+`impostor.stand_in` takes the sway from the first part; after a later
+`core.model_set_sway` call `impostor.set_sway(far, part)`. The flutter has no
+motion vectors of its own.
 
-**What it does not do.** Its leaves do not flutter: the whole of it leans
-and rocks. It is one roughness and one metallic, the means over its
-surfaces, and carries no emission. Seen from under the horizon it is drawn as
+**What it does not do.** It is one metallic and one specular, the means over
+its surfaces. Its light does not change after the bake: windows that go dark
+need another. Seen from under the horizon it is drawn as
 from the horizon. Rays (reflections, ray-traced shadows of other things)
 meet the model's mesh, not the pictures. OpenGL draws no stand-ins: the level
 before goes on there.
@@ -523,8 +540,8 @@ file or one of another version, and `hlod.group` null where there is nothing
 to change to; the models are then drawn as they are.
 
 **What it does not do.** Instanced models are left out, as they have distance
-levels of their own. A thing that gives off light gets no picture. A stand-in
-does not change with its models: one that is moved, broken or repainted needs
+levels of their own. A stand-in does not change with its models: one that is
+moved, broken, repainted or lit otherwise needs
 `lodgroup.pin(g, 0)` or another bake. Vertex colours and ground layers are
 merged but not written to a file. OpenGL draws the mesh and passes over the
 picture.
