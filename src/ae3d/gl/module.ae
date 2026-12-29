@@ -77,7 +77,7 @@ exports (
     renderer_canvas_free, renderer_canvas_begin, renderer_canvas_draw, renderer_canvas_show,
     renderer_canvas_pixels, renderer_draw_canvases, renderer_canvas_draw_instances,
     renderer_instances_new, renderer_instances_set, renderer_instances_count, renderer_instances_free,
-    renderer_mesh_new, renderer_mesh_free, renderer_texture_new, renderer_texture_update, renderer_grade_new, renderer_set_tone_mapper, renderer_set_grade, renderer_table_new, renderer_picture_texture_new, renderer_texture_free, renderer_upscale_targets, renderer_upscale_sharpness, renderer_set_dof, renderer_dof, renderer_set_environment, renderer_environment_sun, renderer_set_environment_look, renderer_set_environment_backdrop, renderer_environment,
+    renderer_mesh_new, renderer_mesh_free, renderer_texture_new, renderer_texture_update, renderer_texture_show, renderer_paint_new, renderer_paint_update, renderer_grade_new, renderer_set_tone_mapper, renderer_set_grade, renderer_table_new, renderer_picture_texture_new, renderer_texture_free, renderer_upscale_targets, renderer_upscale_sharpness, renderer_set_dof, renderer_dof, renderer_set_environment, renderer_environment_sun, renderer_set_environment_look, renderer_set_environment_backdrop, renderer_environment,
     renderer_set_render_scale, renderer_render_scale,
     renderer_set_target, renderer_set_overlay,
     renderer_set_bloom_params, renderer_set_bloom_intensity, renderer_bloom_intensity, renderer_sky_irradiance,
@@ -2511,6 +2511,11 @@ struct GLRenderer {
     blit_count: int
     blit_program: int
     blit_shader: ptr
+    // The program's pictures laid over this frame (renderer_texture_show): int[BLIT_RECTS * 5] as blits is, and their program.
+    overs: ptr
+    over_count: int
+    over_program: int
+    over_shader: ptr
     pick_crowd_shader: ptr         // *GpuShader, ae3d.shaders.throng's crowd_pick_vertex
     models: ptr
     lights: ptr
@@ -3017,6 +3022,7 @@ renderer_free(r: *GLRenderer) {
         free(r.bloom_sizes)
     }
     if r.blits != null { free(r.blits) }
+    if r.overs != null { free(r.overs) }
     if r.views != null { list.free(r.views) }
     if r.screen_mesh != null { core.mesh_destroy(r.screen_mesh) }
     heap.free(r)
@@ -8715,7 +8721,7 @@ renderer_render(r: *GLRenderer, cam: *Camera, light: *Light) {
     }
     r.taa_frame = r.taa_frame + 1
     // Rectangles asked for a frame that drew none are not kept for the next.
-    if !r.viewing { r.blit_count = 0 }
+    if !r.viewing { r.blit_count = 0 ; r.over_count = 0 }
     gl_passtimer_end(r.pass_timer)
 
     // Three frames behind, which is what makes the read free: by the time a
@@ -10908,6 +10914,7 @@ draw_composite(r: *GLRenderer, source: int, bloom: int, blurred: int) {
         draw_screen_pass(r)
         draw_screen_draws(r)
         draw_view_blits(r)
+        draw_picture_overs(r)
     }
     gl_vao_bind(0)
 }
@@ -11201,6 +11208,30 @@ renderer_texture_update(r: *GLRenderer, texture: int, width: int, height: int, r
     glapi.glBindTexture(glapi.TEXTURE_2D as uint32, texture as uint32)
     glapi.glTexSubImage2D(glapi.TEXTURE_2D as uint32, 0, 0, 0, width, height, glapi.RGBA as uint32,
                           glapi.UNSIGNED_BYTE as uint32, rgba)
+    glapi.glBindTexture(glapi.TEXTURE_2D as uint32, 0)
+    return true
+}
+
+// A picture of the program's that a material shows: RGBA bytes from its top
+// row, a colour each (sRGB), read between its texels, with mips.
+renderer_paint_new(r: *GLRenderer, width: int, height: int, rgba: ptr) -> int {
+    if rgba == null || width <= 0 || height <= 0 { return 0 }
+    texture = new_texture(glapi.TEXTURE_2D)
+    glapi.glTexImage2D(glapi.TEXTURE_2D as uint32, 0, glapi.SRGB8_ALPHA8, width, height, 0, glapi.RGBA as uint32,
+                       glapi.UNSIGNED_BYTE as uint32, rgba)
+    texture_params(glapi.TEXTURE_2D, glapi.REPEAT, false, glapi.LINEAR, glapi.LINEAR_MIPMAP_LINEAR)
+    glapi.glGenerateMipmap(glapi.TEXTURE_2D as uint32)
+    glapi.glBindTexture(glapi.TEXTURE_2D as uint32, 0)
+    return texture
+}
+
+// The same given new bytes, its mips made again.
+renderer_paint_update(r: *GLRenderer, texture: int, width: int, height: int, rgba: ptr) -> bool {
+    if texture == 0 || rgba == null || width <= 0 || height <= 0 { return false }
+    glapi.glBindTexture(glapi.TEXTURE_2D as uint32, texture as uint32)
+    glapi.glTexSubImage2D(glapi.TEXTURE_2D as uint32, 0, 0, 0, width, height, glapi.RGBA as uint32,
+                          glapi.UNSIGNED_BYTE as uint32, rgba)
+    glapi.glGenerateMipmap(glapi.TEXTURE_2D as uint32)
     glapi.glBindTexture(glapi.TEXTURE_2D as uint32, 0)
     return true
 }
@@ -11775,6 +11806,59 @@ draw_view_blits(r: *GLRenderer) {
     r.bound_texture = 0 - 1
 }
 
+// A picture of the program's (renderer_texture_new) blended over the
+// rectangle `w` by `h` from (x, y), the top left, of this frame as a
+// premultiplied colour is, its bytes written as they are: over the scene,
+// its post chain and the views, under the overlay. False past BLIT_RECTS.
+renderer_texture_show(r: *GLRenderer, texture: int, x: int, y: int, w: int, h: int) -> bool {
+    if texture == 0 || !r.initialized || r.viewing || r.over_count >= BLIT_RECTS { return false }
+    if r.overs == null { r.overs = calloc(BLIT_RECTS * 5, 4) }
+    at = (r.overs as int[])[0..BLIT_RECTS * 5]
+    k = r.over_count * 5
+    at_row = at[k..k + 5]
+    at_row[0] = texture
+    at_row[1] = x
+    at_row[2] = y
+    at_row[3] = w
+    at_row[4] = h
+    r.over_count = r.over_count + 1
+    return true
+}
+
+// The pictures queued for this frame (renderer_texture_show) drawn where
+// the views' rectangles are, after them (ae3d.shaders.viewrect's
+// picture_over).
+draw_picture_overs(r: *GLRenderer) {
+    n = r.over_count
+    r.over_count = 0
+    if n == 0 || r.overs == null { return }
+    if r.over_program == 0 {
+        po = viewrect.picture_over(Texture { image: null }, 1.0)
+        r.over_shader = po as ptr
+        r.over_program = compile_program(gpu.emit_screen_vertex(po, gpu.GL), gpu.emit_glsl(po, gpu.GL), "picture over")
+        if r.over_program == 0 { return }
+    }
+    bind_output(r)
+    use_program(r, r.over_program)
+    quoted_uniforms(r.over_program, r.over_shader as *GpuShader)
+    set_blend(r, true)
+    set_depth_test(r, false)
+    glapi.glBlendFunc(glapi.ONE as uint32, glapi.ONE_MINUS_SRC_ALPHA as uint32)
+    at = (r.overs as int[])[0..BLIT_RECTS * 5]
+    k = 0
+    while k < n {
+        gl_texture_bind(0, at[k * 5])
+        gl_viewport(at[k * 5 + 1], r.viewport_height - at[k * 5 + 2] - at[k * 5 + 4], at[k * 5 + 3], at[k * 5 + 4])
+        gl_draw_arrays(0, 6)
+        k = k + 1
+    }
+    gl_viewport(0, 0, r.viewport_width, r.viewport_height)
+    // The frame's own blend again (gl_set_blend's).
+    glapi.glBlendFunc(glapi.SRC_ALPHA as uint32, glapi.ONE_MINUS_SRC_ALPHA as uint32)
+    set_depth_test(r, core.depth_test())
+    r.bound_texture = 0 - 1
+}
+
 // FXAA for a frame `w` by `h` (ae3d.shaders.fxaa): its texel one pixel of
 // that, its thresholds the pass's (an edge's contrast an eighth of the
 // brightest of its five pixels, never under a sixteenth; three quarters of
@@ -12052,6 +12136,8 @@ renderer_cleanup(r: *GLRenderer) {
     if r.fxaa_shader != null { gpu.shader_free(r.fxaa_shader as *GpuShader) ; r.fxaa_shader = null }
     // The view blit's and the pick pass's: programs, shaders, targets.
     if r.blit_program != 0 { gl_program_delete(r.blit_program) ; r.blit_program = 0 }
+    if r.over_program != 0 { gl_program_delete(r.over_program) ; r.over_program = 0 }
+    if r.over_shader != null { gpu.shader_free(r.over_shader as *GpuShader) ; r.over_shader = null }
     if r.blit_shader != null { gpu.shader_free(r.blit_shader as *GpuShader) ; r.blit_shader = null }
     if r.pick_program != 0 { gl_program_delete(r.pick_program) ; r.pick_program = 0 }
     if r.pick_crowd_program != 0 { gl_program_delete(r.pick_crowd_program) ; r.pick_crowd_program = 0 }
