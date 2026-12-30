@@ -105,7 +105,7 @@ state and its object. Unity's names, in Unity's order:
 |---|---|
 | `awake(s, go)` | as it is added, before anything else |
 | `on_enable(s, go)` | as it comes to run: added enabled to an active object, enabled, its object made active |
-| `start(s, go)` | before its first update |
+| `start(s, go)` | once, before its first step or update: with every other script of the scene as the engine starts, by itself when it is made later |
 | `update(s, go, delta)` | every frame |
 | `fixed_update(s, go, step)` | every fixed step, before the physics steps; not run on an object another peer simulates |
 | `late_update(s, go, delta)` | after every object has updated |
