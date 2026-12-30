@@ -1219,17 +1219,33 @@ vec4 ae3d_shaders_lit_layer_share(vec4 splat, vec4 heights) {
     return sum > 0.00001 ? kept / sum : w;
 }
 
+float ae3d_shaders_lit_pixel_side(vec2 dx, vec2 dy) {
+    float long2 = max(dot(dx, dx), dot(dy, dy));
+    return sqrt(max(abs(dx.x * dy.y - dx.y * dy.x), long2 / 16.0));
+}
+
 vec4 ae3d_shaders_lit_layer_normal(float layer, int mode, vec3 n, float strength, vec2 uv, vec2 dx, vec2 dy, Tri tri, TriGrad tg, float s) {
     if (mode == 2) {
         vec3 tx0 = textureGrad(layer_maps, vec3((tri.x * s), layer), (tg.xdx * s), (tg.xdy * s)).xyz * 2.0 - vec3(1.0);
         vec3 ty0 = textureGrad(layer_maps, vec3((tri.y * s), layer), (tg.ydx * s), (tg.ydy * s)).xyz * 2.0 - vec3(1.0);
         vec3 tz0 = textureGrad(layer_maps, vec3((tri.z * s), layer), (tg.zdx * s), (tg.zdy * s)).xyz * 2.0 - vec3(1.0);
-        float len = length(tx0) * tri.weights.x + length(ty0) * tri.weights.y + length(tz0) * tri.weights.z;
         vec3 tx = vec3(tx0.xy * strength + n.zy, abs(tx0.z) * n.x);
         vec3 ty = vec3(ty0.xy * strength + n.xz, abs(ty0.z) * n.y);
         vec3 tz = vec3(tz0.xy * strength + n.xy, abs(tz0.z) * n.z);
-        return vec4(normalize(tx.zyx * tri.weights.x + ty.xzy * tri.weights.y + tz * tri.weights.z), len);
+        vec2 at = tri.y;
+        float wide = ae3d_shaders_lit_pixel_side(tg.ydx, tg.ydy) * s;
+        if (tri.weights.x > max(tri.weights.y, tri.weights.z)) {
+            at = tri.x;
+            wide = ae3d_shaders_lit_pixel_side(tg.xdx, tg.xdy) * s;
+        } else if (tri.weights.z > tri.weights.y) {
+            at = tri.z;
+            wide = ae3d_shaders_lit_pixel_side(tg.zdx, tg.zdy) * s;
+        }
+        float hidden = 1.0 - textureGrad(layer_maps, vec3((at * s), layer), vec2(wide, 0.0), vec2(0.0, wide)).w;
+        return vec4(normalize(tx.zyx * tri.weights.x + ty.xzy * tri.weights.y + tz * tri.weights.z), hidden);
     }
+    float wide = ae3d_shaders_lit_pixel_side(dx, dy) * s;
+    float hidden = 1.0 - textureGrad(layer_maps, vec3((uv * s), layer), vec2(wide, 0.0), vec2(0.0, wide)).w;
     if (mode == 1) {
         Hex hx = ae3d_shaders_lit_hex_setup_at(uv * s, dx * s, dy * s, material.tile_rotation);
         vec3 hw0 = pow(hx.weights, vec3(7.0));
@@ -1238,15 +1254,15 @@ vec4 ae3d_shaders_lit_layer_normal(float layer, int mode, vec3 n, float strength
         vec3 s1 = textureGrad(layer_maps, vec3(hx.uv1, layer), (hx.turn1 * hx.dx), (hx.turn1 * hx.dy)).xyz * 2.0 - vec3(1.0);
         vec3 s2 = textureGrad(layer_maps, vec3(hx.uv2, layer), (hx.turn2 * hx.dx), (hx.turn2 * hx.dy)).xyz * 2.0 - vec3(1.0);
         vec3 h = vec3((transpose(hx.turn0) * s0.xy), s0.z) * hw.x + vec3((transpose(hx.turn1) * s1.xy), s1.z) * hw.y + vec3((transpose(hx.turn2) * s2.xy), s2.z) * hw.z;
-        return vec4(vec3(h.xy * strength, h.z), length(h));
+        return vec4(vec3(h.xy * strength, h.z), hidden);
     }
     vec3 t = textureGrad(layer_maps, vec3((uv * s), layer), (dx * s), (dy * s)).xyz * 2.0 - vec3(1.0);
-    return vec4(vec3(t.xy * strength, t.z), length(t));
+    return vec4(vec3(t.xy * strength, t.z), hidden);
 }
 
-float ae3d_shaders_lit_toksvig(float len, float strength) {
-    float l = clamp(len, 0.001, 1.0);
-    return min((1.0 - l) / l * strength * strength, 1.0);
+float ae3d_shaders_lit_bumps_hidden(float root, float strength) {
+    float s = root * strength;
+    return min(s * s, 1.0);
 }
 
 Ground ae3d_shaders_lit_ground_at(vec4 splat, int mode, vec3 n, float strength, vec2 uv, vec2 dx, vec2 dy, Tri tri, TriGrad tg, vec4 rough) {
@@ -1284,7 +1300,7 @@ Ground ae3d_shaders_lit_ground_at(vec4 splat, int mode, vec3 n, float strength, 
         nt = nt + ae3d_shaders_lit_layer_normal(7.0, mode, n, strength, uv, dx, dy, tri, tg, s.w) * w.w;
     }
     vec4 colour = a0 * w.x + a1 * w.y + a2 * w.z + a3 * w.w;
-    return Ground(vec4(colour.rgb, 1.0), nt.xyz, rough.x * w.x + rough.y * w.y + rough.z * w.z + rough.w * w.w, ae3d_shaders_lit_toksvig(nt.w, strength), colour.w, w);
+    return Ground(vec4(colour.rgb, 1.0), nt.xyz, rough.x * w.x + rough.y * w.y + rough.z * w.z + rough.w * w.w, ae3d_shaders_lit_bumps_hidden(nt.w, strength), colour.w, w);
 }
 
 Ground ae3d_shaders_lit_ground(int mode, vec3 n, float strength, vec2 uv) {
@@ -1354,7 +1370,19 @@ MappedNormal ae3d_shaders_lit_tri_normal(vec3 n, float strength, Tri tri) {
     vec3 tx0 = texture(normal_map, tri.x).xyz * 2.0 - vec3(1.0);
     vec3 ty0 = texture(normal_map, tri.y).xyz * 2.0 - vec3(1.0);
     vec3 tz0 = texture(normal_map, tri.z).xyz * 2.0 - vec3(1.0);
-    float variance = ae3d_shaders_lit_toksvig(length(tx0) * tri.weights.x + length(ty0) * tri.weights.y + length(tz0) * tri.weights.z, strength);
+    float wx = ae3d_shaders_lit_pixel_side(dFdx(tri.x), dFdy(tri.x));
+    float wy = ae3d_shaders_lit_pixel_side(dFdx(tri.y), dFdy(tri.y));
+    float wz = ae3d_shaders_lit_pixel_side(dFdx(tri.z), dFdy(tri.z));
+    vec2 at = tri.y;
+    float wide = wy;
+    if (tri.weights.x > max(tri.weights.y, tri.weights.z)) {
+        at = tri.x;
+        wide = wx;
+    } else if (tri.weights.z > tri.weights.y) {
+        at = tri.z;
+        wide = wz;
+    }
+    float variance = ae3d_shaders_lit_bumps_hidden(1.0 - textureGrad(normal_map, at, vec2(wide, 0.0), vec2(0.0, wide)).w, strength);
     vec2 txy = tx0.xy * strength;
     vec2 tyy = ty0.xy * strength;
     vec2 tzy = tz0.xy * strength;
@@ -1382,7 +1410,8 @@ MappedNormal ae3d_shaders_lit_mapped_normal(vec3 normal, vec3 position, vec2 uv,
         return ae3d_shaders_lit_tri_normal(normal, strength, tri);
     }
     vec3 sampled0 = hex_on != 0 ? ae3d_shaders_lit_hex_normal(hx, weights) : texture(normal_map, uv).xyz * 2.0 - vec3(1.0);
-    float variance = ae3d_shaders_lit_toksvig(length(sampled0), strength);
+    float wide = ae3d_shaders_lit_pixel_side(dFdx(uv), dFdy(uv));
+    float variance = ae3d_shaders_lit_bumps_hidden(1.0 - textureGrad(normal_map, uv, vec2(wide, 0.0), vec2(0.0, wide)).w, strength);
     vec3 sampled1 = sampled0;
     if (detail_weight > 0.0) {
         vec3 fine = texture(normal_map, uv * material.detail_scale).xyz * 2.0 - vec3(1.0);
@@ -1793,6 +1822,10 @@ Grain ae3d_shaders_lit_grain_of(vec3 normal, vec2 uv, float brush, vec4 aniso, v
 
 vec3 ae3d_shaders_lit_wet_through(vec3 a) {
     return vec3(0.5145 * a.x / (1.0 - 0.475 * a.x), 0.5145 * a.y / (1.0 - 0.475 * a.y), 0.5145 * a.z / (1.0 - 0.475 * a.z));
+}
+
+float ae3d_shaders_lit_film_rough(float variance) {
+    return sqrt(sqrt(0.00000625 + 2.0 * variance));
 }
 
 vec2 ae3d_shaders_lit_dry_kept(vec3 b) {
@@ -2750,6 +2783,9 @@ void main() {
     Grain grain = ae3d_shaders_lit_grain_of(norm, uv, brush, aniso, way);
     float adjusted0 = max(sqrt(rough * rough + normal_variance), 0.08);
     float adjusted = adjusted0;
+    float over = 0.0;
+    float filmy = adjusted0;
+    float stones = adjusted0;
     float level = clamp(norm.y, 0.0, 1.0);
     float wet = world.wetness * level * level;
     if (draw.points != 0 && blend_kind != 0) {
@@ -2771,12 +2807,16 @@ void main() {
         float film = wet * (1.0 - material.porosity);
         albedo = albedo6 * (1.0 - soak - 0.35 * film) + ae3d_shaders_lit_wet_through(albedo6) * soak;
         float soaked = adjusted0 * mix(1.0, 0.6, soak);
-        adjusted = max(mix(soaked, 0.05, film), 0.08);
+        over = film;
+        filmy = max(ae3d_shaders_lit_film_rough(normal_variance), 0.08);
+        stones = soaked;
+        adjusted = max(mix(soaked, ae3d_shaders_lit_film_rough(normal_variance), film), 0.08);
         if (world.rain_rate > 0.0 && film > 0.05 && ae3d_shaders_lit_in_the_open()) {
             vec3 rings = ae3d_shaders_lit_rain_rings(FragPos.xz, rain_dx, rain_dy) * film;
             norm = normalize(norm - vec3(rings.x, 0.0, rings.y));
             ndotv = clamp(dot(norm, view_dir), 0.001, 1.0);
             adjusted = sqrt(sqrt(adjusted * adjusted * adjusted * adjusted + 2.0 * rings.z * film));
+            filmy = sqrt(sqrt(filmy * filmy * filmy * filmy + 2.0 * rings.z));
         }
         wet_mirror = film * 0.7;
     } else {
@@ -2785,6 +2825,7 @@ void main() {
     if (damage.on == 2) {
         float sheen = max(damaged.y, damaged.z * (1.0 - damaged.w));
         adjusted = mix(adjusted, min(adjusted, 0.12), sheen);
+        stones = mix(stones, min(stones, 0.12), sheen);
         wet_mirror = max(wet_mirror, sheen * 0.45);
     }
     float f90 = 1.0 - (material.grazing_loss + (1.0 - material.grazing_loss) * (1.0 - told.w)) * (1.0 - metal) * (1.0 - wet_mirror);

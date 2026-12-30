@@ -52,6 +52,7 @@ import ae3d.gpu (GpuShader, GpuLayout, vertex)
 import ae3d.shaders.frame
 import ae3d.shaders.skyprobe (oct_decode)
 import ae3d.shaders.film (film_pack)
+import ae3d.shaders.glows (GLOW_LOOKS, BoxSeen, glows_first, glows_count, glows_step, glow_box, glow_way, glow_cover, glow_share, glow_near)
 import ae3d.shaders.pane (drop_over, marks_over)
 import ae3d.shaders.frame (Eye, ShadowCascades, Grid, Probes, Reflections, WorldLight, WorldState, Weather, Presses, Overhead, SmokeLight)
 import ae3d.shaderlib (vec2, vec3, vec4, mat2, mat4, Texture, TextureArray, texture_layer, texture_layer_grad, texture_layer_lod, Floats, Vec4s, rgb, xy, xyz, xz, zx, dot, dot_v2, min, max,
@@ -82,6 +83,8 @@ exports (
     soft_fade,
     // What a pass of the screen's that traces needs (ae3d.shaders.hemisphere).
     cut_through, cell_random,
+    // A lobe's rays and those sent at what glows, as tests/test_glows.ae adds them up.
+    Lobe, lobe_way, lobe_dense, mirror_specular,
     // The rain's rings, as tests/test_rain_rings.ae runs them.
     rain_rings, pool_waves, pool_share,
     // What smoke sends on, as tests/test_smoke_energy.ae adds it up.
@@ -1450,6 +1453,17 @@ ember_light(frag_pos: vec3, time: float, cover: float, embers: float, glow: floa
 @quotable
 wet_through(a: vec3) -> vec3 {
     return vec3(0.5145 * a.x / (1.0 - 0.475 * a.x), 0.5145 * a.y / (1.0 - 0.475 * a.y), 0.5145 * a.z / (1.0 - 0.475 * a.z))
+}
+
+// How rough the water over a surface is. It lies on the stones and fills only
+// what is finer than they are, so the bumps a normal map draws are in it, and
+// those too small for the picture are its roughness (#2133): facets whose
+// slopes vary by `variance` along each axis are a lobe of twice that, squared
+// (Walter et al., EGSR 2007). They add to the water's `own`, 0.05 where it is
+// still and more where the game says what stirs it (#2195).
+@quotable
+film_rough(own: float, variance: float) -> float {
+    return sqrt(sqrt(own * own * own * own + 2.0 * variance))
 }
 
 // A facet chosen in a world-space cell. A cell twice as wide
@@ -3169,7 +3183,7 @@ layer_colour(tex: TextureArray, layer: float, mode: int, uv: vec2, dx: vec2, dy:
 
 // A layer's normal: in the surface's tangent space for modes 0 and 1, in
 // the world for 2 (the planes' whiteout blend, as tri_normal), each
-// unnormalised; w the sampled normal's length, what its mips averaged away.
+// unnormalised; w how steep the bumps its levels hide are (bumps_hidden).
 @quotable
 layer_normal(tex: TextureArray, layer: float, mode: int, n: vec3, strength: float, uv: vec2, dx: vec2, dy: vec2,
              rotation: float, tri: Tri, tg: TriGrad, s: float) -> vec4 {
@@ -3177,12 +3191,24 @@ layer_normal(tex: TextureArray, layer: float, mode: int, n: vec3, strength: floa
         tx0 = xyz(texture_layer_grad(tex, tri.x * s, layer, tg.xdx * s, tg.xdy * s)) * 2.0 - splat3(1.0)
         ty0 = xyz(texture_layer_grad(tex, tri.y * s, layer, tg.ydx * s, tg.ydy * s)) * 2.0 - splat3(1.0)
         tz0 = xyz(texture_layer_grad(tex, tri.z * s, layer, tg.zdx * s, tg.zdy * s)) * 2.0 - splat3(1.0)
-        len = length_v3(tx0) * tri.weights.x + length_v3(ty0) * tri.weights.y + length_v3(tz0) * tri.weights.z
         tx = vec3_of_v2(xy_v3(tx0) * strength + zy(n), abs(tx0.z) * n.x)
         ty = vec3_of_v2(xy_v3(ty0) * strength + xz(n), abs(ty0.z) * n.y)
         tz = vec3_of_v2(xy_v3(tz0) * strength + xy_v3(n), abs(tz0.z) * n.z)
-        return vec4(normalize(zyx(tx) * tri.weights.x + xzy(ty) * tri.weights.y + tz * tri.weights.z), len)
+        // By the plane most of it is on: what is hidden is much alike in each.
+        at = tri.y
+        wide = pixel_side(tg.ydx, tg.ydy) * s
+        if tri.weights.x > max(tri.weights.y, tri.weights.z) {
+            at = tri.x
+            wide = pixel_side(tg.xdx, tg.xdy) * s
+        } else if tri.weights.z > tri.weights.y {
+            at = tri.z
+            wide = pixel_side(tg.zdx, tg.zdy) * s
+        }
+        hidden = 1.0 - texture_layer_grad(tex, at * s, layer, vec2(wide, 0.0), vec2(0.0, wide)).w
+        return vec4(normalize(zyx(tx) * tri.weights.x + xzy(ty) * tri.weights.y + tz * tri.weights.z), hidden)
     }
+    wide = pixel_side(dx, dy) * s
+    hidden = 1.0 - texture_layer_grad(tex, uv * s, layer, vec2(wide, 0.0), vec2(0.0, wide)).w
     if mode == 1 {
         hx = hex_setup_at(uv * s, dx * s, dy * s, rotation)
         hw0 = pow_v3(hx.weights, splat3(7.0))
@@ -3193,10 +3219,10 @@ layer_normal(tex: TextureArray, layer: float, mode: int, n: vec3, strength: floa
         h = vec3_of_v2(mul_transpose_m2(hx.turn0, xy_v3(s0)), s0.z) * hw.x +
             vec3_of_v2(mul_transpose_m2(hx.turn1, xy_v3(s1)), s1.z) * hw.y +
             vec3_of_v2(mul_transpose_m2(hx.turn2, xy_v3(s2)), s2.z) * hw.z
-        return vec4(vec3_of_v2(xy_v3(h) * strength, h.z), length_v3(h))
+        return vec4(vec3_of_v2(xy_v3(h) * strength, h.z), hidden)
     }
     t = xyz(texture_layer_grad(tex, uv * s, layer, dx * s, dy * s)) * 2.0 - splat3(1.0)
-    return vec4(vec3_of_v2(xy_v3(t) * strength, t.z), length_v3(t))
+    return vec4(vec3_of_v2(xy_v3(t) * strength, t.z), hidden)
 }
 
 // The layers' share of a pixel: the vertex weights over their sum, then,
@@ -3276,7 +3302,7 @@ ground_at(splat: vec4, mode: int, n: vec3, strength: float, uv: vec2, dx: vec2, 
     colour = a0 * w.x + a1 * w.y + a2 * w.z + a3 * w.w
     return Ground { colour: vec4(rgb(colour), 1.0), normal: xyz(nt),
                     rough: rough.x * w.x + rough.y * w.y + rough.z * w.z + rough.w * w.w,
-                    variance: toksvig(nt.w, strength), height: colour.w, shares: w }
+                    variance: bumps_hidden(nt.w, strength), height: colour.w, shares: w }
 }
 
 // The layers past a material's first laid over the surface it already is
@@ -3320,10 +3346,25 @@ tri_texture(tex: Texture, tri: Tri) -> vec4 {
     return texture(tex, tri.x) * tri.weights.x + texture(tex, tri.y) * tri.weights.y + texture(tex, tri.z) * tri.weights.z
 }
 
+// How much the slopes a surface is seen without vary along either axis: `root`
+// is what its normal map's alpha is short of 1, the root of that at the
+// map's own strength (blocks.halve).
 @quotable
-toksvig(len: float, strength: float) -> float {
-    l = clamp(len, 0.001, 1.0)
-    return min((1.0 - l) / l * strength * strength, 1.0)
+bumps_hidden(root: float, strength: float) -> float {
+    s = root * strength
+    return min(s * s, 1.0)
+}
+
+// The side of a square as large as what a pixel sees of a picture, from its
+// uv's change to the next pixel each way: a sample there, as wide as that each
+// way, has as many texels under it as the pixel does. A sampler reads a
+// surface seen low from a finer level, along it, and that level's alpha knows
+// nothing of what is averaged between. It is never narrower than a sixteenth
+// of its length: a sampler takes no more places than that along it.
+@quotable
+pixel_side(dx: vec2, dy: vec2) -> float {
+    long2 = max(dot_v2(dx, dx), dot_v2(dy, dy))
+    return sqrt(max(abs(dx.x * dy.y - dx.y * dy.x), long2 / 16.0))
 }
 
 @quotable
@@ -3331,8 +3372,20 @@ tri_normal(n: vec3, strength: float, tri: Tri, normal_map: Texture) -> MappedNor
     tx0 = xyz(texture(normal_map, tri.x)) * 2.0 - splat3(1.0)
     ty0 = xyz(texture(normal_map, tri.y)) * 2.0 - splat3(1.0)
     tz0 = xyz(texture(normal_map, tri.z)) * 2.0 - splat3(1.0)
-    variance = toksvig(length_v3(tx0) * tri.weights.x + length_v3(ty0) * tri.weights.y + length_v3(tz0) * tri.weights.z,
-                       strength)
+    // By the plane most of it is on: what is hidden is much alike in each.
+    wx = pixel_side(dfdx_v2(tri.x), dfdy_v2(tri.x))
+    wy = pixel_side(dfdx_v2(tri.y), dfdy_v2(tri.y))
+    wz = pixel_side(dfdx_v2(tri.z), dfdy_v2(tri.z))
+    at = tri.y
+    wide = wy
+    if tri.weights.x > max(tri.weights.y, tri.weights.z) {
+        at = tri.x
+        wide = wx
+    } else if tri.weights.z > tri.weights.y {
+        at = tri.z
+        wide = wz
+    }
+    variance = bumps_hidden(1.0 - texture_grad(normal_map, at, vec2(wide, 0.0), vec2(0.0, wide)).w, strength)
     txy = xy_v3(tx0) * strength
     tyy = xy_v3(ty0) * strength
     tzy = xy_v3(tz0) * strength
@@ -3351,7 +3404,9 @@ mapped_normal(normal: vec3, position: vec3, uv: vec2, frame_uv: vec2, strength_g
         return tri_normal(normal, strength, tri, normal_map)
     }
     sampled0 = if (hex_on != 0) { hex_normal(normal_map, hx, weights) } else { xyz(texture(normal_map, uv)) * 2.0 - splat3(1.0) }
-    variance = toksvig(length_v3(sampled0), strength)
+    // Turned and moved or not, a tile hides as much.
+    wide = pixel_side(dfdx_v2(uv), dfdy_v2(uv))
+    variance = bumps_hidden(1.0 - texture_grad(normal_map, uv, vec2(wide, 0.0), vec2(0.0, wide)).w, strength)
     sampled1 = sampled0
     if detail_weight > 0.0 {
         fine = xyz(texture(normal_map, uv * detail_scale)) * 2.0 - splat3(1.0)
@@ -4769,6 +4824,11 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
         grain = grain_of(norm, f.FragPos, uv, brush, aniso, way)
         adjusted0 = max(sqrt(rough * rough + normal_variance), 0.08)
         adjusted = adjusted0
+        // How much of it is under water, how rough the water is, and how rough
+        // what stands out of it (wet_lobes, where rays are sent).
+        over = 0.0
+        filmy = adjusted0
+        stones = adjusted0
         // The share of the surface under water: the scene's on a level one,
         // less by the square of its slope, which water runs off (#1918).
         level = clamp(norm.y, 0.0, 1.0)
@@ -4798,7 +4858,10 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
             film = wet * (1.0 - material.porosity)
             albedo = rained_on(albedo6, soak, film)
             soaked = adjusted0 * mix(1.0, 0.6, soak)
-            adjusted = max(mix(soaked, material.wet_roughness, film), 0.08)
+            over = film
+            filmy = max(film_rough(material.wet_roughness, normal_variance), 0.08)
+            stones = soaked
+            adjusted = max(mix(soaked, film_rough(material.wet_roughness, normal_variance), film), 0.08)
             // The rain's rings in what stands on it (#2012): the film's own
             // slope, and what of it a pixel is too wide to show as roughness.
             if world.rain_rate > 0.0 && film > 0.05 && in_the_open(f.FragPos, world.dry_count, world.dry) {
@@ -4809,6 +4872,7 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
                 norm = normalize(norm - vec3(rings.x, 0.0, rings.y))
                 ndotv = clamp(dot(norm, view_dir), 0.001, 1.0)
                 adjusted = sqrt(sqrt(adjusted * adjusted * adjusted * adjusted + 2.0 * rings.z * film))
+                filmy = sqrt(sqrt(filmy * filmy * filmy * filmy + 2.0 * rings.z))
             }
             wet_mirror = film * 0.7
         } else {
@@ -4817,6 +4881,7 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
         if damage.on == 2 {
             sheen = max(damaged.y, damaged.z * (1.0 - damaged.w))
             adjusted = mix(adjusted, min(adjusted, 0.12), sheen)
+            stones = mix(stones, min(stones, 0.12), sheen)
             wet_mirror = max(wet_mirror, sheen * 0.45)
         }
 
@@ -5707,6 +5772,11 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
         grain = grain_of(norm, f.FragPos, uv, brush, aniso, way)
         adjusted0 = max(sqrt(rough * rough + normal_variance), 0.08)
         adjusted = adjusted0
+        // How much of it is under water, how rough the water is, and how rough
+        // what stands out of it (wet_lobes, where rays are sent).
+        over = 0.0
+        filmy = adjusted0
+        stones = adjusted0
         // The share of the surface under water: the scene's on a level one,
         // less by the square of its slope, which water runs off (#1918).
         level = clamp(norm.y, 0.0, 1.0)
@@ -5736,7 +5806,10 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
             film = wet * (1.0 - material.porosity)
             albedo = rained_on(albedo6, soak, film)
             soaked = adjusted0 * mix(1.0, 0.6, soak)
-            adjusted = max(mix(soaked, material.wet_roughness, film), 0.08)
+            over = film
+            filmy = max(film_rough(material.wet_roughness, normal_variance), 0.08)
+            stones = soaked
+            adjusted = max(mix(soaked, film_rough(material.wet_roughness, normal_variance), film), 0.08)
             // The rain's rings in what stands on it (#2012): the film's own
             // slope, and what of it a pixel is too wide to show as roughness.
             if world.rain_rate > 0.0 && film > 0.05 && in_the_open(f.FragPos, world.dry_count, world.dry) {
@@ -5747,6 +5820,7 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
                 norm = normalize(norm - vec3(rings.x, 0.0, rings.y))
                 ndotv = clamp(dot(norm, view_dir), 0.001, 1.0)
                 adjusted = sqrt(sqrt(adjusted * adjusted * adjusted * adjusted + 2.0 * rings.z * film))
+                filmy = sqrt(sqrt(filmy * filmy * filmy * filmy + 2.0 * rings.z))
             }
             wet_mirror = film * 0.7
         } else {
@@ -5755,6 +5829,7 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
         if damage.on == 2 {
             sheen = max(damaged.y, damaged.z * (1.0 - damaged.w))
             adjusted = mix(adjusted, min(adjusted, 0.12), sheen)
+            stones = mix(stones, min(stones, 0.12), sheen)
             wet_mirror = max(wet_mirror, sheen * 0.45)
         }
 
@@ -5972,6 +6047,9 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
         // they meet nothing or are not sent.
         bounce_reach = 65504.0
         coat_reach = 65504.0
+        // What the ray sent at a glowing thing brought the mirror kept out of
+        // the colour (glow_light).
+        glowing = Mirrored { light: splat4(0.0), far: 65504.0 }
         // The angle a pixel takes: what one of a mirror stands for of what its
         // ray meets.
         pixel_cone = max(length_v3(dfdx_v3(view_dir)), length_v3(dfdy_v3(view_dir)))
@@ -5986,27 +6064,73 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
         if mirrors_apart() {
             if coat_leads(f0, f90, adjusted, ndotv, coat, coat_rough, coat_n, view_dir, brdf_lut) { coat_first = 1 }
         }
-        if reflections.reach > 0.01 && adjusted < rough_limit && world.gi_off == 0 && shading.ibl != 0 {
+        // The lobe its ray goes by, and how much of what it mirrors that is.
+        // Water earns it a ray whatever the stones under it do to the lobe:
+        // far off, where they are its roughness, as near, where they are its
+        // normal.
+        own_ray = vec2(adjusted, 1.0 - smoothstep(rough_limit * 0.5, rough_limit, min(adjusted, max(mix(stones, 0.05, over), 0.08))))
+        if mirrors_apart() {
+            if over > 0.0 && coat_first == 0 { own_ray = wet_lobes(over, filmy, stones, rough_limit, luminance(f0), f90, ndotv, brdf_lut) }
+        }
+        // That mirror's own way, and the ray sent at what glows for it: here,
+        // in one place for the two, for it is long, and a pixel has one.
+        lead_way = splat3(0.0)
+        lead_lobe = no_lobe()
+        if mirrors_apart() {
+            lead_rough = if (coat_first == 1) { coat_rough } else { own_ray.x }
+            lead_part = if (coat_first == 1) { 1.0 - smoothstep(rough_limit * 0.5, rough_limit, coat_rough) } else { own_ray.y }
+            if reflections.reach > 0.01 && lead_part > 0.0 && world.gi_off == 0 && shading.ibl != 0 && drop.cover <= 0.0 {
+                lead_n = if (coat_first == 1) { coat_n } else { about }
+                lead_f0 = if (coat_first == 1) { 0.04 } else { luminance(f0) }
+                lead_f90 = if (coat_first == 1) { 1.0 } else { f90 }
+                lead_face = normalize(f.Normal)
+                if dot(lead_face, view_dir) < 0.0 { lead_face = -lead_face }
+                lead_way = lobe_way(lead_n, view_dir, lead_rough, lead_face, even_noise(eye.ray_frame, 1), lead_f0, lead_f90)
+                lead_share = 0.0
+                lead_shows = 0.0
+                if coat_first == 1 {
+                    lead_share = coat_mirrors(1.0, coat_rough, coat_n, view_dir, brdf_lut)
+                    lead_shows = lead_share * coat
+                } else {
+                    lead_share = luminance(base_mirrors(f0, f90, lead_rough, ndotv, 0.0, coat_n, view_dir, brdf_lut))
+                    lead_shows = lead_share
+                    if coat > 0.0 { lead_shows = lead_share * (1.0 - coat * coat_fresnel(clamp(dot(coat_n, view_dir), 0.001, 1.0))) }
+                }
+                lead_lobe = lobe_of(cuts, lead_n, view_dir, lead_rough, lead_f0, lead_f90, lead_share)
+                if lead_lobe.count > 0 {
+                    given = lead_part * shading.ibl_intensity * material.exposure
+                    sent = glow_light(scene, cuts, lead_lobe, f.FragPos, lead_face, reflections.reach, lead_rough, pixel_cone,
+                                      eye.ray_frame, lead_shows * given / max(eye.least_light, 0.0000001),
+                                      eye.position, weather.fog, weather.fog_start, weather.fog_end, weather.fog_intensity,
+                                      weather.fog_height, cluster_lights, reflections.air_low, reflections.air_cell)
+                    glowing = Mirrored { light: vec4(xyz(sent.light) * given, 1.0), far: sent.far }
+                }
+            }
+        }
+        if reflections.reach > 0.01 && own_ray.y > 0.0 && world.gi_off == 0 && shading.ibl != 0 {
             reflected_dir = reflect(-view_dir, about)
             face = normalize(f.Normal)
             if dot(face, view_dir) < 0.0 { face = -face }
             // With a denoiser to fold them, a ray of the lobe and not its
             // middle (#1643): a rough surface's reflection is blurred by
             // what it reflects being near or far, as it is.
-            if guides_wanted() { reflected_dir = lobe_way(about, view_dir, adjusted, face, white_noise(eye.ray_frame, 1)) }
+            if guides_wanted() { reflected_dir = lobe_way(about, view_dir, adjusted, face, white_noise(eye.ray_frame, 1), luminance(f0), f90) }
+            own_lobe = no_lobe()
             if mirrors_apart() {
-                if coat_first == 0 { reflected_dir = lobe_way(about, view_dir, adjusted, face, even_noise(eye.ray_frame, 1)) }
+                if coat_first == 0 && drop.cover <= 0.0 {
+                    reflected_dir = lead_way
+                    own_lobe = lead_lobe
+                }
             }
             if dot(face, reflected_dir) > 0.0 {
-                hit_light = mirror_light(scene, cuts, f.FragPos, face, reflected_dir, reflections.reach, adjusted, pixel_cone,
+                hit_light = mirror_light(scene, cuts, f.FragPos, face, reflected_dir, own_lobe, reflections.reach, own_ray.x, pixel_cone,
                                          cluster_lights, reflections.lamp_limit, world.light_count, world.lights[0], sky_irradiance,
                                          sky_light, reflections.count, reflections.at, reflections.low, reflections.high, reflection_maps,
                                          eye.position, weather.fog, weather.fog_start, weather.fog_end, weather.fog_intensity, weather.fog_height,
                                          weather.fog_radiance, reflections.air_low, reflections.air_cell, reflections.air_colour,
                                          probes.on, probes.dims, probes.base, probes.spacing, probes.atlas, ddgi_irradiance,
                                          ddgi_distance, ddgi_state, eye.least_light)
-                fade = 1.0 - smoothstep(rough_limit * 0.5, rough_limit, adjusted)
-                bounce = vec4(xyz(hit_light.light), hit_light.light.w * fade)
+                bounce = vec4(xyz(hit_light.light), hit_light.light.w * own_ray.y)
                 if bounce.w > 0.0 { bounce_reach = hit_light.far }
             }
         }
@@ -6032,6 +6156,8 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
         while ray < 4 {
             if ray >= rays { break }
             coat_face = normalize(f.Normal)
+            coat_fade = 1.0 - smoothstep(rough_limit * 0.5, rough_limit, coat_rough)
+            coat_lobe = no_lobe()
             coat_dir = reflect(-view_dir, coat_n)
             satin = coat_rough
             around = splat3(0.0)
@@ -6047,14 +6173,17 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
                                           reflections.low, reflections.high, reflection_maps)
             } else {
                 if dot(coat_face, view_dir) < 0.0 { coat_face = -coat_face }
-                if guides_wanted() { coat_dir = lobe_way(coat_n, view_dir, coat_rough, coat_face, white_noise(eye.ray_frame, 2)) }
+                if guides_wanted() { coat_dir = lobe_way(coat_n, view_dir, coat_rough, coat_face, white_noise(eye.ray_frame, 2), 0.04, 1.0) }
                 if mirrors_apart() {
-                    if coat_first == 1 { coat_dir = lobe_way(coat_n, view_dir, coat_rough, coat_face, even_noise(eye.ray_frame, 2)) }
+                    if coat_first == 1 {
+                        coat_dir = lead_way
+                        coat_lobe = lead_lobe
+                    }
                 }
             }
             coat_seen = splat4(0.0)
             if reflections.reach > 0.01 && dot(coat_face, coat_dir) > 0.0 {
-                coat_light = mirror_light(scene, cuts, f.FragPos, coat_face, coat_dir, reflections.reach, satin, pixel_cone,
+                coat_light = mirror_light(scene, cuts, f.FragPos, coat_face, coat_dir, coat_lobe, reflections.reach, satin, pixel_cone,
                                           cluster_lights, reflections.lamp_limit, world.light_count, world.lights[0], sky_irradiance,
                                           sky_light, reflections.count, reflections.at, reflections.low, reflections.high, reflection_maps,
                                           eye.position, weather.fog, weather.fog_start, weather.fog_end, weather.fog_intensity, weather.fog_height,
@@ -6063,7 +6192,6 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
                                           ddgi_distance, ddgi_state, eye.least_light)
                 coat_seen = coat_light.light
                 if drop.cover <= 0.0 {
-                    coat_fade = 1.0 - smoothstep(rough_limit * 0.5, rough_limit, coat_rough)
                     coat_bounce = vec4(xyz(coat_seen), coat_seen.w * coat_fade)
                     if coat_bounce.w > 0.0 { coat_reach = coat_light.far }
                 }
@@ -6180,10 +6308,11 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
         // a picture of and lay back: what it shows, and how much of that the
         // eye gets, whose edges are the surface's own and no filter's.
         if mirrors_apart() {
-            mirror_rough = if (coat_first == 1) { coat_rough } else { adjusted }
+            mirror_rough = if (coat_first == 1) { coat_rough } else { own_ray.x }
+            asked = if (coat_first == 1) { coat_rough < rough_limit } else { own_ray.y > 0.0 }
             shows = splat3(0.0)
             weight = splat3(0.0)
-            if reflections.reach > 0.01 && mirror_rough < rough_limit && world.gi_off == 0 && shading.ibl != 0 && material.glass_ior <= 1.0 {
+            if reflections.reach > 0.01 && asked && world.gi_off == 0 && shading.ibl != 0 && material.glass_ior <= 1.0 {
                 if coat_first == 1 {
                     share = coat_mirrors(coat, coat_rough, coat_n, view_dir, brdf_lut)
                     below = under.light * (1.0 - coat * coat_fresnel(clamp(dot(coat_n, view_dir), 0.001, 1.0)))
@@ -6196,12 +6325,19 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
                 weight = min_v3(weight * (shut * (1.0 - haze)), splat3(1.0))
             }
             left = max_v3(colour - shows * weight, splat3(0.0))
+            // What the ray sent at a glowing thing brought is in no colour yet.
+            // Of the two rays the filter is told the end of the one that
+            // brought more.
+            told_reach = if (coat_first == 1) { coat_reach } else { bounce_reach }
+            sent_light = if (coat_first == 1) { xyz(glowing.light) } else { xyz(glowing.light) * again }
+            if luminance(sent_light) > luminance(shows) { told_reach = glowing.far }
+            if luminance(weight) > 0.0 { shows = shows + sent_light }
             told_way = oct_encode(if (coat_first == 1) { coat_n } else { norm }) * 0.5 + splat2(0.5)
             return LitOut { colour: vec4(min_v3(left, splat3(65504.0)), final_alpha), velocity: of_most(moved, final_alpha),
                             diffuse_of: vec4(vec3(told_way.x, told_way.y, mirror_rough), 1.0),
                             mirror_of: vec4(vec3(sqrt(weight.x), sqrt(weight.y), sqrt(weight.z)), 1.0),
                             facing: vec4(min_v3(shows, splat3(65504.0)), f.ClipNow.w),
-                            reach: if (coat_first == 1) { coat_reach } else { bounce_reach } }
+                            reach: told_reach }
         }
         // What a denoiser is told of it (guides_wanted).
         // No brighter than the picture's half floats hold: a sun on a wet road
@@ -6585,6 +6721,184 @@ air_lit(scene: AccelerationStructure, cuts: Vec4s, q: vec3, dir: vec3, lamps: Ve
     return max_v3(light, splat3(0.0))
 }
 
+// A lobe whose rays share the light of the scene's glowing things with rays
+// sent at them (ae3d.shaders.glows): the surface it is of, how much it gives
+// the eye of what is all alike around it (`share`, the split-sum table's), and
+// where in the table those things are; `count` 0 for a lobe that shares with
+// none.
+struct Lobe {
+    n: vec3
+    v: vec3
+    rough: float
+    f0: float
+    f90: float
+    share: float
+    first: int
+    count: int
+}
+
+@quotable
+no_lobe() -> Lobe {
+    return Lobe { n: splat3(0.0), v: splat3(0.0), rough: 1.0, f0: 0.0, f90: 0.0, share: 1.0, first: 0, count: 0 }
+}
+
+// Under a roughness of 0.05 the lobe is less than a hundredth across and a
+// float no longer holds how a facet leans in it: its own rays, which all go
+// one way, bring all of the light.
+@quotable
+lobe_of(cuts: Vec4s, n: vec3, v: vec3, rough: float, f0: float, f90: float, share: float) -> Lobe {
+    if rough < 0.05 || share <= 0.0 { return no_lobe() }
+    first = glows_first(cuts)
+    return Lobe { n: n, v: v, rough: rough, f0: f0, f90: f90, share: share, first: first, count: glows_count(cuts, first) }
+}
+
+// How many of a lobe's rays (lobe_way) go by `way`, in each unit of what is
+// around: what the surface sends the eye of the light from there, in shares of
+// what it sends of all.
+@quotable
+lobe_dense(lobe: Lobe, way: vec3) -> float {
+    low = dot(lobe.n, way)
+    if low <= 0.0 { return 0.0 }
+    return mirror_specular(lobe.n, lobe.v, way, splat3(lobe.f0), lobe.f90, lobe.rough).x * low / lobe.share
+}
+
+// How much of the glow a ray of `lobe` met `t` metres along `dir` is its own
+// to bring, where a ray sent at glowing things brings the rest. `own` is the
+// material it met.
+@quotable
+glow_left(cuts: Vec4s, lobe: Lobe, own: int, from: vec3, dir: vec3, t: float) -> float {
+    for (i = 0; i < lobe.count; i++) {
+        row = glow_box(lobe.first, i)
+        if int_of(vec4s_at_i(cuts, row + 1).z) != own { continue }
+        box = glow_cover(cuts, row, from, dir)
+        slack = vec4s_at_i(cuts, row).w * 0.01
+        if box.cover > 0.0 && t > box.into - slack && t < box.outof + slack {
+            return glow_share(lobe_dense(lobe, dir), box.cover * float_of(glows_step(lobe.count)))
+        }
+    }
+    return 1.0
+}
+
+// What the ray along `dir` meets gives by itself, and how far off it is
+// (mirror_hit's t); nothing where it is not of material `own`.
+@quotable
+glow_met(scene: AccelerationStructure, cuts: Vec4s, origin: vec3, dir: vec3, reach: float, across: vec2, own: int) -> vec4 {
+    q = ray_query()
+    ray_query_initialize(q, scene, 0, 4, origin, 0.004, dir, reach)
+    while ray_query_proceed(q) {
+        if ray_query_candidate_triangle(q) {
+            if !cut_through(cuts, ray_query_candidate_custom_index(q), ray_query_candidate_primitive(q),
+                            ray_query_candidate_barycentrics(q)) {
+                ray_query_confirm(q)
+            }
+        }
+    }
+    none_met = vec4(vec3(0.0, 0.0, 0.0), -1.0)
+    if !ray_query_committed_hit(q) { return none_met }
+    entry = vec4s_at_i(cuts, ray_hit_index(q))
+    if entry.z <= 0.0 { return none_met }
+    each = if (entry.w < 0.0) { 2 } else { 1 }
+    row = int_of(abs(entry.w)) + ray_hit_triangle(q) * each
+    tail = int_of(vec4s_at_i(cuts, row).w)
+    if int_of(entry.z) + (tail & 63) * 2 * each != own { return none_met }
+    glow = xyz(vec4s_at_i(cuts, own + 1))
+    t = ray_hit_distance(q)
+    if each == 2 {
+        worn = vec4s_at_i(cuts, own + 2)
+        if worn.w > 0.0 {
+            over = vec4s_at_i(cuts, own + 3)
+            at = corner_place(vec4s_at_i(cuts, row + 1), ray_hit_barycentrics(q)) * xy(over)
+            facet = ray_hit_normal(q, packed_normal(tail >> 6, 511))
+            wide = (across.x + across.y * t) * over.z / sqrt(max(abs(dot(facet, dir)), 0.05))
+            glow = glow * small_picture(cuts, int_of(entry.y + worn.z), int_of(worn.w), at, wide)
+        }
+    }
+    return vec4(glow, t)
+}
+
+// A ray sent from `p` on `lobe`'s surface at one of the scene's glowing
+// things, and the light it brings the lobe: the mean of these and of what the
+// lobe's own rays bring (glow_left) is all the light the lobe meets. The
+// thing is drawn by what each may give the lobe, and the ray is sent as often
+// as that would be seen: `seen` is what a light of 1 in the lobe is on the
+// screen, by the least that shows there. Through the air as mirror_light has it.
+@quotable
+glow_light(scene: AccelerationStructure, cuts: Vec4s, lobe: Lobe, p: vec3, n: vec3, reach: float, spread: float, cone: float,
+           ray_frame: int, seen: float, from: vec3, fog: int, fog_start: float, fog_end: float, fog_intensity: float,
+           fog_height: vec4, lamps: Vec4s, air_low: vec4, air_cell: vec4) -> Mirrored {
+    nothing = Mirrored { light: splat4(0.0), far: 65504.0 }
+    origin = p + n * 0.004
+    mirror = reflect(-lobe.v, lobe.n)
+    // How dense the lobe is about a way, near enough to choose by: all but
+    // its facets' lean alike over it.
+    a = lobe.rough * lobe.rough
+    nv = max(dot(lobe.n, lobe.v), 0.001)
+    alike = 0.5 / (nv + sqrt(a * a + (1.0 - a * a) * nv * nv))
+    all = 0.0
+    gives = 0.0
+    taken = -1
+    white = even_noise(ray_frame, 3)
+    pick = white.x
+    // Of a long list a part, another each frame.
+    step_by = glows_step(lobe.count)
+    parts = float_of(step_by)
+    for (k = 0; k < GLOW_LOOKS; k++) {
+        i = int_of(white.z * parts) + k * step_by
+        if i >= lobe.count { break }
+        row = glow_box(lobe.first, i)
+        ball = vec4s_at_i(cuts, row)
+        gap = xyz(ball) - origin
+        // All of it under the surface.
+        if dot(gap, lobe.n) <= -ball.w { continue }
+        way = glow_near(gap, ball.w, mirror)
+        dense = alike * distribution_ggx(lobe.n, normalize(lobe.v + way), lobe.rough)
+        told = vec4s_at_i(cuts, row + 1)
+        one = told.y * glow_share(dense, parts * told.x / max(dot(gap, gap), ball.w * ball.w))
+        if one <= 0.0 { continue }
+        all = all + one
+        chance = one / all
+        if pick < chance {
+            taken = row
+            gives = one
+            pick = pick / chance
+        } else {
+            pick = (pick - chance) / (1.0 - chance)
+        }
+    }
+    if taken < 0 { return nothing }
+    often = min(all * seen, 1.0)
+    if white.y >= often { return nothing }
+    dir = glow_way(cuts, taken, origin, even_noise(ray_frame, 4))
+    if dot(dir, n) <= 0.0 { return nothing }
+    dense_there = lobe_dense(lobe, dir)
+    box = glow_cover(cuts, taken, origin, dir)
+    if dense_there <= 0.0 || box.cover <= 0.0 { return nothing }
+    met = glow_met(scene, cuts, origin, dir, reach, vec2(distance(p, from) * cone, cone + spread * spread),
+                   int_of(vec4s_at_i(cuts, taken + 1).z))
+    if met.w < 0.0 { return nothing }
+    there = (1.0 - smoothstep(reach * 0.85, reach, met.w)) *
+            (1.0 - fog_beyond(p, from, dir, met.w, fog, fog_start, fog_end, fog_intensity, fog_height))
+    if air_cell.w > 0.0 { there = there * air_between(lamps, p, dir, met.w, air_low, air_cell).left }
+    return Mirrored { light: vec4(xyz(met) * (glow_share(dense_there, box.cover * parts) * all / (gives * often) * there), there), far: met.w }
+}
+
+// How much of what stands `far` metres along `dir` from `p` the scene's fog
+// hides beyond what it hides of `p` itself from the eye at `from`.
+@quotable
+fog_beyond(p: vec3, from: vec3, dir: vec3, far: float, fog: int, fog_start: float, fog_end: float, fog_intensity: float,
+           fog_height: vec4) -> float {
+    if fog == 0 { return 0.0 }
+    eyes = distance(p, from)
+    rays = far
+    if fog_height.y > 0.0 {
+        eyes = eyes * fog_height_share(fog_height, from, p)
+        rays = rays * fog_height_share(fog_height, p, p + dir * far)
+    }
+    h1 = smoothstep(fog_start, fog_end, eyes) * fog_intensity
+    h12 = smoothstep(fog_start, fog_end, eyes + rays) * fog_intensity
+    return clamp((h12 - h1) / max(1.0 - h1, 0.0001), 0.0, 1.0)
+}
+
 // The light a mirror sees along `dir`, and how much of it there is (w: 0
 // where it sees nothing within `reach`): what the ray meets (mirror_hit)
 // through the air before it (#1958). The scene's fog over the ray's own way,
@@ -6612,13 +6926,13 @@ struct Mirrored {
 }
 
 @quotable
-mirror_light(scene: AccelerationStructure, cuts: Vec4s, p: vec3, n: vec3, dir: vec3, reach: float,
+mirror_light(scene: AccelerationStructure, cuts: Vec4s, p: vec3, n: vec3, dir: vec3, lobe: Lobe, reach: float,
              spread: float, cone: float, lamps: Vec4s, budget: int, suns: int, key: WorldLight, sky: Texture, sky_map: Texture, rcount: int, rat: vec4[8], rlow: vec4[8],
              rhigh: vec4[8], reflection_maps: TextureArray, from: vec3, fog: int, fog_start: float, fog_end: float, fog_intensity: float,
              fog_height: vec4, fog_radiance: vec3, air_low: vec4, air_cell: vec4, air_colour: vec4,
              probes_on: int, dims: vec4, base: vec4[2], spacing: vec4, atlas: vec4, irradiance_map: Texture,
              distance_map: Texture, state: Vec4s, least: float) -> Mirrored {
-    met = mirror_hit(scene, cuts, p, n, dir, reach, spread, vec2(distance(p, from) * cone, cone + spread * spread), lamps, budget, suns, key, sky, sky_map, rcount, rat, rlow, rhigh, reflection_maps)
+    met = mirror_hit(scene, cuts, p, n, dir, lobe, reach, spread, vec2(distance(p, from) * cone, cone + spread * spread), lamps, budget, suns, key, sky, sky_map, rcount, rat, rlow, rhigh, reflection_maps)
     far = met.w
     there = 1.0 - smoothstep(reach * 0.85, reach, far)
     if far < 0.0 {
@@ -6629,15 +6943,8 @@ mirror_light(scene: AccelerationStructure, cuts: Vec4s, p: vec3, n: vec3, dir: v
     stands = 65504.0
     if there > 0.0 { stands = far }
     if fog != 0 && there > 0.0 {
-        eyes = distance(p, from)
-        rays = far
-        if fog_height.y > 0.0 {
-            eyes = eyes * fog_height_share(fog_height, from, p)
-            rays = rays * fog_height_share(fog_height, p, p + dir * far)
-        }
-        h1 = smoothstep(fog_start, fog_end, eyes) * fog_intensity
-        h12 = smoothstep(fog_start, fog_end, eyes + rays) * fog_intensity
-        light = mix_v3(light, fog_light(fog_radiance, fog_height.w, dir, sky_map), clamp((h12 - h1) / max(1.0 - h1, 0.0001), 0.0, 1.0))
+        light = mix_v3(light, fog_light(fog_radiance, fog_height.w, dir, sky_map),
+                       fog_beyond(p, from, dir, far, fog, fog_start, fog_end, fog_intensity, fog_height))
     }
     if air_cell.w > 0.0 {
         seen = air_between(lamps, p, dir, far, air_low, air_cell)
@@ -6663,9 +6970,11 @@ mirror_light(scene: AccelerationStructure, cuts: Vec4s, p: vec3, n: vec3, dir: v
 // red half and a blue one were both purple (#1726); and by a texture's mean a
 // wall with its light baked into one was flat (#2043), so what the material
 // wears is read there. `across` is how wide the ray is, metres: where it starts,
-// and by how much it widens in each metre.
+// and by how much it widens in each metre. `lobe` is the one it is a ray of
+// where another ray is sent at what glows (glow_light), which brings a part
+// of that light.
 @quotable
-mirror_hit(scene: AccelerationStructure, cuts: Vec4s, p: vec3, n: vec3, dir: vec3, reach: float,
+mirror_hit(scene: AccelerationStructure, cuts: Vec4s, p: vec3, n: vec3, dir: vec3, lobe: Lobe, reach: float,
            spread: float, across: vec2, lamps: Vec4s, budget: int, suns: int, key: WorldLight, sky: Texture, sky_map: Texture, rcount: int, rat: vec4[8], rlow: vec4[8],
            rhigh: vec4[8], reflection_maps: TextureArray) -> vec4 {
     origin = p + n * 0.004
@@ -6759,7 +7068,9 @@ mirror_hit(scene: AccelerationStructure, cuts: Vec4s, p: vec3, n: vec3, dir: vec
             spec = spec + incoming * mirror_specular(normal, -dir, toward_lamp, f0, f90, width)
         }
     }
-    radiance = spec + xyz(glow) + xyz(surface) * light * ((1.0 - surface.w) / 3.14159265)
+    shines = xyz(glow)
+    if lobe.count > 0 && glow.x + glow.y + glow.z > 0.0 { shines = shines * glow_left(cuts, lobe, own, origin, dir, t) }
+    radiance = spec + shines + xyz(surface) * light * ((1.0 - surface.w) / 3.14159265)
     // Close a metallic hit with the prefiltered environment, without
     // launching another reflection ray.
     if surface.w > 0.0 {
@@ -7564,32 +7875,106 @@ even_noise(ray_frame: int, salt: int) -> vec3 {
     at = floor_v2(frag_coord())
     from = cell_random(vec3(at.x, at.y, float_of(salt)))
     turn = float_of(ray_frame % 1024)
-    return vec3(fract(from.x + turn * 0.7548776662), fract(from.y + turn * 0.5698402910), from.z)
+    return vec3(fract(from.x + turn * 0.7548776662), fract(from.y + turn * 0.5698402910), fract(from.z + turn * 0.6180339887))
 }
 
-// A way out of a surface's lobe about `n` for the eye along `v`, by the two
-// numbers in `white`: the reflection off one of its facets the eye sees, by
-// their share of what it sees (GGX's visible normals: Heitz, JCGT 2018, as
-// Dupuy and Benyoub sample them, "Sampling Visible GGX Normals with Spherical
-// Caps", 2023). Drawn so, the mean of what the rays find is what the
-// split-sum table scales (sky_lit_probed), with no weight of its own. One
-// that goes under the triangle (`face`) is turned back over it.
+// How many facets lobe_way chooses one from.
+const LOBE_FACETS = 8.0
+
+// A way out of a surface's lobe about `n` for the eye along `v`, by the
+// numbers in `white`: the reflection off one of its facets, by the share of
+// the light the eye gets that comes off it. Drawn so, the mean of what the
+// rays find is what the split-sum table scales (sky_lit_probed), with no
+// weight of its own.
+//
+// A few are drawn by how much of what the eye sees they are (GGX's visible
+// normals: Heitz, JCGT 2018, as Dupuy and Benyoub sample them, "Sampling
+// Visible GGX Normals with Spherical Caps", 2023), and one of those is taken
+// by what it reflects, `f0` face on to `f90` at a graze, and by how much of
+// that the others let past. Each takes the place of the one before as often as
+// its share is of that one's (Liu, "Metropolized Independent Sampling with
+// Comparisons to Rejection Sampling and Importance Sampling", 1996). They have
+// to be drawn apart for that: a step along from each other they were chosen 15
+// to 40 % wrong. The last is `white`'s own, and where they are all alike, on a
+// metal or a surface looked down on, it is the one: the even steps a pixel's
+// numbers go by from a frame to the next are its rays' too, which a history of
+// them needs. On a wet road seen low the facets that stand up to the eye are
+// most of what it sees and reflect a third of what the flat ones do: with a ray
+// for each alike, a post in a road was half as dark as in a real one (#2133).
+// One that goes under the triangle (`face`) meets the surface again, and is
+// taken only where there is no other, turned back over it.
 @quotable
-lobe_way(n: vec3, v: vec3, rough: float, face: vec3, white: vec3) -> vec3 {
+lobe_way(n: vec3, v: vec3, rough: float, face: vec3, white: vec3, f0: float, f90: float) -> vec3 {
     side = normalize(cross(n, if (abs(n.y) < 0.9) { vec3(0.0, 1.0, 0.0) } else { vec3(1.0, 0.0, 0.0) }))
     up = cross(side, n)
     a = rough * rough
     // The eye where the lobe is a half sphere, and a normal of the cap it sees.
-    eye_at = normalize(vec3(a * dot(v, side), a * dot(v, up), max(dot(v, n), 0.001)))
-    turn = 6.2831853 * white.x
-    z = (1.0 - white.y) * (1.0 + eye_at.z) - eye_at.z
+    nv = max(dot(v, n), 0.001)
+    eye_at = normalize(vec3(a * dot(v, side), a * dot(v, up), nv))
+    eye_shut = sqrt(1.0 + a * a * (1.0 / (nv * nv) - 1.0))
+    own = lobe_facet(n, v, face, side, up, a, eye_at, eye_shut, white, f0, f90)
+    // What no facet's share is over: one that sends the light out over the
+    // triangle leans from the eye by half the way between them at the most.
+    edge = clamp(dot(v, face), 0.0, 1.0)
+    most = 1.0 - sqrt(max(0.5 - 0.5 * sqrt(1.0 - edge * edge), 0.0))
+    if own.w > 0.0 && white.z * (f0 + (f90 - f0) * most * most * most * most * most) < own.w { return xyz(own) }
+    taken = xyz(own) - face * (2.0 * min(dot(xyz(own), face), 0.0))
+    held = 0.0
+    whose = vec3(floor(white.x * 16777216.0), floor(white.y * 16777216.0), floor(white.z * 1048576.0) * LOBE_FACETS)
+    k = 1.0
+    while k < LOBE_FACETS {
+        at = cell_random(whose + vec3(0.0, 0.0, k))
+        one = lobe_facet(n, v, face, side, up, a, eye_at, eye_shut, at, f0, f90)
+        if at.z * held < one.w {
+            taken = xyz(one)
+            held = one.w
+        }
+        k = k + 1.0
+    }
+    if white.z * held < own.w { return xyz(own) }
+    return taken
+}
+
+// The lobe the one ray of a wet surface goes by, and in y how much of what
+// the surface mirrors that ray stands for (#2133). The water over it is a
+// mirror `film` rough, what stands out of the water another, `stones` rough,
+// and at a graze, where a wet road is looked at, the water sends the eye most
+// of the light: one lobe of the two's mean roughness blurs its mirror for the
+// sake of stones that send little. So each counts by how much of the
+// surface it is, the water `over` of it, and by what the split-sum table says
+// it sends. The water earns its ray whatever roughens it, as still water does
+// (0.08); the stones as far as a ray is sent for so rough a surface (`limit`).
+// The rest is the sky's and the probes', at the mean roughness. Both go over
+// into the dry surface's own as the water goes.
+@quotable
+wet_lobes(over: float, film: float, stones: float, limit: float, f0: float, f90: float, ndotv: float, brdf_lut: Texture) -> vec2 {
+    by_film = xy(texture_lod(brdf_lut, vec2(ndotv, film), 0.0))
+    by_stones = xy(texture_lod(brdf_lut, vec2(ndotv, stones), 0.0))
+    films = over * (f0 * by_film.x + f90 * by_film.y)
+    share = films / max(films + (1.0 - over) * (f0 * by_stones.x + f90 * by_stones.y), 0.000001)
+    of_film = share * (1.0 - smoothstep(limit * 0.5, limit, 0.08))
+    of_stones = (1.0 - share) * (1.0 - smoothstep(limit * 0.5, limit, stones))
+    asked = of_film + of_stones
+    if asked <= 0.0 { return vec2(stones, 0.0) }
+    return vec2(mix(stones, film, of_film / asked), asked)
+}
+
+// The way off one of the lobe's facets the eye sees, drawn by `at`, and in w
+// its share (lobe_way): 0 for one that goes under the triangle.
+@quotable
+lobe_facet(n: vec3, v: vec3, face: vec3, side: vec3, up: vec3, a: float, eye_at: vec3, eye_shut: float, at: vec3, f0: float,
+           f90: float) -> vec4 {
+    turn = 6.2831853 * at.x
+    z = (1.0 - at.y) * (1.0 + eye_at.z) - eye_at.z
     ring = sqrt(clamp(1.0 - z * z, 0.0, 1.0))
     half_way = vec3(ring * cos(turn), ring * sin(turn), z) + eye_at
     facet = normalize(side * (a * half_way.x) + up * (a * half_way.y) + n * max(half_way.z, 0.0001))
     way = reflect(-v, facet)
-    under = dot(way, face)
-    if under < 0.0 { way = way - face * (2.0 * under) }
-    return way
+    if dot(way, face) <= 0.0 { return vec4(way, 0.0) }
+    graze = 1.0 - clamp(dot(v, facet), 0.0, 1.0)
+    low = max(dot(way, n), 0.001)
+    shut = sqrt(1.0 + a * a * (1.0 / (low * low) - 1.0))
+    return vec4(way, (f0 + (f90 - f0) * graze * graze * graze * graze * graze) * (1.0 + eye_shut) / (shut + eye_shut))
 }
 
 // How much of what is around a clear coat reflects to the eye, as
