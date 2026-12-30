@@ -267,7 +267,7 @@ Through a stand, a walk, a side step, a turn and a stop (`test_anim_pipeline`, 2
 
 ## Secondary motion
 
-`animator.springs(a)` (`ae3d.springs`, #989): spring chains and jiggle for hair, a ponytail, a tail, straps, a held lantern, as UE5's AnimDynamics and VRM's spring bones. Each joint aims at a point mass pulled toward where the pose puts it, by semi-implicit Euler with damping and drag taken implicitly (no setting is unstable), held at the joint's length and put out of the chain's colliders. A free chain comes within e^-1 of rest in 2 / (damping + drag) seconds. Run after the IK, on the job pool, the same to the bit run to run and on every platform (core's fdlibm math). At a slower rate (`set_every`) the chains are off, each tail following its pose. A VRM file's own spring bones are read with `springs.from_scene`. `tests/test_springs.ae` holds it.
+`animator.springs(a)` (`ae3d.springs`, #989): spring chains and jiggle for hair, a ponytail, a tail, straps, a held lantern, as UE5's AnimDynamics and VRM's spring bones. Each joint aims at a point mass pulled toward where the pose puts it, by semi-implicit Euler with damping and drag taken implicitly (no setting is unstable), held at the joint's length and put out of the chain's colliders. A free chain comes within e^-1 of rest in 2 / (damping + drag) seconds. Run after the IK, on the job pool, the same to the bit run to run and on every platform (core's fdlibm math). At a slower rate (`set_every`) the chains step as far as the pose does, down to 20 poses a second; at fewer they are off, each tail following its pose. A VRM file's own spring bones are read with `springs.from_scene`. `tests/test_springs.ae` holds it.
 
 ## The figure's own player, below the animator
 

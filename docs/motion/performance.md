@@ -64,7 +64,7 @@ A get-up's planning spreads its work over the pool (#1056): each joint's way rou
 A figure's motion at three levels, the same clip data at each:
 
 1. **The graph every step**, for the figures that matter most.
-2. **The graph one step in 2, 4 or 8** (`animator.set_every`), each step drawn between its last two evaluations, for the ones further off. Their spring chains are off and their feet unlocked.
+2. **The graph one step in 2, 4 or 8** (`animator.set_every`), each step drawn between its last two evaluations, for the ones further off. What such a figure leaves out goes by the seconds between its poses and not by its steps: at 20 poses a second or more its spring chains swing, its arms are kept off its body, a limp times its steps and its feet are locked; at fewer they are not. `animlod.screen_every` and the budget give their rates for 60 steps a second, and in a world of another step as many as come to the same poses a second (`screen_every`'s last argument is the step).
 3. **A crowd instance**: a position, a heading and a phase, posed on the GPU from a pose bank baked from the figure's own graph, so a crowd figure is the cheap level of the very motion the full figure plays, not a clip imported a second time.
 
 ### Not posed while nothing shows it
