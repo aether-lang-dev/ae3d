@@ -1,5 +1,11 @@
-### Added
+### A 2D page can be shapes in the world, sharp up close, bent, waving or pulled apart
 
-- `ae3d.pageshapes`: a 2D page (`ae3d.scene2d`) as shapes in the world instead of a texture. Edges stay sharp at any distance. The page can go round a cylinder, wave as a flag, or be pulled apart by shape or by `scene_id`, and a ray says which shape it meets on any of them.
-- `ae3d.polycut`: outlines, by either fill rule and inside clips, cut into triangles that meet without gaps or overlaps.
-- `examples/page_shapes.ae` (a can's label, a compass coming apart, a flag, a box and a floor of pages) and `examples/rules.ae` (a sunflower, a tree and starlings, each a rule of a few lines).
+- `ae3d.pageshapes` makes every shape of an `ae3d.scene2d` page triangles in
+  the world instead of a texture: an edge is an edge at any distance. The page
+  goes round a cylinder, waves as a flag, or comes apart by shape or by
+  `scene_id`, and `pageshapes.at` says which shape a ray meets on any of them.
+- `ae3d.polycut` cuts outlines, by either fill rule and inside clips, into
+  triangles that meet without gaps and cover nowhere twice.
+- `examples/page_shapes.ae`: a can's label, a compass coming apart, a flag, a
+  box and a floor of pages. `examples/rules.ae`: a sunflower, a tree and
+  starlings, each a rule of a few lines.
