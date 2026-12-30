@@ -7,6 +7,7 @@
 #   linux-3: the fog past its reach (#1320) and the impostors, then the fog's
 #            test over the grid's history read as it was (#2213), which has to
 #            fail
+#   linux-5: the crowds in the depth prepass (#2193)
 # The patch and the suites' outputs go up as each job's artifact.
 branch=feat/graphics-round-2
 old=
@@ -22,6 +23,8 @@ case "$(uname -s) ${AE3D_CI_TIER:-} ${AE3D_CI_SHARD:-}" in
         old=test_fog_to_horizon
         file=src/ae3d/shaders/module.ae
         was='s|vec3 coord = vec3(was, s / range.w);|vec3 coord = vec3(was, (s - 0.5) / range.w);|' ;;
+    "Linux suites 4/6")
+        suites="test_crowd_prepass test_posed_levels test_vk_prepass" ;;
     *) echo "nothing to do on this runner"; exit 0 ;;
 esac
 run() {  # SUITE NAME
@@ -35,7 +38,7 @@ run() {  # SUITE NAME
     env AE3D_BACKENDS=vulkan timeout 600 "./build/$1" >"$out/$2.txt" 2>&1
     echo "== $2 exit $? in $(($(date +%s) - began)) s: $(grep -acE '^ *ok ' "$out/$2.txt") ok, $(grep -acE '^ *FAIL' "$out/$2.txt") failed"
     case $1 in
-        test_strand_sheets | test_bumps_far | test_fog_to_horizon) cut -c1-400 "$out/$2.txt" | head -60 ;;
+        test_strand_sheets | test_bumps_far | test_fog_to_horizon | test_crowd_prepass) cut -c1-400 "$out/$2.txt" | head -60 ;;
         *) grep -aE "FAIL|SKIP|checks|stale|VUID" "$out/$2.txt" | cut -c1-300 | head -30 ;;
     esac
 }
