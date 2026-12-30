@@ -45,9 +45,9 @@ import ae3d.shaders.depth (camera_sky, camera_unproject)
 import ae3d.gpu (GpuShader, fragment)
 import ae3d.shaderlib (vec2, vec3, vec4, mat4, Texture, texture, texel_fetch, frag_coord, mul, xyz, dot_v2, normalize, cross,
                        distance, sqrt, sin, cos, abs, max, min, clamp, mix, smoothstep, fract, floor, screen_y_sign,
-                       dot, m4_at, length_v3, int_of, uint_of_int, float_of_uint)
+                       dot, m4_at, length_v3, int_of, uint_of_int, float_of_uint, splat3)
 
-exports (ssao, world_at, dither, swept, WIDEST, STEPS)
+exports (ssao, world_at, dither, swept, ssao_step, seen_from, WIDEST, STEPS, DEEPEST, STANDS, SQUARE, OPEN, depth_taken)
 
 // The world position the depth `depth` at screen `uv` was written from.
 @quotable
@@ -88,6 +88,64 @@ const WIDEST = 0.25
 // (#1466: a floor 50 mm over the ground, posts and a wall, 3 m of reach:
 // the cells of the frame off by 1.6 of 255, where no occlusion is by 5.1).
 const STEPS = 8.0
+
+// How deep a thing may be taken to be behind the face the depth shows, in
+// metres, and a sixth of the radius where that is more. The picture does not
+// say. As deep as the reach is wide, which it was, a suspension arm 4 cm thick
+// in front of a road was a wall from the arm to the road, and the road between
+// two of them had 0.39 of the light where rays leave 0.92 (#2149). Half a
+// metre is where the road there comes out right and the foot of a wall, a
+// post and a floor held over the ground stay as near the rays as they were.
+const DEEPEST = 0.5
+
+// How much deeper than wide a thing is taken to be where the eye looks straight
+// down on the surface behind it: ten times its width for each metre of it, and
+// ten times at the most. Seen so a thing shows its top alone, and mostly it
+// stands on what it is over. With DEEPEST alone the foot of a barrier a metre
+// high, seen from an aerial, had 0.90 of the light where rays leave 0.59, and a
+// thing's shade went from under it. The thinnest hang free: arms 4 cm thick
+// seen from above leave the road 0.84 where rays leave 0.89. All of it straight
+// on and none from 45 degrees, where a thing shows its side.
+const STANDS = 10.0
+
+// From how squarely the eye sees the surface, 0 along it to 1 straight on.
+const SQUARE = 0.7
+
+// How deep a thing `wide` metres wide is taken to be, `over` how much it is
+// looked down on.
+@quotable
+depth_taken(wide: float, over: float, radius: float) -> float {
+    return min(wide * (1.0 + over * min(wide * STANDS, STANDS - 1.0)),
+               mix(max(DEEPEST, radius / 6.0), radius * 2.0, over))
+}
+
+// No edge in sight: wider than any thing.
+const OPEN = 1000000.0
+
+// How many pixels off sample `j` of a side is: more of them close in, where a
+// step or a foot shadows, and none in the pixel itself.
+@quotable
+ssao_step(j: float, seed: float, spread: float) -> float {
+    f = (j + seed) / STEPS
+    return max(f * f * spread, j + 1.0)
+}
+
+// What the depth shows at `at`, taken to its pixel's middle, where its depth
+// is: from `p` to it, and in w how far from the eye it is (0 off the picture,
+// OPEN in the sky).
+@quotable
+seen_from(depth: Texture, inv_view_projection: mat4, view_projection: mat4, p: vec3, at: vec2, px: vec2) -> vec4 {
+    uv = vec2((floor(at.x) + 0.5) * px.x, (floor(at.y) + 0.5) * px.y)
+    if uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 {
+        return vec4(splat3(0.0), 0.0)
+    }
+    d = texture(depth, uv).x
+    if camera_sky(d) {
+        return vec4(splat3(0.0), OPEN)
+    }
+    q = world_at(inv_view_projection, uv, d)
+    return vec4(q - p, mul(view_projection, vec4(q, 1.0)).w)
+}
 
 ssao(depth: Texture, hidden: Texture, hides: float, screen_size: vec2, radius: float, intensity: float,
      inv_view_projection: mat4, view_projection: mat4, view_pos: vec3, frame: float) -> *GpuShader {
@@ -163,52 +221,81 @@ ssao(depth: Texture, hidden: Texture, hides: float, screen_size: vec2, radius: f
         laid = laid / weight
         along = cross(laid, axis)
         uint32 filled = uint_of_int(0)
-        k = 0.0
-        while k < STEPS * 2.0 {
-            side = if (k < STEPS) { 1.0 } else { -1.0 }
-            j = if (k < STEPS) { k } else { k - STEPS }
-            k = k + 1.0
-            f = (j + seed) / STEPS
-            // More samples close in, where a step or a foot shadows, and none
-            // in the pixel itself; each at a pixel's middle, where its depth
-            // is.
-            off = way * (side * max(f * f * spread, j + 1.0))
-            at = vec2((floor(fc.x + off.x) + 0.5) * px.x, (floor(fc.y + off.y) + 0.5) * px.y)
-            if at.x < 0.0 || at.x > 1.0 || at.y < 0.0 || at.y > 1.0 {
-                continue
+        // The metres a pixel covers at a metre from the eye, and how much things
+        // are looked down on.
+        fine = radius / max(pixels * depth_of, 0.000001)
+        over = smoothstep(SQUARE, 1.0, dot(n, toward))
+        side = 1.0
+        while side > -2.0 {
+            // In from the farthest sample of the side to the pixel, each with
+            // the next one in beside it: how far out the thing it is on ends.
+            ends = OPEN
+            j = STEPS - 1.0
+            out_at = ssao_step(j, seed, spread)
+            found = seen_from(depth, inv_view_projection, view_projection, p, fc + way * (side * out_at), px)
+            while j >= 0.0 {
+                f = (j + seed) / STEPS
+                in_at = 0.0
+                next = vec4(splat3(0.0), depth_of)
+                if j > 0.0 {
+                    in_at = ssao_step(j - 1.0, seed, spread)
+                    next = seen_from(depth, inv_view_projection, view_projection, p, fc + way * (side * in_at), px)
+                }
+                j = j - 1.0
+                delta = xyz(found)
+                w = found.w
+                held_at = out_at
+                outer = ends
+                // A thing ends between two samples where one is farther from
+                // the eye than the other by more than they are apart there:
+                // halfway, for all that is known. Where the next one in is
+                // still on it, it may go on to the pixel, or past it where the
+                // pixel is no farther off itself.
+                apart_at = (held_at - in_at) * fine
+                starts = if (depth_of - w > held_at * fine * w) { 0.0 } else { -OPEN }
+                if next.w - w > apart_at * w {
+                    starts = (held_at + in_at) * 0.5
+                }
+                if w - next.w > apart_at * next.w {
+                    ends = (held_at + in_at) * 0.5
+                } else if next.w - w > apart_at * w {
+                    ends = OPEN
+                }
+                found = next
+                out_at = in_at
+                if w <= 0.0 || w >= OPEN {
+                    continue
+                }
+                // Out to the radius for some samples and in from there by up
+                // to a quarter for the others, so a thing leaves reach a
+                // sample at a time and not at once.
+                reach = radius * (1.0 - 0.25 * fract(seed * 13.0 + f * 7.0))
+                // From the face the depth shows to the back it does not, by how
+                // wide the thing is in the slice. Where one of its sides is not
+                // in sight, as of a wall from its foot, it is as deep as a thing
+                // is taken to be at all. Of that span only what lies in reach
+                // shadows.
+                deep = depth_taken((outer - starts) * fine * w, over, radius)
+                nearer = dot(delta, toward)
+                apart = dot(delta, delta) - nearer * nearer
+                if apart >= reach * reach {
+                    continue
+                }
+                half_way = sqrt(reach * reach - apart)
+                into = max(nearer - half_way, 0.0)
+                out = min(min(nearer + half_way, radius * 2.0), deep)
+                if into >= out {
+                    continue
+                }
+                front = swept(delta - toward * into, laid, along, side)
+                back = swept(delta - toward * out, laid, along, side)
+                first = int_of(min(front, back) * 32.0 + 0.5)
+                sectors = int_of(max(front, back) * 32.0 + 0.5) - first
+                if sectors > 0 {
+                    filled = filled | ((uint_of_int(-1) >> (32 - sectors)) << first)
+                }
             }
-            sd = texture(depth, at).x
-            if camera_sky(sd) {
-                continue
-            }
-            delta = world_at(inv_view_projection, at, sd) - p
-            // Out to the radius for some samples and in from there by up to a
-            // quarter for the others, so a thing leaves reach a sample at a
-            // time and not at once.
-            reach = radius * (1.0 - 0.25 * fract(seed * 13.0 + f * 7.0))
-            // From the face the depth shows to the back it does not, taken to
-            // be as deep as the reach is wide: what a sample hides is unknown,
-            // and the ground seen at a slant is nearly all behind the samples.
-            // Of that span only what lies in reach shadows, and a wall's foot
-            // seen from over it is found under a top too far up to shadow it.
-            nearer = dot(delta, toward)
-            apart = dot(delta, delta) - nearer * nearer
-            if apart >= reach * reach {
-                continue
-            }
-            half_way = sqrt(reach * reach - apart)
-            into = max(nearer - half_way, 0.0)
-            out = min(nearer + half_way, radius * 2.0)
-            if into >= out {
-                continue
-            }
-            front = swept(delta - toward * into, laid, along, side)
-            back = swept(delta - toward * out, laid, along, side)
-            first = int_of(min(front, back) * 32.0 + 0.5)
-            sectors = int_of(max(front, back) * 32.0 + 0.5) - first
-            if sectors > 0 {
-                filled = filled | ((uint_of_int(-1) >> (32 - sectors)) << first)
-            }
+            side = side - 2.0
         }
         // How many of the thirty two are filled.
         filled = filled - ((filled >> 1) & uint_of_int(1431655765))

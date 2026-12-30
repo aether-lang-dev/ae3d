@@ -89,6 +89,12 @@ ends the run with `ae3d: the Vulkan frames cannot be shown any more
 (...); the run ends` (`vulkan.frames_lost()`), where it used to go on
 asking for frames that never came, at a whole core, for ever.
 
+A frame whose fence does not come in 30 s ends the run the same way. The card
+may then never finish, and nothing it reads can be freed: if it has still not
+finished 2 s after `engine.free` begins, the process ends there with exit code
+1 and says so, where it used to stay for ever behind a frozen window (#2072).
+Save what must be saved between `engine.run` and `engine.free`.
+
 ## Building a program
 
 With the toolchain alone, from the repository root:
