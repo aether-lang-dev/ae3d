@@ -35,6 +35,11 @@
 // pedal. `listen_begin`, and `heard` says which button was pressed or which
 // axis moved, to bind.
 //
+// A gamepad is one of them too, by its raw axes, and by the names every pad
+// shares as well: `pad`, `pad_axis`, `pad_button`, through the mapping of its
+// make and model (ae3d.gamepad). With several plugged in, or one behind a
+// wheel, `pad` is the one last used, or the one asked for by its key.
+//
 // Nothing here needs a device: `plug` is one with any axes and buttons, set
 // by a test, a replay or an agent, over the real one of its key if there is
 // one.
@@ -42,7 +47,10 @@ import std.list
 import std.heap
 import std.string
 import std.math
+import std.os
 import ae3d.platform
+import ae3d.gamepad
+import ae3d.gamepad (Mapping)
 
 exports (
     Sticks, Device, Calibration,
@@ -50,6 +58,7 @@ exports (
     joystick_new, joystick_free, poll,
     count, at, find, connected, name_of, remember,
     raw, value, moved, button_down,
+    pad, pad_axis, pad_button, map_gamepad,
     calibration_new, calibration_free, calibration_of, calibration_count, calibration_at, forget_calibrations, uncalibrate,
     set_centred, set_pedal, set_inverted, set_deadzone, set_power, shape,
     calibrate_begin, calibrate_end, calibrate_cancel, calibrating,
@@ -81,6 +90,10 @@ const PEDAL_REST = 0.25
 // How far an axis goes from where it was, of its raw range of 2, to be the
 // one the player means: past a hand resting on it, well short of the end.
 const HEARD_TRAVEL = 0.25
+// A pad is in use when one of its buttons goes down or one of its axes goes
+// this much further from its rest: a quarter of a stick's way from the
+// middle, past a worn stick's drift.
+const USED_TRAVEL = 0.25
 
 // What an axis's raw values mean. Keyed by device and axis, so it is there
 // before the device is.
@@ -102,7 +115,15 @@ struct Device {
     name: string
     id: int             // GLFW's, -1 for one only made
     made: bool          // set by hand: the real one, if any, is not read
-    gamepad: bool       // GLFW has a mapping for it too
+    gamepad: bool       // it has a mapping: a pad, read by names too
+    // A gamepad's axes and buttons by their names (ae3d.gamepad), as of the
+    // last poll; where its axes were when it was last seen used; and the
+    // poll it was last used in, 0 for not yet.
+    pad_axes: float[]
+    pad_buttons: int[]
+    pad_base: float[]
+    pad_read: bool
+    used: int
     axis_count: int
     button_count: int
     // What the next poll takes, and what the last one took.
@@ -140,6 +161,11 @@ struct Sticks {
     heard_key: string
     heard_which: int
     heard_by: float
+    mappings: ptr       // list of *Mapping: the game's own, and those made pads needed
+    polls: int
+    // One pad's poll as it is read.
+    new_axes: float[]
+    new_buttons: int[]
 }
 
 joystick_new() -> *Sticks {
@@ -149,6 +175,9 @@ joystick_new() -> *Sticks {
     t.known = list.new()
     t.pass_key = ""
     t.heard_key = ""
+    t.mappings = list.new()
+    t.new_axes = pad_floats()
+    t.new_buttons = pad_ints()
     return t
 }
 
@@ -169,8 +198,19 @@ joystick_free(t: *Sticks) {
         k = k + 1
     }
     list.free(t.known)
+    k = 0
+    while k < list.size(t.mappings) {
+        gamepad.free(list.get_raw(t.mappings, k) as *Mapping)
+        k = k + 1
+    }
+    list.free(t.mappings)
+    free(t.new_axes)
+    free(t.new_buttons)
     heap.free(t)
 }
+
+pad_floats() -> float[] { return (calloc(gamepad.AXES, 8) as float[])[0..gamepad.AXES] }
+pad_ints() -> int[] { return (calloc(gamepad.BUTTONS, 4) as int[])[0..gamepad.BUTTONS] }
 
 // --- the devices ----------------------------------------------------------------------------
 
@@ -228,12 +268,18 @@ device_new(key: string, guid: string, name: string) -> *Device {
     d.guid = string.copy(guid)
     d.name = string.copy(name)
     d.id = ABSENT
+    d.pad_axes = pad_floats()
+    d.pad_buttons = pad_ints()
+    d.pad_base = pad_floats()
     return d
 }
 
 device_free(d: *Device) {
     if d == null { return }
     drop_cells(d)
+    free(d.pad_axes)
+    free(d.pad_buttons)
+    free(d.pad_base)
     heap.free(d)
 }
 
@@ -331,6 +377,7 @@ drop(t: *Sticks, d: *Device) {
 // buttons. With `live` false the real ones are as if unplugged, for a
 // replay.
 poll(t: *Sticks, live: bool) {
+    t.polls = t.polls + 1
     id = 0
     while id < platform.JOYSTICKS {
         d = by_id(t, id)
@@ -356,6 +403,7 @@ poll(t: *Sticks, live: bool) {
             platform.joystick_buttons(d.id, d.next_buttons, d.button_count)
         }
         take(d)
+        pad_take(t, d)
         if t.passing && string.equals(t.pass_key, d.key) == 1 { pass_take(t, d) }
         k = k + 1
     }
@@ -403,6 +451,120 @@ held_to(v: float, low: float, high: float) -> float {
     if v < low { return low }
     if v > high { return high }
     return v
+}
+
+// --- gamepads -------------------------------------------------------------------------------
+
+// The mapping of a make and model: the game's own line for it, or the one
+// all XInput devices have. Null for a device that is no pad.
+mapping_of(t: *Sticks, guid: string) -> *Mapping {
+    k = 0
+    while k < list.size(t.mappings) {
+        m = list.get_raw(t.mappings, k) as *Mapping
+        if string.equals(m.guid, guid) == 1 { return m }
+        k = k + 1
+    }
+    m = gamepad.builtin(guid)
+    if m != null { list.add_raw(t.mappings, m) }
+    return m
+}
+
+// A line of the game controller database, for a pad GLFW does not know or
+// has wrong: read by it from now on, plugged in or made by hand. A line that
+// names another system is not taken, as GLFW does not. True if it was.
+map_gamepad(t: *Sticks, line: string) -> bool {
+    m = gamepad.parse(line, os.platform())
+    if m == null { return false }
+    k = list.size(t.mappings) - 1
+    while k >= 0 {
+        old = list.get_raw(t.mappings, k) as *Mapping
+        if string.equals(old.guid, m.guid) == 1 {
+            list.remove(t.mappings, k)
+            gamepad.free(old)
+        }
+        k = k - 1
+    }
+    list.add_raw(t.mappings, m)
+    _known = platform.gamepad_map(line)
+    return true
+}
+
+// A device's poll read as a pad's, where it is one, and whether that was a
+// use of it. A real one is read by GLFW, one made by hand by its mapping.
+pad_take(t: *Sticks, d: *Device) {
+    axes = t.new_axes
+    buttons = t.new_buttons
+    if d.made {
+        m = mapping_of(t, d.guid)
+        d.gamepad = m != null
+        if m != null { gamepad.read(m, d.axes, d.axis_count, d.buttons, d.button_count, axes, buttons) }
+    } else {
+        d.gamepad = platform.gamepad_read(d.id, axes, buttons)
+    }
+    if !d.gamepad {
+        d.pad_read = false
+        return
+    }
+    was_axes = d.pad_axes
+    was_down = d.pad_buttons
+    base = d.pad_base
+    using = false
+    k = 0
+    while k < gamepad.BUTTONS {
+        if d.pad_read && buttons[k] == 1 && was_down[k] == 0 { using = true }
+        was_down[k] = buttons[k]
+        k = k + 1
+    }
+    k = 0
+    while k < gamepad.AXES {
+        rest = 0.0
+        if k >= gamepad.LEFT_TRIGGER { rest = 0.0 - 1.0 }
+        v = axes[k]
+        if !d.pad_read { base[k] = v }
+        // Further from rest than it was by a quarter: a use. Let go again is
+        // none, but the next push counts from there.
+        if far(v, rest) > far(base[k], rest) + USED_TRAVEL {
+            using = true
+            base[k] = v
+        } else if far(v, rest) < far(base[k], rest) || far(v, base[k]) > USED_TRAVEL {
+            base[k] = v
+        }
+        was_axes[k] = v
+        k = k + 1
+    }
+    d.pad_read = true
+    if using { d.used = t.polls }
+}
+
+// The gamepad a player holds, as of the last poll: the one of `key`, or for
+// "" the one last used, the first plugged in until one is. Null for none.
+pad(t: *Sticks, key: string) -> *Device {
+    best = null as *Device
+    k = 0
+    while k < list.size(t.devices) {
+        d = list.get_raw(t.devices, k) as *Device
+        if d.gamepad {
+            if key != "" {
+                if string.equals(d.key, key) == 1 { return d }
+            } else if best == null || d.used > best.used {
+                best = d
+            }
+        }
+        k = k + 1
+    }
+    return best
+}
+
+// A pad's axis and button by GLFW's numbers (ae3d.input's PAD_LEFT_X and
+// PAD_A on): a stick -1 to 1, a trigger -1 let go to 1 pressed.
+pad_axis(d: *Device, which: int) -> float {
+    if d == null || !d.pad_read || which < 0 || which >= gamepad.AXES { return 0.0 }
+    return d.pad_axes[which]
+}
+
+pad_button(d: *Device, which: int) -> bool {
+    if d == null || !d.pad_read || which < 0 || which >= gamepad.BUTTONS { return false }
+    return d.pad_buttons[which] == 1
 }
 
 // --- reading --------------------------------------------------------------------------------
@@ -765,6 +927,15 @@ plug(t: *Sticks, guid: string, name: string, axes: int, buttons: int) -> string 
     if m < 0 { m = 0 }
     size_to(d, n, m)
     d.started = true
+    // A pad starts with its triggers let go, as one picked up does.
+    d.pad_read = false
+    mapping = mapping_of(t, guid)
+    d.gamepad = mapping != null
+    if mapping != null {
+        gamepad.let_go(mapping, d.next_axes, n)
+        gamepad.let_go(mapping, d.first, n)
+        gamepad.let_go(mapping, d.base, n)
+    }
     remember(t, guid, name)
     return string.copy(guid)
 }
@@ -800,6 +971,7 @@ unplug(t: *Sticks, key: string) {
     }
     if t.passing && string.equals(t.pass_key, key) == 1 { calibrate_cancel(t) }
     d.name = platform.joystick_name(d.id)
+    d.pad_read = false
     size_to(d, platform.joystick_axis_count(d.id), platform.joystick_button_count(d.id))
 }
 

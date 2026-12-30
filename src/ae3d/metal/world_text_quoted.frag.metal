@@ -44,6 +44,10 @@ static float3 ae3d_shaders_skydome_display_radiance(float3 shown) {
     return float3(ae3d_shaders_skydome_aces_inverse(ae3d_shaders_skydome_srgb_decode(c.x)), ae3d_shaders_skydome_aces_inverse(ae3d_shaders_skydome_srgb_decode(c.y)), ae3d_shaders_skydome_aces_inverse(ae3d_shaders_skydome_srgb_decode(c.z)));
 }
 
+static float4 ae3d_shaders_skydome_of_most(float2 v, float cover) {
+    return float4(float3(v.x, v.y, 0.0), cover > 0.5 ? 1.0 : 0.0);
+}
+
 static float2 ae3d_shaders_skydome_velocity(float4 now, float4 prev, float2 nudge) {
     if (now.w <= 0.0 || prev.w <= 0.0) {
         return float2(0.0);
@@ -95,6 +99,6 @@ fragment ae_world_text_frag_out ae_world_text_fragment(
     }
     float3 light = ae3d_shaders_skydome_display_radiance(colour) * max(colour, float3(1.0));
     ae_out.out_colour = float4(light, a);
-    ae_out.out_velocity = float4(ae3d_shaders_skydome_velocity(clip_now, clip_prev, jitter), 0.0, 0.0);
+    ae_out.out_velocity = ae3d_shaders_skydome_of_most(ae3d_shaders_skydome_velocity(clip_now, clip_prev, jitter), a);
     return ae_out;
 }
