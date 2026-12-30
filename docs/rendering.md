@@ -4624,6 +4624,33 @@ the two halves the scene pass is drawn in, the nearest of the samples a
 pixel. Both are the depth of what was drawn -- the near figure's real
 silhouette, the picture of a far one -- and neither draws anything twice.
 
+### What a surface leaves alone (Vulkan)
+
+One pixel shader draws every surface: cut and wounded ones, layers, tiles laid
+by the world, coats, damage. Most surfaces have none of it, and still paid for
+the code: registers held for it, and a discard somewhere in it, which puts a
+pixel's depth off until the whole of it has run (#2115). So a pipeline has
+forms. A draw's switches are in six groups (`ae3d.shaders.lit`, `HELD_CUTS`,
+`HELD_GROUND`, `HELD_COAT`, `HELD_DAMAGE`, and of the pixel shader that traces
+`HELD_RAYS` and `HELD_MIRROR`), and a draw that has a whole group off is drawn by
+the form of its pipeline that takes those switches as off, by a specialization
+constant a group (`gpu.holds`). A surface rougher than the reflections' limit
+has the last one off, where nothing makes a pixel of it smoother (a map, water,
+a decal, a coat, a program's surface hook). The driver drops the code behind them;
+the picture is the same one, but for a pixel in some hundreds of thousands that
+rounds to the next step of 255. Over 2560 by 1440 pixels at 4 samples on an RTX
+4070 Ti (`benchmarks/bench_lit_pixel`) a matte surface goes from 0.43 ms to 0.21
+and one with a coat from 0.44 to 0.27.
+
+A form is made when a draw could use it, one at a time beside the frames
+(`ae3d.vkorder`), from the 300th frame on, so a short program never pays for one.
+Until it is there the draw takes the form that holds the most of what it has
+off, or the whole pipeline. A switch turned on is seen the same frame: the
+draw's own uniforms are asked at every draw. `AE3D_FORMS=n`, or
+`vkpipes.set_forms_after(n)`, asks for them from frame n on, and -1 never; a
+software rasteriser has none unless asked. `tests/test_plain_pixels.ae` holds
+the pictures to each other, `benchmarks/bench_lit_pixel.ae` times them.
+
 ### The opaque depth prepass (Vulkan)
 
 The opaque surfaces are drawn twice:
