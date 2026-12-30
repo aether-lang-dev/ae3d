@@ -46,7 +46,7 @@ import std.string
 import std.io
 
 exports (
-    FRAMES, MAX_SETS, PROGRAM_SCENE, PROGRAM_WATER, PROGRAM_COUNT, AUX_SCENE_DEPTH, SCENE_SETS,
+    FRAMES, MAX_SETS, PROGRAM_SCENE, PROGRAM_WATER, PROGRAM_COUNT, AUX_SCENE_DEPTH, AUX_SMALL_DEPTH, SCENE_SETS, small_blocks, set_small,
     clusters_reserve, clusters_lights, clusters_words, clusters_buffer, set_decal_maps,
     start, stop, set_layout, view_layout, world_layout, frame_blocks, frame_sets, scene_sets,
     pool, reset, forget_all, forget_texture, forget_aux, texture_destroy, texture_retire,
@@ -74,6 +74,8 @@ const PROGRAM_WATER = 1
 const PROGRAM_COUNT = 2
 // Asked for at binding 4 in place of a texture handle: the camera depth.
 const AUX_SCENE_DEPTH = 0 - 1
+// The same of the clouds' small target (#1959), an attachment and read at once.
+const AUX_SMALL_DEPTH = 0 - 2
 // A cached set whose texture has been destroyed. Not zero: zero is a
 // texture handle nothing uses, and not -1 alone, which reads as an error.
 const SET_FREE = 0 - 2
@@ -120,6 +122,12 @@ var g_view_layout: ptr = null      // the camera set's
 var g_world_layout: ptr = null     // the world set's
 var g_frame_pool: ptr = null       // the camera and world sets, FRAMES of each
 var g_view_sets: ptr = null        // VkDescriptorSet[FRAMES]
+// The camera's set and block as the clouds' small target has them (#1959): the
+// same but for the size of what is drawn into.
+var g_small_sets: ptr = null       // VkDescriptorSet[FRAMES]
+var g_small_buffers: ptr = null    // *HostBuffer[FRAMES]
+var g_small_on = false
+var g_set_depth: ptr = null        // the depth image's view a cached set names, or null
 var g_world_sets: ptr = null       // VkDescriptorSet[FRAMES]
 var g_view_buffers: ptr = null     // *HostBuffer[FRAMES]: the camera block of each slot, mapped
 var g_world_buffers: ptr = null    // *HostBuffer[FRAMES]: the world block of each slot, mapped
@@ -282,6 +290,9 @@ start() -> bool {
         g_structure_handle = calloc(1, 8)
         g_cell = calloc(4, 8)
         g_view_sets = calloc(FRAMES, 8)
+        g_small_sets = calloc(FRAMES, 8)
+        g_small_buffers = calloc(FRAMES, 8)
+        g_set_depth = calloc(FRAMES * g_set_room, 8)
         g_world_sets = calloc(FRAMES, 8)
         g_view_buffers = calloc(FRAMES, 8)
         g_world_buffers = calloc(FRAMES, 8)
@@ -450,19 +461,19 @@ frame_sets_make(rays: bool) -> bool {
     sizes = calloc(4, sizeof(VkDescriptorPoolSize))
     s0 = sizes as *VkDescriptorPoolSize
     s0.type = vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER
-    s0.descriptorCount = FRAMES * 2
+    s0.descriptorCount = FRAMES * 3
     s1 = (sizes + sizeof(VkDescriptorPoolSize)) as *VkDescriptorPoolSize
     s1.type = vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
-    s1.descriptorCount = FRAMES * 11
+    s1.descriptorCount = FRAMES * 19
     s2 = (sizes + 2 * sizeof(VkDescriptorPoolSize)) as *VkDescriptorPoolSize
     s2.type = vk.DESCRIPTOR_TYPE_STORAGE_BUFFER
-    s2.descriptorCount = FRAMES * 5
+    s2.descriptorCount = FRAMES * 9
     s3 = (sizes + 3 * sizeof(VkDescriptorPoolSize)) as *VkDescriptorPoolSize
     s3.type = vk.DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR
     s3.descriptorCount = FRAMES
     info = calloc(1, sizeof(VkDescriptorPoolCreateInfo)) as *VkDescriptorPoolCreateInfo
     info.sType = vk.STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO
-    info.maxSets = FRAMES * 2
+    info.maxSets = FRAMES * 3
     info.poolSizeCount = 3
     if rays { info.poolSizeCount = 4 }
     info.pPoolSizes = sizes
@@ -478,23 +489,29 @@ frame_sets_make(rays: bool) -> bool {
     world_buffers = (g_world_buffers as ptr[])[0..FRAMES]
     view_sets = (g_view_sets as ptr[])[0..FRAMES]
     world_sets = (g_world_sets as ptr[])[0..FRAMES]
+    small_buffers = (g_small_buffers as ptr[])[0..FRAMES]
+    small_sets = (g_small_sets as ptr[])[0..FRAMES]
     f = 0
     while f < FRAMES {
         view = vkhost.mapped_buffer(vkscene.VIEW_SIZE, vk.BUFFER_USAGE_UNIFORM_BUFFER_BIT)
         world = vkhost.mapped_buffer(vkscene.WORLD_SIZE, vk.BUFFER_USAGE_UNIFORM_BUFFER_BIT)
+        small = vkhost.mapped_buffer(vkscene.VIEW_SIZE, vk.BUFFER_USAGE_UNIFORM_BUFFER_BIT)
+        small_buffers[f] = small as ptr
         view_buffers[f] = view as ptr
         world_buffers[f] = world as ptr
-        if view == null || world == null {
+        if view == null || world == null || small == null {
             vkdevice.fail("the camera's or the world's uniform buffer would not make")
             return false
         }
         view_sets[f] = frame_set_of(g_view_layout)
         world_sets[f] = frame_set_of(g_world_layout)
-        if view_sets[f] == null || world_sets[f] == null {
+        small_sets[f] = frame_set_of(g_view_layout)
+        if view_sets[f] == null || world_sets[f] == null || small_sets[f] == null {
             vkdevice.fail("vkAllocateDescriptorSets failed (the camera's and the world's sets)")
             return false
         }
         buffer_write(view_sets[f], 0, vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER, view.buffer, vkscene.VIEW_SIZE)
+        buffer_write(small_sets[f], 0, vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER, small.buffer, vkscene.VIEW_SIZE)
         buffer_write(world_sets[f], 0, vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER, world.buffer, vkscene.WORLD_SIZE)
         f = f + 1
     }
@@ -587,6 +604,7 @@ grow_sets() {
     surface = calloc(FRAMES * room, 4)
     layer_maps = calloc(FRAMES * room, 4)
     gen = calloc(FRAMES * room, 4)
+    depth = calloc(FRAMES * room, 8)
     f = 0
     while f < FRAMES {
         n = (g_set_count as int[])[0..FRAMES][f]
@@ -601,6 +619,7 @@ grow_sets() {
         memcpy(surface + to * 4, g_set_surface + from * 4, (n * 4) as long)
         memcpy(layer_maps + to * 4, g_set_layer_maps + from * 4, (n * 4) as long)
         memcpy(gen + to * 4, g_set_gen + from * 4, (n * 4) as long)
+        memcpy(depth + to * 8, g_set_depth + from * 8, (n * 8) as long)
         f = f + 1
     }
     free(g_sets)
@@ -612,6 +631,8 @@ grow_sets() {
     free(g_set_surface)
     free(g_set_layer_maps)
     free(g_set_gen)
+    free(g_set_depth)
+    g_set_depth = depth
     g_sets = sets
     g_set_texture = texture
     g_set_normal = normal
@@ -780,10 +801,15 @@ stop() {
     world_buffers = (g_world_buffers as ptr[])[0..FRAMES]
     view_sets = (g_view_sets as ptr[])[0..FRAMES]
     world_sets = (g_world_sets as ptr[])[0..FRAMES]
+    small_buffers = (g_small_buffers as ptr[])[0..FRAMES]
+    small_sets = (g_small_sets as ptr[])[0..FRAMES]
     f = 0
     while f < FRAMES {
         vkhost.host_buffer_free(view_buffers[f] as *HostBuffer)
         vkhost.host_buffer_free(world_buffers[f] as *HostBuffer)
+        vkhost.host_buffer_free(small_buffers[f] as *HostBuffer)
+        small_buffers[f] = null
+        small_sets[f] = null
         view_buffers[f] = null
         world_buffers[f] = null
         view_sets[f] = null
@@ -920,10 +946,42 @@ frame_sets(frame: int, default_texture: int, shadow_view: @keep ptr, shadow_samp
 scene_sets(frame: int, set: @keep ptr) -> ptr {
     sets = (g_scene_cell as ptr[])[0..SCENE_SETS]
     sets[0] = set
-    sets[1] = (g_view_sets as ptr[])[0..FRAMES][frame]
+    sets[1] = if g_small_on { (g_small_sets as ptr[])[0..FRAMES][frame] } else { (g_view_sets as ptr[])[0..FRAMES][frame] }
     sets[2] = (g_world_sets as ptr[])[0..FRAMES][frame]
     return g_scene_cell
 }
+
+// Frame slot `frame`'s camera set for a target of `w` by `h` in place of the
+// scene's: its block and its images as they are now, frame_sets and
+// frame_blocks done. Once a frame, before set_small's first draw is recorded.
+small_blocks(frame: int, w: int, h: int) {
+    view = (g_view_buffers as ptr[])[0..FRAMES][frame] as *HostBuffer
+    small = (g_small_buffers as ptr[])[0..FRAMES][frame] as *HostBuffer
+    if view == null || small == null { return }
+    memcpy(small.mapped, view.mapped, vkscene.VIEW_SIZE as long)
+    size = ((small.mapped + (vkscene.OFF_SCREENSIZE - vkscene.VIEW_FROM)) as f32[])[0..2]
+    size[0] = w as f32
+    size[1] = h as f32
+    count = 11
+    if !vkdevice.ray_query() { count = 8 }
+    places = [1, 2, 3, 4, 5, 9, 10, 11, 6, 7, 8]
+    copies = calloc(count, sizeof(VkCopyDescriptorSet))
+    for k in 0..count {
+        c = (copies + k * sizeof(VkCopyDescriptorSet)) as *VkCopyDescriptorSet
+        c.sType = vk.STRUCTURE_TYPE_COPY_DESCRIPTOR_SET
+        c.srcSet = (g_view_sets as ptr[])[0..FRAMES][frame]
+        c.srcBinding = places[k]
+        c.dstSet = (g_small_sets as ptr[])[0..FRAMES][frame]
+        c.dstBinding = places[k]
+        c.descriptorCount = 1
+    }
+    vk.vkUpdateDescriptorSets(vkhost.device(), 0, null, count, copies)
+    free(copies)
+}
+
+// Whether the draws after this are into that target.
+set_small(on: bool) { g_small_on = on }
+
 pool() -> ptr { return g_pool }
 
 // The pool emptied and the cache with it: every set handed out goes, for a
@@ -1004,7 +1062,7 @@ forget_aux() {
         i = 0
         while i < n {
             c = cell_at(f, i)
-            if banks[c] == AUX_SCENE_DEPTH { textures[c] = SET_FREE }
+            if banks[c] < 0 { textures[c] = SET_FREE }
             i = i + 1
         }
         f = f + 1
@@ -1581,16 +1639,16 @@ image_write(index: int, set: @keep ptr, binding: int, view: @keep ptr, sampler: 
 }
 
 matches(c: int, texture: int, normal_handle: int, bank_handle: int, mask_handle: int,
-        emissive_handle: int, surface_handle: int, layers_handle: int) -> bool {
+        emissive_handle: int, surface_handle: int, layers_handle: int, depth: @keep ptr) -> bool {
     cells = FRAMES * g_set_room
-    return (g_set_texture as int[])[0..cells][c] == texture && (g_set_normal as int[])[0..cells][c] == normal_handle &&
+    return (g_set_depth as ptr[])[0..cells][c] == depth && (g_set_texture as int[])[0..cells][c] == texture && (g_set_normal as int[])[0..cells][c] == normal_handle &&
            (g_set_bank as int[])[0..cells][c] == bank_handle && (g_set_mask as int[])[0..cells][c] == mask_handle &&
            (g_set_emissive as int[])[0..cells][c] == emissive_handle && (g_set_surface as int[])[0..cells][c] == surface_handle &&
            (g_set_layer_maps as int[])[0..cells][c] == layers_handle
 }
 
 // The frame slot's draw set binding `texture` at 1, `normal` at 3, `bank`
-// at 4 -- a texture handle, or AUX_SCENE_DEPTH for the camera depth at
+// at 4 -- a texture handle, or AUX_SCENE_DEPTH (AUX_SMALL_DEPTH) for the camera depth at
 // `depth_view` -- and `mask` at 9: the cached one, or one written now. A set
 // left by a destroyed texture is written again, which is what keeps a scene
 // that swaps textures from exhausting the pool. Null when the pool is out.
@@ -1616,11 +1674,15 @@ set_for(frame: int, texture: int, normal: int, bank: int, default_texture: int, 
     layers_handle = layer_maps
     if !vktexture.valid(layers_handle) { layers_handle = default_array }
     bank_handle = bank
-    if bank_handle == AUX_SCENE_DEPTH {
+    if bank_handle < 0 {
         if depth_view == null || depth_sampler == null { bank_handle = default_texture }
     } else if !vktexture.valid(bank_handle) {
         bank_handle = default_texture
     }
+    // The depth a set names is a camera's: the views share their slots, and a
+    // set made for one of them held another's depth (#1959).
+    depth = null as ptr
+    if bank_handle < 0 { depth = depth_view }
     // Only sets naming the slot's ring now: one that names a ring the slot
     // outgrew this frame was bound by a draw already recorded, and is not
     // written again until the frame's fence has passed (ring_begin).
@@ -1640,7 +1702,7 @@ set_for(frame: int, texture: int, normal: int, bank: int, default_texture: int, 
         c = cell_at(frame, hint)
         g_set_probes = g_set_probes + 1
         if gens[c] == gen && matches(c, texture, normal_handle, bank_handle, mask_handle,
-                                     emissive_handle, surface_handle, layers_handle) {
+                                     emissive_handle, surface_handle, layers_handle, depth) {
             return sets[c]
         }
     }
@@ -1648,7 +1710,7 @@ set_for(frame: int, texture: int, normal: int, bank: int, default_texture: int, 
     while i < n {
         c = cell_at(frame, i)
         if gens[c] == gen {
-            if matches(c, texture, normal_handle, bank_handle, mask_handle, emissive_handle, surface_handle, layers_handle) {
+            if matches(c, texture, normal_handle, bank_handle, mask_handle, emissive_handle, surface_handle, layers_handle, depth) {
                 hints[bucket] = i + 1
                 g_set_probes = g_set_probes + i + 1
                 return sets[c]
@@ -1690,8 +1752,8 @@ set_for(frame: int, texture: int, normal: int, bank: int, default_texture: int, 
     // Binding 4 is the pose bank the crowd vertex shader reads its bones
     // from, or the camera depth; a draw that is neither binds the default
     // texture there and never samples it.
-    if bank_handle == AUX_SCENE_DEPTH {
-        image_write(3, set, 4, depth_view, depth_sampler, read)
+    if bank_handle < 0 {
+        image_write(3, set, 4, depth_view, depth_sampler, if bank_handle == AUX_SMALL_DEPTH { vk.IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL } else { read })
     } else {
         image_write(3, set, 4, vktexture.view(bank_handle), vktexture.sampler_of(bank_handle), read)
     }
@@ -1732,6 +1794,7 @@ set_for(frame: int, texture: int, normal: int, bank: int, default_texture: int, 
     (g_set_emissive as int[])[0..cells][c] = emissive_handle
     (g_set_surface as int[])[0..cells][c] = surface_handle
     (g_set_layer_maps as int[])[0..cells][c] = layers_handle
+    (g_set_depth as ptr[])[0..cells][c] = depth
     (g_set_gen as int[])[0..cells][c] = gen
     hints[bucket] = index + 1
     return set

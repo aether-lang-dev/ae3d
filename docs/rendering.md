@@ -3715,8 +3715,7 @@ has shading rates (`VK_KHR_fragment_shading_rate`). The light, the cover the
 particle's picture gives and its fade where it meets a surface are one value a
 block, so a puff's own rim is in steps of a block. What stands before it is
 tested and what is behind it blended at every pixel, so a pole in front of a
-cloud keeps its edge, which drawing the cloud at half resolution and laying it
-back would not. A block across an edge of a pole fades by what is behind the
+cloud keeps its edge. A block across an edge of a pole fades by what is behind the
 pole; where a puff touches the pole itself, up to a block of the pole beside
 its outline fades by that too. `core.model_set_shade_size(m, 1)`
 shades a model at every pixel, 4 once for 4 by 4; `AE3D_NO_COARSE=1` turns
@@ -3724,6 +3723,38 @@ blocks off. 228 puffs over one another at 1920 by 1080 on an RTX 4070 Ti went
 from 17.8 ms, wet and with every ray on, to 3.7, and shaded a pixel at a time
 they take 11.5; the two pictures are 2 of 255 apart at the most. The path costs
 an opaque pixel 2 to 6 percent of its pass too (#2060).
+
+Many clouds one over another are drawn into a target of half the picture's size
+and laid over it once (#1959, `ae3d.cloudruns`, `ae3d.shaders.cloudlay`), as
+UE5's separate translucency and Unity's off-screen particles are. A puff then
+costs a quarter of the pixels, and one sample in place of the picture's four.
+What keeps the picture:
+
+- **Edges.** The small target has a depth of its own, of each four pixels the
+  nearest and the farthest by turns, as a chessboard, and each of the picture's
+  samples takes the four small pixels about it that lie as deep as it does. A
+  wire a pixel wide before a cloud stays a wire, and the cloud goes on up to it.
+- **Order.** What is see-through and overlaps such clouds on the screen, a pane
+  or a flame, is drawn before or after them as it was: the clouds between two of
+  those are one run, at most four runs a frame. What is beside them ends none.
+- **Light.** What a cloud gives and what it lets through are kept apart until
+  the lay, so the picture is no lighter and no darker.
+- **Motion.** A pixel has the motion of a puff that hides more than half of what
+  is behind it, and else what is behind it keeps its own, as without.
+
+By itself it is done where it pays: where the clouds of a run would fill the
+picture FILL times over. `vulkan.renderer_set_small_clouds(r, mode)` asks for it
+never (`SMALL_CLOUDS_NEVER`) or always (`SMALL_CLOUDS_ALWAYS`), and
+`renderer_small_clouds_laid(r)` is how many runs the last frame laid. It is for
+clouds shaded by blocks (`core.model_set_shade_size` 2 or 4, what a soft cloud
+has by itself) under a camera with perspective; the pipelines are made while
+frames go on, and until they are the clouds are drawn into the picture as before.
+
+A view that is seen small, a mirror or a map, can state a coarser block for its
+clouds: `engine.engine_view_set_cloud_blocks(e, view, 4)` shades them once for 4
+by 4 of its pixels, whatever the models ask, and 0 goes back to theirs.
+
+MEASURED
 
 A CPU emitter moves its particles in the fixed step and writes them to its
 model once a frame, after the last of them (#1962), so a frame that holds three

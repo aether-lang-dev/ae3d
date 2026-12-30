@@ -76,6 +76,7 @@ import ae3d.shaders.taa
 import ae3d.shaders.ssao
 import ae3d.shaders.signal
 import ae3d.shaders.glossy
+import ae3d.shaders.cloudlay
 import ae3d.shaders.hemisphere
 import ae3d.vksignal
 import ae3d.vksignal (Signal)
@@ -121,7 +122,7 @@ exports (frames_lost, stat_cpu_ms, fence_slow, picture_update, picture_update_pa
     start, shutdown, ready, resize, swapchain_again, set_present, present_waits, present_name_now, present_mode_now, frame_begin, frame_end, loading_frame, flush_uploads,
     add_hooks, frame_wait, frame_done, set_fence_wait_ms, hold_fence, frame_bgr, frame_commands, frame_slot, frame_image, frame_view, frame_format,
     remake, frame_offscreen, frame_hosted, frame_copyable, frame_width, frame_height, render_width, render_height, recording, pass_open,
-    offscreen_width, offscreen_height, draw, draw_range, draw_instance_runs, set_additive, set_shade_size, draw_indirect, draw_cut, draw_pulled, draw_sky, draw_sky_frame, cloud_pass, sky_capture_pass, set_screen_quad, set_blend, set_normal_map, set_emissive_map, set_surface_map, set_layer_maps, set_pose_bank, set_copies_moved, set_damage_mask,
+    offscreen_width, offscreen_height, draw, draw_range, draw_instance_runs, set_additive, set_shade_size, clouds_wait, clouds_ready, clouds_begin, clouds_end, CLOUD_RUNS, draw_indirect, draw_cut, draw_pulled, draw_sky, draw_sky_frame, cloud_pass, sky_capture_pass, set_screen_quad, set_blend, set_normal_map, set_emissive_map, set_surface_map, set_layer_maps, set_pose_bank, set_copies_moved, set_damage_mask,
     set_face_culling, set_shadows, shadows, shadow_begin, shadow_draw, shadow_end, shadow_viewport, cascades_done, shadow_done, lighting_done,
     lamp_shadow_begin, lamp_shadow_tile, lamp_static_begin, lamp_copy, lamp_shadow_generation,
     shelter_begin, shelter_still_begin, shelter_copy, shelter_done, set_shelter_faces,
@@ -793,9 +794,12 @@ commands_now() -> ptr { return (g_commands as ptr[])[0..FRAMES][g_frame] }
 // Count only the primary camera's opaque colour draws (0), sky (1) and
 // blended draws (2, the last). Begin and end inside the same render pass
 // even when no geometry is visible.
-begin_fragments(index: int) {
+//
+// `across` is for draws over more than one pass (the clouds', clouds_begin): the
+// count then begins with no pass open and ends with none.
+begin_fragments(index: int, across: bool = false) {
     if g_fragments == null || g_view_frame || !vkhost.recording() { return }
-    open_scene_pass()
+    if !across { open_scene_pass() }
     vk.vkCmdBeginQuery(commands_now(), g_fragments, g_frame * FRAGMENT_PASSES + index, 0)
 }
 
@@ -2061,6 +2065,7 @@ shutdown() {
     g_bloom_down_pass = null
     vkquote.pass_free(g_bloom_up_pass as *QuotedPass)
     g_bloom_up_pass = null
+    clouds_drop()
     vkquote.pass_free(g_depth_copy_pass as *QuotedPass)
     g_depth_copy_pass = null
     vkquote.pass_free(g_depth_resolve_pass as *QuotedPass)
@@ -2422,7 +2427,7 @@ open_scene_pass() {
     pass = vktargets.scene_pass()
     if g_depth_split {
         pass = vktargets.scene_pass_first()
-        if g_depth_resolved { pass = vktargets.scene_pass_rest() }
+        if g_depth_resolved { pass = if g_clouds_wait { vktargets.scene_pass_middle() } else { vktargets.scene_pass_rest() } }
     }
     framebuffer = vktargets.scene_framebuffer()
     count = 3
@@ -2441,7 +2446,7 @@ open_scene_pass() {
         part = 0
         if g_depth_split {
             part = 1
-            if g_depth_resolved { part = 2 }
+            if g_depth_resolved { part = if g_clouds_wait { 3 } else { 2 } }
         }
         pass = vktargets.guided_pass(part)
         framebuffer = vktargets.guided_framebuffer()
@@ -2648,6 +2653,8 @@ frame_begin(r: float, g: float, b: float, a: float) -> bool {
         g_depth_split = vktargets.camdepth_framebuffer() != null
     }
     if !g_view_frame { glossy_frame() }
+    g_clouds_wait = false
+    g_clouds_laid = 0
     vkdesc.ring_begin(g_frame)
     g_frame_sets_named = false
     g_run_used = 0
@@ -2733,6 +2740,11 @@ set_screen_quad(handle: int) { g_screen_quad = handle }
 set_now(texture: int) -> ptr {
     aux = g_pose_bank
     if g_field_map > 0 { aux = g_field_map }
+    if g_clouds_on && aux == vkdesc.AUX_SCENE_DEPTH {
+        return vkdesc.set_for(g_frame, texture, g_normal_map, vkdesc.AUX_SMALL_DEPTH, g_default_texture, vktargets.small_depth_view(),
+                              vktargets.camdepth_sampler(), g_damage_mask, g_emissive_map, g_surface_map,
+                              g_layer_maps, g_default_array)
+    }
     return vkdesc.set_for(g_frame, texture, g_normal_map, aux, g_default_texture, vktargets.camdepth_view(),
                           vktargets.camdepth_sampler(), g_damage_mask, g_emissive_map, g_surface_map,
                           g_layer_maps, g_default_array)
@@ -2761,7 +2773,9 @@ fn frame_sets_now() -> bool {
 bind_pipeline(pipeline: @keep ptr) {
     if pipeline != g_bound_pipeline {
         drawn = pipeline
-        if guided_now() { drawn = vkpipes.twin_of(pipeline) }
+        if g_clouds_on {
+            drawn = vkpipes.small_of(pipeline)
+        } else if guided_now() { drawn = vkpipes.twin_of(pipeline) }
         vkorder.bind(commands_now(), drawn)
         g_bound_pipeline = pipeline
         g_pipeline_binds = g_pipeline_binds + 1
@@ -2780,9 +2794,12 @@ bind_scene_pipeline(pipeline: @keep ptr, drawn: @keep ptr) {
         g_bound_shade = 0
     }
     bind_pipeline(drawn)
-    if g_shade_dynamic && g_bound_shade != g_shade_size {
-        vkdevice.shade_blocks(commands_now(), g_shade_size)
-        g_bound_shade = g_shade_size
+    // A pixel of the clouds' small target is a block of two a side already.
+    size = g_shade_size
+    if g_clouds_on { size = if size > 2 { size / 2 } else { 1 } }
+    if g_shade_dynamic && g_bound_shade != size {
+        vkdevice.shade_blocks(commands_now(), size)
+        g_bound_shade = size
     }
     if g_cull_dynamic && g_bound_cull != g_cull {
         mode = vk.CULL_MODE_NONE
@@ -4652,6 +4669,155 @@ resolve_scene_depth() -> bool {
     if !resolve_depth(false) { return false }
     if glossy_now() { lay_glossy() }
     return true
+}
+
+// --- clouds in a smaller target (#1959) --------------------------------------------------------------------------
+//
+// Many soft puffs over one another cost a pixel shader's run for each block of
+// pixels and a depth test and a blend at every pixel's every sample. So a run
+// of clouds, one after another in the order what is blended is drawn in, goes
+// into a target of half the scene's size and one sample (vktargets.small_pass),
+// against a depth of that size, and is laid over the scene once
+// (ae3d.shaders.cloudlay): between two parts of the scene's pass, so that what
+// is drawn before it is under it and what is drawn after it is over it.
+
+// Runs a frame lays: each breaks the scene's pass.
+const CLOUD_RUNS = 4
+var g_cloud_depth_pass: ptr = null
+var g_cloud_lay_pass: ptr = null
+var g_clouds_on = false      // the small target is being drawn into
+var g_clouds_wait = false    // a run of clouds is still to come: the scene's pass is left to be gone on with
+var g_clouds_laid = 0        // the runs this frame has laid
+
+fn clouds_made() -> bool {
+    if g_cloud_lay_pass != null { return true }
+    if !vktargets.small_passes_ensure() { return false }
+    empty = Texture { image: null }
+    way = vec2(0.0, 0.0)
+    if g_cloud_depth_pass == null {
+        g_cloud_depth_pass = vkquote.pass_new(cloudlay.half_depth(empty), vkspirv.HALF_DEPTH_QUOTED_VERT, vkspirv.HALF_DEPTH_QUOTED_FRAG,
+                                              vkspirv.HALF_DEPTH_QUOTED_HASH, vktargets.small_depth_pass(), 1) as ptr
+    }
+    if vktargets.samples() == vk.SAMPLE_COUNT_1_BIT {
+        g_cloud_lay_pass = vkquote.pass_blended_new(cloudlay.lay(empty, empty, empty, empty, way), vkspirv.CLOUD_LAY_QUOTED_VERT,
+                                                    vkspirv.CLOUD_LAY_QUOTED_FRAG, vkspirv.CLOUD_LAY_QUOTED_HASH,
+                                                    vktargets.small_lay_pass(), CLOUD_RUNS, vkpipes.BLEND_PREMULTIPLIED) as ptr
+    } else {
+        g_cloud_lay_pass = vkquote.pass_blended_new(cloudlay.lay_samples(empty, empty, empty, TextureMS { image: null }, way),
+                                                    vkspirv.CLOUD_LAY_SAMPLES_QUOTED_VERT, vkspirv.CLOUD_LAY_SAMPLES_QUOTED_FRAG,
+                                                    vkspirv.CLOUD_LAY_SAMPLES_QUOTED_HASH, vktargets.small_lay_pass(), CLOUD_RUNS,
+                                                    vkpipes.BLEND_PREMULTIPLIED) as ptr
+        if g_cloud_lay_pass != null { vkquote.set_depth_image(g_cloud_lay_pass as *QuotedPass, "depth") }
+    }
+    if g_cloud_lay_pass != null { vkquote.set_depth_image(g_cloud_lay_pass as *QuotedPass, "small") }
+    return g_cloud_depth_pass != null && g_cloud_lay_pass != null
+}
+
+fn clouds_drop() {
+    vkquote.pass_free(g_cloud_depth_pass as *QuotedPass)
+    g_cloud_depth_pass = null
+    vkquote.pass_free(g_cloud_lay_pass as *QuotedPass)
+    g_cloud_lay_pass = null
+}
+
+// Whether this frame's clouds can go into the small target: its depth is
+// resolved, the camera has a perspective (whose stored depth the lay goes by),
+// and what draws them is made. The first frames that ask have them made and
+// draw into the scene.
+clouds_ready() -> bool {
+    if !vkhost.recording() || !g_depth_split || !g_depth_resolved || g_pick_on || g_capture_bypass || g_light_only { return false }
+    if vktargets.samples() != vk.SAMPLE_COUNT_1_BIT && !vkdevice.sample_shading() { return false }
+    if vktargets.scene_pass_middle() == null { return false }
+    behind = ((vkdesc.block(vkdesc.PROGRAM_SCENE) + vkscene.OFF_INVVIEWPROJECTION) as f32[])[0..16]
+    if behind[11] == 0.0 as f32 { return false }
+    if !clouds_made() || !vkpipes.small_ready() { return false }
+    return vktargets.small_ensure()
+}
+
+// Whether a run of them is still to be laid this frame. Said before the first
+// draw after the depth's resolve, and again when the last has been.
+clouds_wait(on: bool) {
+    if g_clouds_wait && !on && vkhost.pass_open() {
+        vk.vkCmdEndRenderPass(commands_now())
+        vkhost.set_pass_open(false)
+    }
+    g_clouds_wait = on
+}
+
+// The draws until clouds_end are clouds, into the small target.
+clouds_begin() -> bool {
+    if !frame_sets_now() { return false }
+    if vkhost.pass_open() {
+        vk.vkCmdEndRenderPass(commands_now())
+        vkhost.set_pass_open(false)
+    }
+    w = vktargets.small_width()
+    h = vktargets.small_height()
+    if g_clouds_laid == 0 {
+        memset(g_clears, 0, 48 as long)
+        (g_clears as f32[])[0..12][0] = 1.0
+        begin_pass(vktargets.small_depth_pass(), vktargets.small_depth_framebuffer(), w, h, 1)
+        vkhost.set_pass_open(true)
+        viewport(w, h)
+        draw_quoted(g_cloud_depth_pass as *QuotedPass, 0, vktargets.camdepth_view(), vktargets.camdepth_sampler())
+        vk.vkCmdEndRenderPass(commands_now())
+        vkdesc.small_blocks(g_frame, w, h)
+    }
+    memset(g_clears, 0, 48 as long)
+    // Nothing drawn yet, and all of what is behind getting through.
+    (g_clears as f32[])[0..12][3] = 1.0
+    // And no motion written, by what no motion is (cloudlay's NONE).
+    (g_clears as f32[])[0..12][4] = 1000.0
+    (g_clears as f32[])[0..12][5] = 1000.0
+    begin_pass(vktargets.small_pass(), vktargets.small_framebuffer(), w, h, 3)
+    vkhost.set_pass_open(true)
+    viewport(w, h)
+    g_clouds_on = true
+    vkdesc.set_small(true)
+    g_bound_pipeline = null
+    return true
+}
+
+fn pixel_within(v: int, low: int, high: int) -> int {
+    if v < low { return low }
+    if v > high { return high }
+    return v
+}
+
+// The clouds drawn since laid over the scene, within the rectangle that holds
+// them, all over -1 to 1, low to high up the screen.
+clouds_end(left: float, low: float, right: float, high: float) {
+    vk.vkCmdEndRenderPass(commands_now())
+    vkhost.set_pass_open(false)
+    g_clouds_on = false
+    vkdesc.set_small(false)
+    g_bound_pipeline = null
+    w = vktargets.render_width()
+    h = vktargets.render_height()
+    p = g_cloud_lay_pass as *QuotedPass
+    behind = ((vkdesc.block(vkdesc.PROGRAM_SCENE) + vkscene.OFF_INVVIEWPROJECTION) as f32[])[0..16]
+    _w = gpu.set_vec2(vkquote.shader(p), "depth_w", behind[11] as float, behind[15] as float)
+    signal_image(g_cloud_lay_pass, "cloud", vktargets.small_cloud())
+    signal_image(g_cloud_lay_pass, "motion", vktargets.small_motion())
+    quoted_image(p, "small", vktargets.small_depth_view(), vktargets.camdepth_sampler())
+    if vktargets.samples() == vk.SAMPLE_COUNT_1_BIT {
+        quoted_image(p, "depth", vktargets.camdepth_view(), vktargets.camdepth_sampler())
+    } else {
+        quoted_image(p, "depth", vktargets.depth_view(), vktargets.camdepth_sampler())
+    }
+    begin_pass(vktargets.small_lay_pass(), vktargets.small_lay_framebuffer(), w, h, 0)
+    vkhost.set_pass_open(true)
+    viewport(w, h)
+    x0 = pixel_within(((left * 0.5 + 0.5) * w) as int - 2, 0, w - 1)
+    x1 = pixel_within(((right * 0.5 + 0.5) * w) as int + 3, x0 + 1, w)
+    y0 = pixel_within(((0.5 - high * 0.5) * h) as int - 2, 0, h - 1)
+    y1 = pixel_within(((0.5 - low * 0.5) * h) as int + 3, y0 + 1, h)
+    scissor_at(x0, y0, x1 - x0, y1 - y0)
+    draw_quoted_with(p, g_clouds_laid)
+    vk.vkCmdEndRenderPass(commands_now())
+    vkhost.set_pass_open(false)
+    g_clouds_laid = g_clouds_laid + 1
+    g_bound_pipeline = null
 }
 
 // Keep the final resolve for geometry deliberately omitted from the
