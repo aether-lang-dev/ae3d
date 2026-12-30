@@ -1774,7 +1774,9 @@ opaque matrix stream after adding it to the scene and before drawing.
 It builds the posed meshes once and returns false if the device or
 bank cannot support them. A model's removal releases its structures.
 Keep the bank immutable while registered. Register again after changing
-the mesh or replacing the bank.
+the mesh or replacing the bank; distance levels may come and go. A level
+with no skin ([crowds.md](crowds.md#drawn-by-its-clusters)) is traced by its own
+mesh.
 
 The CPU streams use their current instance matrices and wrapped animation
 phases for directional shadows. The renderer keeps all registered tiers
@@ -4916,7 +4918,8 @@ core.model_set_instance_lod_group(trees, level, 1, 300, 120)
   detail). A level those copies could never be drawn at is refused: the call
   returns -1, prints why, and `core.instance_lod_refusal()` gives the reason.
   So go levels for points, for a crowd sorted on the device, for copies posed
-  by one skeleton, and, for a crowd posed from a bank, a mesh with no skin. A
+  by one skeleton. For a crowd posed from a bank a mesh with no skin is a level
+  that stands still ([crowds.md](crowds.md#drawn-by-its-clusters)). A
   model with levels is clustered from one copy on, in four cells at the least,
   where one without is left whole under 32 copies. A stream that is moving is
   drawn whole at full detail until it is still again.
