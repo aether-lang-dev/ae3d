@@ -832,6 +832,21 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
 rmdir "$tmp/both"
 
 (
+    . <(sed -n '/^run_example() {/,/^}/p' ci.sh)
+    EXAMPLE_FRAMES=10
+    RUN_LIMIT=300
+    bounded() {
+        [ "$1" = 300 ] && [ "$2" = "./build/$example" ] || exit 1
+        bash -c '[ "$AE3D_FRAMES" = 10 ] && [ "${AE3D_CROWD:-unset}" = "$1" ]' bash "$want"
+    }
+    unset AE3D_CROWD
+    example=horde_strike want=24 run_example horde_strike
+    example=zombie_city want=unset run_example zombie_city
+    export AE3D_CROWD=75
+    example=horde_strike want=75 run_example horde_strike
+)
+
+(
     root="$PWD"
     export AE3D_CI_TRAIL_DIR="$tmp/trails"
     BUILD_DIR="$tmp/trails"
