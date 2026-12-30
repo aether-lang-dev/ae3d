@@ -114,6 +114,8 @@ struct WorldState {
     vec4 cloud_drift;
     vec4 dry[12];
     int dry_count;
+    float rain_rate;
+    float rain_clock;
 };
 struct Skin {
     int base;
@@ -174,6 +176,7 @@ struct DrawMaterial {
     float reflection_limit;
     float grazing_loss;
     vec2 sheet;
+    float sheet_faces;
 };
 uniform Draw draw;
 uniform DrawMaterial material;

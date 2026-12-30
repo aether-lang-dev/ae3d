@@ -1266,8 +1266,13 @@ space, this frame's unnudged position less last frame's; multisampled and
 resolved by the scene pass on Vulkan, a second draw buffer of the post
 framebuffers on OpenGL resolved by a blit), cleared to zero, so a pixel
 nothing drew has not moved. Every surface writes it before any branch of
-its shader returns, and it is never blended: a vector is a surface's, not
-a mix. The vertex stage carries the vertex's clip position now and then:
+its shader returns, and it is never a mix of two: a vector is a surface's. A
+see-through draw writes its own only where it hides more than half of the
+pixel, and leaves what is behind it its motion elsewhere: a puff of spray that
+hides 2 percent of a wall is not where the wall came from. Many faint puffs one
+over another keep the motion of what they hide. A program's own shader says it
+the same way, with a `vec4` at location 1 whose last part is 1 or 0; one that
+writes a `vec2` there writes it wherever it draws. The vertex stage carries the vertex's clip position now and then:
 a model from its own matrix of last frame (`model_frame_done` keeps it at
 every frame's end) and the last frame's view-projection, unjittered; a
 merged batch or an instance stream, which carries no history, from the
@@ -1275,8 +1280,10 @@ camera's motion alone; a crowd figure -- whose slot in the stream is not
 its own from frame to frame, since the sort reorders -- from where its
 walk puts it: `model_set_crowd_walk(m, seconds)` names the cycle, and the
 figure's previous pose is its phase a frame earlier, its previous
-position a frame's travel back along its facing, from the pose bank's own
-travel; an impostor the same; the sky from the camera's turn; a skinned
+position a frame's travel back, from the pose bank's own travel, the way
+its takes walk and as far as the figure is large: along its own +X, or as
+`model_set_crowd_forward(m, ahead)` says ((0, 0, 1) for figures that face
++Z, as glTF's do; #2135); an impostor the same; the sky from the camera's turn; a skinned
 model from its palette as last frame drew it as well as its matrix
 (#639). The skeleton keeps that palette at each frame's end
 (`skin.skeleton_frame_done`), and it goes to the shader as each bone's
@@ -1636,9 +1643,17 @@ from the motion vectors the scene pass already writes for the temporal pass.
 - **`samples`** is the taps each pixel takes along it (8 by default, 1 to
   64).
 
+- **`engine.set_motion_blur_camera(e, share)`** (or
+  `AE3D_MOTION_BLUR_CAMERA`, #2130) is how much of the camera's own motion
+  streaks, 1 (all of it) by default. At 0 a still thing is sharp in any pan,
+  turn or zoom, and a moving one streaks by its way through the world: for a
+  view that pans to be read, a map or a yard seen from above. Between, that
+  share of it. What rides with the camera (a hand, a cockpit) moves through the
+  world too, so leave it at 1 for a first-person view.
+
 They are on the scene's **Rendering** component beside depth of field:
-`motion blur`, `motion blur shutter`, `motion blur max`, `motion blur samples`
-and `motion blur time`; the scene file and a view carry them as depth of
+`motion blur`, `motion blur shutter`, `motion blur max`, `motion blur samples`,
+`motion blur time` and `motion blur camera`; the scene file and a view carry them as depth of
 field's are carried.
 
 A wheel at racing speed turns more than half its spokes' spacing in a frame,
@@ -1658,10 +1673,15 @@ as well, it blurs by its travel alone.
 
 It runs after the temporal pass (or DLSS) and before a program's own pass and
 the composite, in the scene's light, so a bright streak is bright and the
-tone curve is applied once. Five quoted passes (`ae3d.shaders.motionblur`,
+tone curve is applied once. Its quoted passes (`ae3d.shaders.motionblur`,
 with the MSL), the reconstruction filter of McGuire et al. (I3D 2012) in its
 tile form (Guertin et al., HPG 2014) with Jimenez's weights (SIGGRAPH 2014):
 
+- **`mb_own`**: only where the camera's share is under 1, the motion vectors
+  with the rest of the camera's motion taken off. What a still point there
+  would have moved comes from the depth and the two frames' cameras. The
+  passes after it read these vectors in place of the scene's, so the tiles and
+  the gather agree.
 - **`mb_tile_rows`**, **`mb_tiles`**: for each tile of 20 pixels, its longest
   streak and its shortest, along each row of the tile and then down its
   rows. One pass a tile ran a fragment a tile, too few to keep the GPU busy,
@@ -1774,7 +1794,9 @@ opaque matrix stream after adding it to the scene and before drawing.
 It builds the posed meshes once and returns false if the device or
 bank cannot support them. A model's removal releases its structures.
 Keep the bank immutable while registered. Register again after changing
-the mesh or replacing the bank.
+the mesh or replacing the bank; distance levels may come and go. A level
+with no skin ([crowds.md](crowds.md#drawn-by-its-clusters)) is traced by its own
+mesh.
 
 The CPU streams use their current instance matrices and wrapped animation
 phases for directional shadows. The renderer keeps all registered tiers
@@ -1852,8 +1874,8 @@ the median of three runs each at 720p) and the CPU 0.02 ms; with the
 rays on it used to cast no shadow from the key lamp at all, since a lamp
 the rays cover has no map and the figure was in neither. A figure whose
 palette has not changed since it was last posed keeps its structure and
-costs its instance alone. In `street_drive` the thirteen bystanders (26
-skinned models) are all in the rays at the default budget and the map is
+costs its instance alone. In `street_drive`, measured with the thirteen
+bystanders it had before 2026-12-29 (26 skinned models), they are all in the rays at the default budget and the map is
 not drawn: the device's frame is 2.28 ms, against 2.29 ms with them left to
 the map (`AE3D_RAY_SKINNED=0`), their shadows now the rays' like the
 street's.
@@ -2720,7 +2742,7 @@ low screen seen from inside, a motorbike's, a canopy, a shop's window.
 
 ```aether
 core.model_thin_glass(screen, 1.52, 0.92, 0.04)
-l = lens.on_glass(e, screen)      // null for a mesh with no U and V
+l = lens.on_glass(e, screen)      // null for a mesh that does not tell its ways
 lens.set_rain(l, 20.0)
 lens.free(l)                      // before the model
 ```
@@ -2733,6 +2755,18 @@ model's own push, so on a screen that leans back they stand while the car does
 and go up and over its edge as it drives; `set_air` states another. `wipe`,
 `splash`, `add_drop` and the rest are as they are before the eye, places in U
 and V.
+
+A pane made as it is, two faces with the same U and V and a cut edge of its own,
+has its drops on the outer face alone (#2157). They are drawn once, on the face
+turned to the eye, whether or not the engine leaves out those turned away: from
+outside where they lie, from inside where the eye's ray, bent into the glass,
+comes to them. On a bent pane the outer face is the larger of the two; a flat
+one does not tell, `on_glass` gives null, and the caller says which side the
+weather is on, in the model's own space:
+
+```aether
+l = lens.on_glass_out(e, pane, core.vec3(0.0, 0.3, -1.0))   // roughly is enough
+```
 
 A drop is drawn with the glass: a cap of water that leans the glass's normal,
 so it glints as the glass does, and bends the eye's ray as it does before a
@@ -2857,7 +2891,7 @@ What it does, in the order it is done:
 | signal | brightness held to 5 MHz (4.2 for 525 lines) along a line and colour to 1.3, edges sharpened, and in a composite signal the colour on its carrier among the fine detail | `composite`, `bandwidth`, `colour_bandwidth`, `sharpness`, `line_sharpness` |
 | link | noise, sparks, torn lines, then the colour and whole fields, all from one number that comes and goes about what is asked | `link`, `held` |
 | set | the colour taken off the carrier: fine stripes turn to colour, edges of colour crawl with dots | `colour` |
-| tube | both fields' lines, the older's fading; the picture 4:3 with the sides black, or the frame's own for a game to draw on | `persistence`, `spot`, `aspect`, `sides` |
+| tube | both fields' lines, the older's giving way to the newest, so that what moves combs a little and nothing gets darker; the picture 4:3 with the sides black, or the frame's own for a game to draw on | `persistence`, `spot`, `aspect`, `sides` |
 
 The systems' numbers are those of Recommendation ITU-R BT.470-6 (tables 1 and
 2): the line and its blanking, the bandwidths, the carrier and its cycles from
@@ -3150,10 +3184,14 @@ asks for shelter where what falls comes down: each is a place on the surface the
 map holds for `life` seconds, then another, so all of them are seen and none is
 under a roof. It is worked out from the numbers the drift is sent by, and nothing
 else is sent. On a slope they stand on the slope: the place is taken between the
-four texels round it. The weather's are five a second on a square metre for each
+four texels round it, and they stand square to it. A drop that only glances off a
+surface does not break up on it, so they get fewer as it slopes to the rain's own
+way and there are none on a steep wall: none where under three tenths of the
+drop's speed goes into it, all of them from seven tenths (Mundo, Sommerfeld and Tropea
+1995) (#2166). The weather's are five a second on a square metre for each
 millimetre an hour, 12,800 at once in hard rain, and one lasts a tenth of a
 second; they are out to some 25 m before the eye and thin out towards that, and
-past it the ground is still (#2012). They have the drops' seed, clock, rate and
+past it the ground has the rings (below). They have the drops' seed, clock, rate and
 way. One is not where one drop that was seen came down: the drops drawn stand for thousands each and are spread through
 90 m, and a splash for each would be two or three a second on a square metre. Of
 the drops that fall about one in thirteen has one (J. S. Marshall and W. Palmer,
@@ -3185,6 +3223,24 @@ core.model_set_soaks(lawn, true)              // grass, sand, gravel: no splash 
 what is under it as before; there are splashes only where something else is the
 first thing under the sky. While a scene has any such model the splashes have a
 second tile of the map, its texels the first's, drawn without them.
+
+**Rings.** Water that lies on a surface (`engine.set_wetness`, what a
+material's porosity leaves of it) is ringed by the rain (#2012): the weather
+says how much comes down (`core.rain_rings_set(rate, seconds)`, millimetres an
+hour, for a program with no weather), and the lit shader leans the film's normal
+by a ring for each drop seen to splash, 128 a second on a square metre at 25 mm
+an hour, each a packet of the slowest waves there are on water: 1.7 cm long, at
+0.22 m/s. A pixel shows what the mean of the waves under it is, and the
+rest of their slope is roughness, so nothing sparkles and a road's mirror is
+broken up all the way, past where a ring is a pixel wide. None in the dry boxes,
+and none under a roof only where the ground there is not wet. Vulkan. Past some
+8 m a ring is under a pixel and only the roughness is left. The sun and the
+lamps' own light spread by it everywhere; a lamp seen in a traced mirror does
+where the mirror is drawn as rough as its surface (`engine.set_glossy_reflections`).
+`tests/test_rain_rings.ae` holds the slope shown and the roughness left to one
+whole at any distance and slant.
+
+![Lamps in standing water, still and in rain of 25 mm an hour](images/rain-rings.png)
 
 `engine.shelter_stats(e)` counts the tiles, how often one was placed, its still
 layer drawn and copied, and what moves drawn over it. `tests/test_shelter.ae`
@@ -3607,10 +3663,52 @@ against one's 384, and a blended one at alpha 0.5 at 243 against 384.
 
 A blended soft particle is lit as a cloud, not as a surface (#1957): by the
 sun and the lamps from any side alike, under the shadow that lies where it
-is, and by the sky from above. In a wet scene it holds no film of water and
+is, and by the sky and the ground under it from every side: thin smoke takes the
+mean of all of it, and thick smoke somewhat more of the sky's on its top and of the
+ground's on its underside, which over the whole of a ball is the same light
+(#2165). So in a sky the same all round white smoke, one puff or a bank of them,
+is as bright as the sky, and spray under a covered one about as bright as the sky
+low behind it, not the white bank it was while it took what a level surface does
+(`tests/test_spray_sky.ae`). In a wet scene it holds no film of water and
 mirrors nothing, and it asks for no occlusion rays. Drops, flakes and motes
 that must keep their edges take the same light with
-`core.model_set_airborne(m, true)`; the weather's do.
+`core.model_set_airborne(m, true)`, but the sky's from above alone; the
+weather's do.
+
+![Spray behind cars in rain: before, separate white balls; now one mist no brighter than the sky low behind it](images/spray-one-mist.webp)
+
+And by what of the sun gets through it (#1334, `ae3d.vksmoke`). Each particle
+turned to the eye is a ball, as thick at a pixel as its picture covers there: the
+sun has come through the rest of that ball, and through all the smoke between it
+and the sun, before what is seen of it. So a cloud has a bright side and a dark
+one, its near puffs stand in the shade of those before them, and the ground, the
+grass and whatever else is lit under it are in its shade. Light goes on through
+smoke mostly the way it came, so with the sun behind it a cloud glows at its thin
+edges; what is sent on again and again is taken as Wrenninge's octaves take it.
+
+What stands before a place is one read of a grid. Each frame the particles are
+shared out among three grids of 64 cells a side, one in another before the eye, of
+0.5, 2 and 8 m a cell, whose third axis is the way to the sun; then what each cell
+stops is summed down its column. A particle stops as much as its
+picture hides at that place in its flipbook, keeps all of it wherever it stands
+between the cells, and is spread over no less than a cell and a half, so
+the shade does not jump from cell to cell as smoke drifts. The cost goes by the
+particles, not by the picture or by how deep they lie over one another.
+
+It is there whenever there is such smoke and the key light is the sun, and costs
+nothing otherwise. `engine.set_smoke_light(e, false)`, or `AE3D_SMOKE_LIGHT=0`,
+turns it off. What it does not do: particles born and moved on the device
+(`gpu(true)`) are lit by it and are not in it; some 4,100 particles stand for
+all of them, the rest picked evenly; the water is not in its shade; lamps shine
+through smoke as before; and OpenGL lights smoke evenly.
+
+![A plume of smoke with the sun low on the right and with the sun behind it, lit evenly on the left and by what gets through it on the right](images/smoke-light.webp)
+
+`tests/test_smoke_light.ae` stands a ball of smoke over the ground under a sun at
+45 degrees: lit evenly its two sides are 86 and 89 of 255, and by what gets
+through 72 and 64; the ground in its shade goes from 108 to 62, and none beside it.
+From 42 m the shade is laid in cells four times as wide and has as many square
+metres of dark ground in it, 1.03 against 0.95.
 
 It is shaded once for each block of 2 by 2 pixels (#1959), where the device
 has shading rates (`VK_KHR_fragment_shading_rate`). The light, the cover the
@@ -3686,7 +3784,8 @@ Its frames blend into each other rather than stepping, its quads are twice
 as tall as wide and stand on their point (`core.model_set_billboard_lift`).
 `set_smoke(em)` plays a puff on its own (`flames.bake_puff(name, seed)`: 16
 square frames, dense as it is born, soft all round, thinned to nothing by the
-last), one of four in turn (`flames.bake_puffs`, `particles.set_books`) so the
+last), as wide to the eye as three quarters of its frame, so the size a particle is
+given is about the size it is seen at (#2164), one of four in turn (`flames.bake_puffs`, `particles.set_books`) so the
 same lump does not stand again and again along a trail (#1949), and a soft,
 blended surface is lit as a cloud: the same with the sun
 behind it as in front (#1554). `set_trail(em, true)` spreads a step's births
@@ -4943,7 +5042,8 @@ core.model_set_instance_lod_group(trees, level, 1, 300, 120)
   detail). A level those copies could never be drawn at is refused: the call
   returns -1, prints why, and `core.instance_lod_refusal()` gives the reason.
   So go levels for points, for a crowd sorted on the device, for copies posed
-  by one skeleton, and, for a crowd posed from a bank, a mesh with no skin. A
+  by one skeleton. For a crowd posed from a bank a mesh with no skin is a level
+  that stands still ([crowds.md](crowds.md#drawn-by-its-clusters)). A
   model with levels is clustered from one copy on, in four cells at the least,
   where one without is left whole under 32 copies. A stream that is moving is
   drawn whole at full detail until it is still again.

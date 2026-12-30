@@ -12,9 +12,10 @@ struct Throng {
     float width;
     float height;
     float travel;
+    float travel_side;
     float phase_step;
     int pull_bits;
-    char ae_pad0[12];
+    char ae_pad0[8];
 };
 static_assert(sizeof(Throng) == 112, "Throng: std140");
 static_assert(__builtin_offsetof(Throng, model) == 0, "Throng.model: std140");
@@ -25,8 +26,9 @@ static_assert(__builtin_offsetof(Throng, rows) == 76, "Throng.rows: std140");
 static_assert(__builtin_offsetof(Throng, width) == 80, "Throng.width: std140");
 static_assert(__builtin_offsetof(Throng, height) == 84, "Throng.height: std140");
 static_assert(__builtin_offsetof(Throng, travel) == 88, "Throng.travel: std140");
-static_assert(__builtin_offsetof(Throng, phase_step) == 92, "Throng.phase_step: std140");
-static_assert(__builtin_offsetof(Throng, pull_bits) == 96, "Throng.pull_bits: std140");
+static_assert(__builtin_offsetof(Throng, travel_side) == 92, "Throng.travel_side: std140");
+static_assert(__builtin_offsetof(Throng, phase_step) == 96, "Throng.phase_step: std140");
+static_assert(__builtin_offsetof(Throng, pull_bits) == 100, "Throng.pull_bits: std140");
 
 struct Eye {
     float4x4 view_projection;
@@ -127,7 +129,7 @@ vertex ae_crowd_pull_vertex_out ae_crowd_pull_vertex_vertex(
     float3 instance_color = float3(pulled_figure[(f + uint(16))], pulled_figure[(f + uint(17))], pulled_figure[(f + uint(18))]);
     float instance_phase = pulled_figure[(f + uint(19))];
     float4x4 model_matrix = (throng.model * instance_model);
-    float3 walking = normalize(float3(model_matrix[0][0], 0.0, model_matrix[0][2]));
+    float3 walked = (model_matrix * float4(float3(throng.travel, 0.0, throng.travel_side), 0.0)).xyz;
     if (throng.impostor != 0) {
         float3 origin = model_matrix[3].xyz;
         float3 facing = normalize(float3(model_matrix[0][0], 0.0, model_matrix[0][2]));
@@ -142,7 +144,7 @@ vertex ae_crowd_pull_vertex_out ae_crowd_pull_vertex_vertex(
         float2 cell = float2((float(column) + uv.x) / float(throng.columns), 1.0 - (float(row) + (1.0 - uv.y)) / float(throng.rows));
         float4 quad_light = (shadow.light_space * float4(world, 1.0));
         float4 quad_now = (viewer.view_projection * float4(world, 1.0));
-        float4 quad_prev = (viewer.prev_view_projection * float4(world - walking * throng.travel, 1.0));
+        float4 quad_prev = (viewer.prev_view_projection * float4(world - walked, 1.0));
         ae_out.ae_position = quad_now;
         ae_out.fragTexCoord = cell;
         ae_out.Normal = facing;
@@ -171,7 +173,7 @@ vertex ae_crowd_pull_vertex_out ae_crowd_pull_vertex_vertex(
     float4 now = ((viewer.view_projection * model_matrix) * posed);
     float4 posed_prev = (ae3d_shaders_throng_skin_at_phase(pose_bank, ae_smp_pose_bank, joints, weights, instance_phase - throng.phase_step, throng.frames) * float4(position, 1.0));
     float4 world_prev = (model_matrix * posed_prev);
-    float4 stepped = float4(world_prev.xyz - walking * throng.travel, world_prev.w);
+    float4 stepped = float4(world_prev.xyz - walked, world_prev.w);
     float4 prev = (viewer.prev_view_projection * stepped);
     ae_out.ae_position = now;
     ae_out.fragTexCoord = uv;

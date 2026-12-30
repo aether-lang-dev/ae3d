@@ -105,6 +105,8 @@ struct WorldState {
     vec4 cloud_drift;
     vec4 dry[12];
     int dry_count;
+    float rain_rate;
+    float rain_clock;
 };
 struct Grid {
     vec4 dims;
@@ -664,6 +666,10 @@ vec3 ae3d_shaders_lit_fog_light(vec3 toward) {
     return mix(climate.fog_radiance, ae3d_shaders_lit_sky_reflection(normalize(vec3(ahead.x, height, ahead.z)), wide), climate.fog_height.w);
 }
 
+vec4 ae3d_shaders_skydome_of_most(vec2 v, float cover) {
+    return vec4(vec3(v.x, v.y, 0.0), cover > 0.5 ? 1.0 : 0.0);
+}
+
 vec2 ae3d_shaders_skydome_velocity(vec4 now, vec4 prev, vec2 nudge) {
     if (now.w <= 0.0 || prev.w <= 0.0) {
         return vec2(0.0);
@@ -673,7 +679,7 @@ vec2 ae3d_shaders_skydome_velocity(vec4 now, vec4 prev, vec2 nudge) {
     return uv_now - uv_prev;
 }
 layout(location = 0) out vec4 out_colour;
-layout(location = 1) out vec2 out_velocity;
+layout(location = 1) out vec4 out_velocity;
 layout(location = 2) out vec4 out_diffuse_of;
 layout(location = 3) out vec4 out_mirror_of;
 layout(location = 4) out vec4 out_facing;
@@ -935,7 +941,7 @@ void main() {
     }
     float alpha = clamp(cover, 0.001, 0.98);
     out_colour = vec4(lit / alpha, alpha * visibility);
-    out_velocity = ae3d_shaders_skydome_velocity(clip_now, clip_prev, eye.jitter);
+    out_velocity = ae3d_shaders_skydome_of_most(ae3d_shaders_skydome_velocity(clip_now, clip_prev, eye.jitter), alpha * visibility);
     out_diffuse_of = vec4(mix(base * (body_cover * (1.0 - reflected)), vec3(0.85), foam) / alpha, alpha * visibility);
     out_mirror_of = vec4(vec3(reflected * (1.0 - foam) / alpha), alpha * visibility);
     out_facing = vec4(mirror_norm, 0.0);

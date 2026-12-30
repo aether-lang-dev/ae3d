@@ -244,6 +244,16 @@ struct Reader {
     buffers: ptr        // list of *GltfBuffer, in the file's order
     scene: *GltfScene
     apart: ptr          // int[]: 1 for each material uv_way has warned of
+    units: ptr          // *NodeUnits[nodes] (settle_units), or null: every node as the file has it
+}
+
+// What taking the scale above a skeleton into it (settle_units) did to a
+// node: its place is `carry` times the file's, its scale `scale` times, and
+// a length in its own frame `below` times.
+struct NodeUnits {
+    carry: float
+    scale: float
+    below: float
 }
 
 warn(r: *Reader, what: string) {
@@ -1394,6 +1404,138 @@ load_nodes(r: *Reader) {
 }
 
 // ---------------------------------------------------------------------------
+// Units.
+// ---------------------------------------------------------------------------
+
+// A skeleton's lengths in metres, whatever unit it was authored in (#2129).
+// A centimetre rig is often exported with its joints at a hundredth of their
+// size under a node scaled by 100, and everything that measures a pose or a
+// clip in its joints' own frames -- a walk's pace, a step's length, a foot
+// at rest -- read a hundredth of it. The even scale of the nodes above the
+// joints is taken off them and into what is under them: the joints' places,
+// the clips that move them (read_sampler), the inverse binds (load_skins),
+// a spring's lengths. A node that holds no joint takes it into its own
+// scale. Every node stands where the file puts it, and every vertex.
+//
+// With W a node's place in the world, T, R and S its own and c the scale
+// taken off above it: W(parent) c T(t) R S = W(parent) T(c t) R S c, an even
+// scale trading places with a turn and with any scale. So its place is c
+// times the file's, and c passes on to what is under it.
+settle_units(r: *Reader) {
+    skins = array_field(r.root, "skins")
+    nodes = array_field(r.root, "nodes")
+    count = list.size(r.scene.nodes)
+    if array_count(skins) == 0 || count == 0 { return }
+    // 1 a joint, 2 a node with a joint somewhere under it.
+    holds = calloc(count, 4) as int[]
+    parents = calloc(count, 4) as int[]
+    i = 0
+    while i < count {
+        parents[i] = 0 - 1
+        i = i + 1
+    }
+    i = 0
+    while i < count {
+        children = json.object_get_raw(json.array_get_raw(nodes, i), "children")
+        k = 0
+        while k < array_count(children) {
+            child = json.get_int(json.array_get_raw(children, k))
+            if child >= 0 && child < count { parents[child] = i }
+            k = k + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < array_count(skins) {
+        joints = json.object_get_raw(json.array_get_raw(skins, i), "joints")
+        k = 0
+        while k < array_count(joints) {
+            joint = json.get_int(json.array_get_raw(joints, k))
+            if joint >= 0 && joint < count { holds[joint] = 1 }
+            k = k + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < count {
+        if holds[i] == 1 {
+            at = parents[i]
+            while at >= 0 && holds[at] == 0 {
+                holds[at] = 2
+                at = parents[at]
+            }
+        }
+        i = i + 1
+    }
+    any = false
+    i = 0
+    while i < count {
+        if holds[i] == 2 && even_scale(list.get_raw(r.scene.nodes, i) as *Model) != 1.0 { any = true }
+        i = i + 1
+    }
+    if any {
+        r.units = calloc(count, sizeof(NodeUnits))
+        i = 0
+        while i < count {
+            settle_node(r, i, holds, parents, count)
+            i = i + 1
+        }
+    }
+    free(holds as ptr)
+    free(parents as ptr)
+}
+
+// Node `i` settled, what is above it first.
+settle_node(r: *Reader, i: int, holds: int[], parents: int[], count: int) {
+    u = units_at(r, i)
+    if u.scale != 0.0 { return }
+    u.carry = 1.0
+    u.scale = 1.0
+    u.below = 1.0
+    if parents[0..count][i] >= 0 {
+        settle_node(r, parents[0..count][i], holds, parents, count)
+        u.carry = units_at(r, parents[0..count][i]).below
+    }
+    m = list.get_raw(r.scene.nodes, i) as *Model
+    s = m.scale
+    if holds[0..count][i] == 0 {
+        u.scale = u.carry
+        core.model_set_scale(m, s.x * u.carry, s.y * u.carry, s.z * u.carry)
+    } else {
+        u.below = u.carry
+        even = even_scale(m)
+        if holds[0..count][i] == 2 && even != 1.0 {
+            u.below = u.carry * even
+            u.scale = 1.0 / even
+            core.model_set_scale(m, 1.0, 1.0, 1.0)
+        }
+    }
+    p = m.position
+    core.model_set_position(m, p.x * u.carry, p.y * u.carry, p.z * u.carry)
+}
+
+units_at(r: *Reader, i: int) -> *NodeUnits {
+    return (r.units + i * sizeof(NodeUnits)) as *NodeUnits
+}
+
+// How many times the file's a length in node `i`'s own frame is.
+units_below(r: *Reader, i: int) -> float {
+    if r.units == null || i < 0 || i >= list.size(r.scene.nodes) { return 1.0 }
+    return units_at(r, i).below
+}
+
+// The scale of `m` where it is the same along every axis, to a part in
+// 100,000 (a file's floats have about seven figures); 1 for one that is not,
+// and for a mirror or a nothing, which stay the node's.
+even_scale(m: *Model) -> float {
+    s = m.scale
+    if s.x <= 0.0 { return 1.0 }
+    if core.abs_of(s.y - s.x) > 0.00001 * s.x || core.abs_of(s.z - s.x) > 0.00001 * s.x { return 1.0 }
+    if core.abs_of(s.x - 1.0) <= 0.00001 { return 1.0 }
+    return s.x
+}
+
+// ---------------------------------------------------------------------------
 // Lights.
 // ---------------------------------------------------------------------------
 
@@ -1464,6 +1606,24 @@ light_of(r: *Reader, def: ptr, at: *Model) -> *Light {
 // Skins.
 // ---------------------------------------------------------------------------
 
+// `m` followed by a scale of `k` along every axis.
+grown(m: Mat4, k: float) -> Mat4 {
+    g = m
+    g.m0 = m.m0 * k
+    g.m1 = m.m1 * k
+    g.m2 = m.m2 * k
+    g.m4 = m.m4 * k
+    g.m5 = m.m5 * k
+    g.m6 = m.m6 * k
+    g.m8 = m.m8 * k
+    g.m9 = m.m9 * k
+    g.m10 = m.m10 * k
+    g.m12 = m.m12 * k
+    g.m13 = m.m13 * k
+    g.m14 = m.m14 * k
+    return g
+}
+
 // Every skin as a skeleton over the joint nodes, in the skin's order (which
 // is the order the vertices' joint indices count in), with the inverse bind
 // matrices the file gives, and every primitive of a node that names the skin
@@ -1508,6 +1668,9 @@ load_skins(r: *Reader) {
                     inverse.m13 = accessor_get(ibm, j, 13)
                     inverse.m14 = accessor_get(ibm, j, 14)
                     inverse.m15 = accessor_get(ibm, j, 15)
+                    // The joint's frame in metres (settle_units).
+                    k = units_below(r, node_index)
+                    if k != 1.0 { inverse = grown(inverse, k) }
                     skin.skeleton_set_inverse_bind(s, index, inverse)
                 }
             }
@@ -1547,10 +1710,11 @@ load_skins(r: *Reader) {
 // Animations.
 // ---------------------------------------------------------------------------
 
-// A sampler's keys onto a channel: STEP and LINEAR as they are, CUBICSPLINE
+// A sampler's keys onto a channel, its values `by` times the file's
+// (settle_units; 1 for a turn): STEP and LINEAR as they are, CUBICSPLINE
 // with the in-tangent, the value and the out-tangent the output holds for
 // each key, in that order.
-read_sampler(r: *Reader, sampler: ptr, target: int) -> *AnimChannel {
+read_sampler(r: *Reader, sampler: ptr, target: int, by: float) -> *AnimChannel {
     input = accessor_open(r, int_field(sampler, "input", 0 - 1))
     if input == null { return null }
     output = accessor_open(r, int_field(sampler, "output", 0 - 1))
@@ -1572,16 +1736,16 @@ read_sampler(r: *Reader, sampler: ptr, target: int) -> *AnimChannel {
             base = k * 3
             if base + 2 < output.count {
                 anim.channel_add_cubic_key(c, t,
-                    accessor_get(output, base + 1, 0), accessor_get(output, base + 1, 1),
-                    accessor_get(output, base + 1, 2), value_w(output, base + 1, width),
-                    accessor_get(output, base, 0), accessor_get(output, base, 1),
-                    accessor_get(output, base, 2), value_w(output, base, width),
-                    accessor_get(output, base + 2, 0), accessor_get(output, base + 2, 1),
-                    accessor_get(output, base + 2, 2), value_w(output, base + 2, width))
+                    accessor_get(output, base + 1, 0) * by, accessor_get(output, base + 1, 1) * by,
+                    accessor_get(output, base + 1, 2) * by, value_w(output, base + 1, width),
+                    accessor_get(output, base, 0) * by, accessor_get(output, base, 1) * by,
+                    accessor_get(output, base, 2) * by, value_w(output, base, width),
+                    accessor_get(output, base + 2, 0) * by, accessor_get(output, base + 2, 1) * by,
+                    accessor_get(output, base + 2, 2) * by, value_w(output, base + 2, width))
             }
         } else if k < output.count {
-            anim.channel_add_key(c, t, accessor_get(output, k, 0), accessor_get(output, k, 1),
-                                 accessor_get(output, k, 2), value_w(output, k, width))
+            anim.channel_add_key(c, t, accessor_get(output, k, 0) * by, accessor_get(output, k, 1) * by,
+                                 accessor_get(output, k, 2) * by, value_w(output, k, width))
         }
         k = k + 1
     }
@@ -1704,7 +1868,10 @@ load_animations(r: *Reader) {
                 if kind == anim.WEIGHTS {
                     track = read_weights(r, json.array_get_raw(samplers, sampler_index), node_index)
                 } else {
-                    track = read_sampler(r, json.array_get_raw(samplers, sampler_index), kind)
+                    by = 1.0
+                    if r.units != null && kind == anim.TRANSLATION { by = units_at(r, node_index).carry }
+                    if r.units != null && kind == anim.SCALE { by = units_at(r, node_index).scale }
+                    track = read_sampler(r, json.array_get_raw(samplers, sampler_index), kind, by)
                 }
                 if track != null {
                     node = list.get_raw(r.scene.nodes, node_index) as *Model
@@ -1844,9 +2011,11 @@ parse(path: string, file_bytes: @keep ptr, size: long, crc: long) -> *GltfScene 
     r.scene = scene
     r.apart = calloc(array_count(array_field(root, "materials")) + 1, 8)
     name_unread(r)
+    r.units = null
     load_buffers(r, glb_bin, glb_bin_size)
     decode_images(r)
     load_nodes(r)
+    settle_units(r)
     load_lights(r)
     load_skins(r)
     // The animations: another scene's from the same bytes where there is
@@ -1859,6 +2028,7 @@ parse(path: string, file_bytes: @keep ptr, size: long, crc: long) -> *GltfScene 
         anims_offer(scene, size, crc)
     }
     load_springs(r)
+    settle_springs(r)
 
     // The buffers are read into the meshes and clips; nothing keeps them.
     i = 0
@@ -1870,6 +2040,7 @@ parse(path: string, file_bytes: @keep ptr, size: long, crc: long) -> *GltfScene 
     }
     list.free(r.buffers)
     free(r.apart)
+    free(r.units)
     heap.free(r)
     json.free(root)
     blob.free_bytes(file_bytes)
@@ -2472,6 +2643,41 @@ load_springs(r: *Reader) {
         list.add_raw(r.scene.springs, sg as ptr)
         g = g + 1
     }
+}
+
+// The springs' lengths in their nodes' frames, as settle_units left those.
+settle_springs(r: *Reader) {
+    if r.units == null { return }
+    i = 0
+    while i < list.size(r.scene.spring_colliders) {
+        vc = list.get_raw(r.scene.spring_colliders, i) as *VrmCollider
+        k = units_of(r, vc.node)
+        vc.offset = core.v3_mul(vc.offset, k)
+        vc.tail = core.v3_mul(vc.tail, k)
+        vc.radius = vc.radius * k
+        i = i + 1
+    }
+    i = 0
+    while i < list.size(r.scene.springs) {
+        sg = list.get_raw(r.scene.springs, i) as *VrmSpring
+        j = 0
+        while j < list.size(sg.joints) {
+            jt = list.get_raw(sg.joints, j) as *VrmSpringJoint
+            jt.hit_radius = jt.hit_radius * units_of(r, jt.node)
+            j = j + 1
+        }
+        i = i + 1
+    }
+}
+
+// units_below of the node whose model is `node`.
+units_of(r: *Reader, node: ptr) -> float {
+    i = 0
+    while i < list.size(r.scene.nodes) {
+        if list.get_raw(r.scene.nodes, i) == node { return units_below(r, i) }
+        i = i + 1
+    }
+    return 1.0
 }
 
 load_springs_vrm1(r: *Reader, ext: ptr) {

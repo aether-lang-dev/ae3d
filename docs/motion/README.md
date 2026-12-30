@@ -30,6 +30,7 @@ Each layer owns one thing and hands the next a pose or a parameter. No layer wri
 | Clips and retargeting | `ae3d.clips`, `ae3d.retarget` | Takes resampled for a rig, and what a take knows about itself from import: root motion, foot contacts, speed, heading, footfalls, events. A take made on one humanoid carried onto another, feet kept on their contacts. |
 | The animator and its graph | `ae3d.animator`, `ae3d.animgraph`, `ae3d.springs`, `ae3d.face` | The figure's joints. One pose a step from states, blends, inertialized transitions, layers, aim offsets and a matcher; written once. |
 | IK | `ae3d.ikrig` | The last word on that pose before it is drawn: feet, aim, the whole body, hands, look, in that order. |
+| Beside solids | `ae3d.beside` | A figure at work kept out of what is beside it, its hands and feet on their marks ([ikrig.md](ikrig.md#out-of-the-solids-beside-it)). |
 | Held items | `ae3d.items` | A held thing as data: its handles, grips, trigger, mass, sockets, aim frame and readies; what it asks of the hands and the trunk's aim in ikrig. |
 | The mover and the character | `ae3d.mover`, `ae3d.character`, `ae3d.stance` | Where the figure goes: a velocity and a facing on springs, a capsule, and the graph's parameters. The character puts every layer together as a person. |
 | Physics and physical animation | `ae3d.physics`, `ae3d.physanim` | The ragdoll's bodies and joints, and how much of the drawn pose comes from them: per body, a mode (kinematic, driven, simulated) and a weight. |
