@@ -6,3 +6,6 @@
   Their strides were as long as they are and took as long as the file's, so a
   tall person walked with a slower one's step and a short one with a faster
   one's.
+- A graph's `cadence human` goes by the leg in its runs as it did in its walks:
+  legs of 0.55 m change from a walk to a run at 1.64 m/s, where legs of 0.87 m
+  do at 2.06, and run at the shorter time a stride that goes with them.
