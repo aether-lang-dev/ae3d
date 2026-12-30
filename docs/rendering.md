@@ -112,11 +112,11 @@ The feature list in full, with the reasoning behind each. The [README](../README
   surfaces on Vulkan.
 - **Polished planes.** Call `engine.set_ssr_roughness(e, roughness)`
   alongside `engine.set_ssr` to give the plane a uniform finish on Vulkan
-  and OpenGL. Zero samples the reflected image sharply. Positive values up
-  to one widen the sampling cone. A negative value restores the default
-  puddles. A sharp mirror skips both blur draws. Zero strength skips
-  the reflection draw too. Neither setting changes the reflections
-  produced by ray tracing.
+  and OpenGL. Zero is a mirror. Positive values up to one spread the
+  reflection over the lobe of that roughness. A negative value restores the
+  default puddles. A finish of 0.05 or less follows one ray a pixel, and zero
+  skips both blur draws. Zero strength skips the reflection draw too. Neither setting
+  changes the reflections produced by ray tracing.
 
   The view and the **reflection roughness** field in the inspector keep
   this setting even when reflections are disabled. To try a different
@@ -128,15 +128,18 @@ The feature list in full, with the reasoning behind each. The [README](../README
   road_height, strength)`) is Fresnel-weighted -- little from a camera
   looking down at the road, most at a grazing look -- over a puddle mask in
   the road's own metres: still water in the puddles mirrors sharply, the
-  damp tarmac between them dimmer and blurred by a cone over the distance
-  the ray travelled. On wet roads the contribution fades over the last
-  40 metres of a 55 metre search. The growing steps reach a metre after
-  15 metres, where they begin to miss the edges of distant buildings.
-  The march stops after 51 steps. A uniform finish keeps all 64 steps.
-  Four pairs of opposite taps rotate together, so the
-  sample centre stays at the hit even on a smooth brightness gradient.
-  Each pair covers one quarter of the disc area. A cone wider
-  than eight pixels takes its taps from a quarter-size copy of the frame,
+  damp tarmac between them dimmer and rough. It follows rays over what the
+  screen shows (`ae3d.shaders.march`), to the horizon: one from still water,
+  with 48 looks at the depth, and six from damp tarmac, 16 looks each, spread
+  over its lobe. The tarmac shows their mean, and a ray that meets nothing
+  counts for the sky that is there already, so a board in the road softens at
+  its edges as its colour does, the more the higher up it is (#1927). Each ray
+  leaves the surface by the way it faces, which the depth beside it tells, so a
+  road that climbs or leans mirrors what stands on it where it stands; puddles
+  lie level and thin out on a grade, none past one in twenty (#1926). A mean
+  of six rays leaves a fine grain in a single frame, which goes where frames
+  are folded together. What a ray stands for, where that is wider than a pixel
+  or so, is read from a quarter-size copy of the frame,
   each the light of the texels it stands for, out of an image that stays
   in the cache -- across the full frame the scattered taps missed it at
   every one, 1.3 of the city's 4.3 ms of reflection. The base
@@ -146,9 +149,13 @@ The feature list in full, with the reasoning behind each. The [README](../README
   reflects there, it is not added to it (#2057): each opaque pixel leaves in
   the frame's alpha how much of its light is that reflection
   (`ae3d.shaders.film`), and the pass takes it out as far as the ray hit. A
-  dark wall then darkens the wet road under it, as it does in the rain. Which pixels are the road is read from the depth with a
-  tolerance of what one pixel spans there, since a multisampled frame's
-  depth is a sample's and not the pixel centre's. The march asks the same of
+  dark wall then darkens the wet road under it, as it does in the rain.
+  `road_height` is a limit: only what lies there mirrors, read from the depth
+  with a tolerance of what one pixel spans there, since a multisampled frame's
+  depth is a sample's and not the pixel centre's. On Vulkan
+  `engine.set_ssr_any_height(e, true)` takes the limit away, and whatever
+  holds a film of water mirrors, at any height: a hill road, a kerb, a second
+  level. The march asks the same of
   what it meets: a ray leaves the plane upward, so the plane is never in its
   way, though far off, where one pixel of depth covers metres of it, it
   looks so. What stands less than a pixel and a half over the plane counts
@@ -159,8 +166,7 @@ The feature list in full, with the reasoning behind each. The [README](../README
   that go white -- the mirror did that; a wet road does not. One pass on
   both renderers, from the same shader, each reading its own scene depth
   (OpenGL's since #491): street_drive's road band is 0.34 of 255 apart
-  across the two with it on, and the pass costs 0.12 ms on OpenGL and
-  0.11 on Vulkan at 1280 by 720.
+  across the two with it on.
 - **Models compose.** A model keeps its own transform and composes it onto its
   parent's, so bones are ordinary models: a clip exported from Blender drives a
   bone exactly as it drives a part, and `ae3d.ik` solves a limb of bones

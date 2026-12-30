@@ -1,14 +1,21 @@
-// ae3d.shaders.ssr: screen-space reflection on the wet road, written with
-// `quote`.
+// ae3d.shaders.ssr: the screen's own reflection in wet ground, written with
+// `quote`, for where no rays are traced.
 //
-// The wet road is a flat mirror: a pixel whose world height, rebuilt from the
-// depth, is the road's reflects the scene above it. The view ray is reflected
-// about the road's up-normal and marched in world space, each step projected
-// to the screen and tested against the depth; where the ray enters what was
-// drawn it has met a surface, and that pixel's colour is the reflection, in
-// place of what the road reflects of the sky there (#2057). Everything off
-// the road passes through untouched, and with strength zero the pass is a
-// passthrough, so it is safe to run and only shows where a scene has asked
+// A pixel that holds a film of water (its alpha, ae3d.shaders.film) reflects
+// the scene above it about its own surface, whichever way that lies: a road
+// climbs and leans, and only the water standing in its puddles is level
+// (#1926). What it reflects is found by following rays over what the screen
+// shows (ae3d.shaders.march).
+//
+// Still water sends one. Damp tarmac is rough: a handful of rays spread over
+// its lobe, and what it shows is their mean, those that meet nothing counting
+// for the sky it shows already. So a board in it softens at its edges as its
+// colour does, the more the higher up it is, for one ray and a blur round its
+// end left the outline sharp to the pixel and mixed the sky into the colour
+// (#1927). What the rays find hides as much of the sky the surface reflects.
+//
+// Everything else passes through untouched, and with strength zero the pass is
+// a passthrough, so it is safe to run and only shows where a scene has asked
 // for it (#491). It was shaders/module.ae's FRAGMENT_SSR.
 //
 //   screen               the scene; its alpha how much of a film of water
@@ -19,20 +26,35 @@
 //   blur                 the scene at a quarter of its size, for wide cones
 //   strength             how much of the mirrored light is added (0: none)
 //   road_height          the road's world height
+//   any_height           over a half: whatever holds water reflects; under it
+//                        only what lies at road_height
 //   inv_view_projection  the camera's, from clip space back to the world
 //   view_projection      the camera's
 //   view_pos             the eye
+//   turn                 0 to 1, another each frame where frames are folded
 
 import std.quote
 import ae3d.gpu (GpuShader, fragment)
-import ae3d.shaders.ssao (world_at)
-import ae3d.shaders.depth (camera_sky, camera_unproject)
+import ae3d.shaders.ssao (world_at, dither)
+import ae3d.shaders.depth (camera_sky)
+import ae3d.shaders.march (Walk, plane_of, walk_of, march, lobe_facet_way)
 import ae3d.shaders.film (film_holds, film_share)
-import ae3d.shaderlib (vec2, vec3, vec4, mat4, Texture, texture, texel_fetch, rgb, mul, m4_col, xyz, dot, dot_v2, normalize, distance,
-                       sin, cos, abs, min, max, clamp, mix, smoothstep, fract, pow, reflect, texture_size, floor_v2,
-                       fract_v2, clamp_v2, length_v3)
+import ae3d.shaderlib (vec2, vec3, vec4, mat4, Texture, texture, texel_fetch, rgb, mul, xyz, dot_v2, normalize, distance,
+                       sin, cos, abs, min, max, clamp, mix, mix_v3, smoothstep, fract, pow, texture_size, floor_v2,
+                       fract_v2, clamp_v2, sqrt, m4_at, length_v3)
 
-exports (ssr, surface, hash2, value_noise, puddle, reflection_at, passed)
+exports (ssr, surface, hash2, value_noise, puddle, stands_level, light_met, RAYS, SHARP)
+
+// How many rays a rough surface's lobe gets a pixel, and up to which roughness
+// one down its middle is all of it. Six leave a grain of 0.06 of the
+// reflection in one frame, and a quarter of that where frames are folded.
+const RAYS = 6.0
+const SHARP = 0.05
+// How many looks each ray is followed by: one alone has them all.
+const LOOKS_ALONE = 48.0
+const LOOKS_EACH = 16.0
+// How far, metres.
+const FAR = 1000.0
 
 // A wet road is not a mirror. Puddles are: still water, a sharp reflection.
 // The damp tarmac between them reflects too, dimmer and blurred by its own
@@ -59,85 +81,43 @@ puddle(xz: vec2) -> float {
     return smoothstep(0.55, 0.62, n)
 }
 
-// The reflection at a hit, blurred by the surface's roughness over the
-// distance the ray travelled: a cone, not a line, so a far facade mirrored in
-// damp tarmac is a soft shape and a near lamp in a puddle is sharp. Eight
-// taps on a disc, turned by a per-pixel angle so the eight do not line up
-// from one pixel to the next. A cone wider than eight pixels reads the
-// quarter-size copy: the same taps, each the light of the texels it stands
-// for already averaged, out of an image small enough to stay in the cache.
+// How much of its puddles ground keeps that lies `climbs` metres up in one:
+// water runs off a grade, and at one in twenty none stands.
 @quotable
-reflection_at(screen: Texture, blur: Texture, uv: vec2, radius: float, seed: vec2) -> vec3 {
-    if radius < 0.0005 {
-        return rgb(texture(screen, uv))
-    }
-    turn = hash2(seed) * 6.2831853
-    c = cos(turn)
-    s = sin(turn)
+stands_level(climbs: float) -> float { return 1.0 - smoothstep(0.02, 0.05, climbs) }
+
+// The light where a ray ended, over the part of the lobe it stands for, `wide`
+// pixels to each side: the pixel itself for a thin one, and four places of the
+// small copy round it for a wide one, turned from a pixel to the next.
+@quotable
+light_met(screen: Texture, blur: Texture, uv: vec2, wide: float, spin: float) -> vec3 {
     size = texture_size(screen)
-    aspect = vec2(1.0, size.x / size.y)
-    wide = radius * size.x > 8.0
-    sum = vec3(0.0, 0.0, 0.0)
-    // Four equal-area annuli. Each radius is the square root of the
-    // midpoint in squared radius. Opposite taps keep the centroid at
-    // the hit at every rotation, preserving a linear colour gradient.
-    // Fold the 45-degree directions into the radii before rotation.
-    axis = vec2(c, s)
-    across = vec2(-s, c)
-    d0 = axis * (radius * 0.35355339) * aspect
-    d1 = (axis + across) * (radius * 0.43301270) * aspect
-    d2 = across * (radius * 0.79056942) * aspect
-    d3 = (across - axis) * (radius * 0.66143783) * aspect
     low = vec2(0.001, 0.001)
     high = vec2(0.999, 0.999)
-    if wide {
-        sum = sum + rgb(texture(blur, clamp_v2(uv + d0, low, high)))
-        sum = sum + rgb(texture(blur, clamp_v2(uv - d0, low, high)))
-        sum = sum + rgb(texture(blur, clamp_v2(uv + d1, low, high)))
-        sum = sum + rgb(texture(blur, clamp_v2(uv - d1, low, high)))
-        sum = sum + rgb(texture(blur, clamp_v2(uv + d2, low, high)))
-        sum = sum + rgb(texture(blur, clamp_v2(uv - d2, low, high)))
-        sum = sum + rgb(texture(blur, clamp_v2(uv + d3, low, high)))
-        sum = sum + rgb(texture(blur, clamp_v2(uv - d3, low, high)))
-    } else {
-        sum = sum + rgb(texture(screen, clamp_v2(uv + d0, low, high)))
-        sum = sum + rgb(texture(screen, clamp_v2(uv - d0, low, high)))
-        sum = sum + rgb(texture(screen, clamp_v2(uv + d1, low, high)))
-        sum = sum + rgb(texture(screen, clamp_v2(uv - d1, low, high)))
-        sum = sum + rgb(texture(screen, clamp_v2(uv + d2, low, high)))
-        sum = sum + rgb(texture(screen, clamp_v2(uv - d2, low, high)))
-        sum = sum + rgb(texture(screen, clamp_v2(uv + d3, low, high)))
-        sum = sum + rgb(texture(screen, clamp_v2(uv - d3, low, high)))
-    }
-    return sum * 0.125
-}
-
-// How far `at`, a point of the ray, lies behind what the frame shows there,
-// `drawn`: negative in front of it. A ray leaves the plane upward and never
-// meets it again, so the plane itself is not in its way. It looks so where
-// it is seen at a slant: a texel of the depth is one sample of it, and the
-// plane under the rest of that texel lies up to a texel's angle off it. That
-// is a height of the distance times the angle, and along the plane it is
-// metres. The plane at the ray's start (`plane`, its height) is a texel's
-// sample too, half a texel off its centre at most. What stands on the plane
-// is under that height for a texel and a half of its foot.
-@quotable
-passed(eye: vec3, at: vec3, drawn: vec3, plane: float, texel_angle: float) -> float {
-    away = distance(eye, drawn)
-    if drawn.y - plane < 1.5 * texel_angle * away { return 0.0 - 1.0 }
-    return distance(eye, at) - away
+    sharp = rgb(texture(screen, clamp_v2(uv, low, high)))
+    soft = smoothstep(1.0, 4.0, wide)
+    if soft <= 0.0 { return sharp }
+    c = cos(spin * 6.2831853) * wide * 0.7
+    s = sin(spin * 6.2831853) * wide * 0.7
+    one = vec2(c / size.x, s / size.y)
+    two = vec2(-s / size.x, c / size.y)
+    sum = rgb(texture(blur, clamp_v2(uv + one, low, high))) + rgb(texture(blur, clamp_v2(uv - one, low, high))) +
+          rgb(texture(blur, clamp_v2(uv + two, low, high))) + rgb(texture(blur, clamp_v2(uv - two, low, high)))
+    return mix_v3(sharp, sum * 0.25, soft)
 }
 
 ssr(screen: Texture, depth: Texture, blur: Texture, strength: float, road_height: float, inv_view_projection: mat4,
     view_projection: mat4, view_pos: vec3) -> *GpuShader {
-    return surface(screen, depth, blur, strength, road_height, inv_view_projection, view_projection, view_pos, 0.0 - 1.0)
+    return surface(screen, depth, blur, strength, road_height, inv_view_projection, view_projection, view_pos, 0.0 - 1.0, 0.0, 0.0)
 }
 
-// A negative roughness selects the wet-road material. Uniform planes use
-// their own cone width and coverage without sampling the puddle pattern.
+// A negative roughness selects the wet-road material. A uniform one is that
+// finish all over, without the puddle pattern.
 surface(screen: Texture, depth: Texture, blur: Texture, strength: float, road_height: float, inv_view_projection: mat4,
-        view_projection: mat4, view_pos: vec3, surface_roughness: float) -> *GpuShader {
+        view_projection: mat4, view_pos: vec3, surface_roughness: float, any_height: float, turn: float) -> *GpuShader {
     return fragment("ssr") quote | uv: vec2 | {
+        size = texture_size(depth)
+        here = clamp_v2(floor_v2(uv * size), vec2(0.0, 0.0), size - vec2(1.0, 1.0))
         scene = rgb(texture(screen, uv))
         // How much of a film the surface holds (lit's `film`, #1453): none
         // on grass, gravel or a wall's foot, however level with the road.
@@ -147,125 +127,83 @@ surface(screen: Texture, depth: Texture, blur: Texture, strength: float, road_he
         if strength <= 0.0 || holds <= 0.002 {
             return vec4(scene, 1.0)
         }
-        stored = texture(depth, uv).x
-        if camera_sky(stored) { return vec4(scene, 1.0) }
-        here = camera_unproject(inv_view_projection, uv, stored)
-        p = xyz(here) / here.w
-        // Only the flat wet surface reflects. A multisampled frame's depth is
-        // a sample's, not the pixel centre's, so on a road seen at a slant
-        // the height rebuilt from it is off by up to what one pixel spans
-        // there: the angle a pixel subtends times the distance. That, past a
-        // few centimetres, is still the road.
-        size = texture_size(depth)
-        texel = vec2(1.0 / size.x, 1.0 / size.y)
-        // At fixed depth a diagonal pixel step changes only the first two
-        // input coordinates. Reuse the homogeneous position and avoid a
-        // far-plane divide when constructing the two rays.
-        next = here + m4_col(inv_view_projection, 0) * (2.0 * texel.x) +
-                      m4_col(inv_view_projection, 1) * (2.0 * texel.y)
-        v = normalize(p - view_pos)
-        pixel_angle = length_v3(normalize(xyz(next) - view_pos * next.w) - v)
-        tolerance = 0.06 + distance(view_pos, p) * pixel_angle
-        offset_y = abs(p.y - road_height)
-        if offset_y > tolerance {
-            return vec4(scene, 1.0)
+        d = texel_fetch(depth, here).x
+        if camera_sky(d) { return vec4(scene, 1.0) }
+        p = world_at(inv_view_projection, vec2((here.x + 0.5) / size.x, (here.y + 0.5) / size.y), d)
+        // How many pixels a metre is at a metre off: the row of the matrix
+        // that makes the picture's height.
+        up_row = vec3(m4_at(view_projection, 0, 1), m4_at(view_projection, 1, 1), m4_at(view_projection, 2, 1))
+        focal = length_v3(up_row) * 0.5 * size.y
+        // A multisampled frame's depth is a sample's, not the pixel centre's,
+        // so on a road seen at a slant the height rebuilt from it is off by
+        // up to what one pixel spans there: the angle across a pixel times
+        // the distance. That, past a few centimetres, is still the road.
+        road = 1.0
+        if any_height < 0.5 {
+            tolerance = 0.06 + distance(view_pos, p) * 1.4142136 / focal
+            offset_y = abs(p.y - road_height)
+            if offset_y > tolerance { return vec4(scene, 1.0) }
+            // Fade the outer 3 cm instead of switching a kerb on at the
+            // first distance where the tolerance reaches its height.
+            road = 1.0 - smoothstep(tolerance - 0.03, tolerance, offset_y)
         }
-
-        r = reflect(v, vec3(0.0, 1.0, 0.0))
+        depth_w = vec2(m4_at(inv_view_projection, 2, 3), m4_at(inv_view_projection, 3, 3))
+        plane = plane_of(depth, view_projection, depth_w, here, size, d)
+        rough = surface_roughness
+        way_up = xyz(plane)
+        pool = 1.0
+        if surface_roughness < 0.0 {
+            flat_ = max(way_up.y, 0.01)
+            pool = puddle(vec2(p.x, p.z)) * stands_level(sqrt(max(1.0 - way_up.y * way_up.y, 0.0)) / flat_)
+            rough = mix(0.35, 0.02, pool)
+            // Water that stands is level, and what is wet by a film lies as
+            // the ground under it does.
+            way_up = normalize(mix_v3(way_up, vec3(0.0, 1.0, 0.0), pool))
+        }
+        v = normalize(view_pos - p)
         // Water is a dielectric: two percent straight down, most of the light
         // at a grazing look. The frame is radiance, so a lamp in it is a
         // thousand times brighter than the tarmac, and two percent of it is
         // the streak every wet street has.
-        cos_look = clamp(-v.y, 0.0, 1.0)
-        fresnel = 0.02 + 0.98 * pow(1.0 - cos_look, 5.0)
-        pool = 1.0
-        if surface_roughness < 0.0 { pool = puddle(vec2(p.x, p.z)) }
-        // Keep a pixel of depth uncertainty and 3 cm of relief.
-        // Fade the outer 3 cm instead of switching a kerb on at
-        // the first distance where the tolerance reaches its height.
-        road = 1.0 - smoothstep(tolerance - 0.03, tolerance, offset_y)
-        wet = mix(0.6, 1.0, pool) * road * holds
-        rough = surface_roughness
-        if surface_roughness < 0.0 { rough = mix(0.35, 0.02, pool) }
-        step_len = 0.25
-        pos = p + r * step_len
-        prev = p
-        hit = scene
-        edge_fade = 0.0
-        i = 0
-        // On wet roads, long strides lose the facade at a silhouette
-        // in discrete bands. Fade from metre-long steps to three metres.
-        // At 0.25 m growing by 5%, 51 strides cover 55.2 m.
-        // A uniform mirror keeps the full search range.
-        steps = 64
-        if surface_roughness < 0.0 { steps = 51 }
-        while i < steps {
-            clip = mul(view_projection, vec4(pos, 1.0))
-            if clip.w <= 0.0 {
-                break
-            }
-            suv = vec2(clip.x / clip.w * 0.5 + 0.5, clip.y / clip.w * 0.5 + 0.5)
-            if suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0 {
-                break
-            }
-            behind = passed(view_pos, pos, world_at(inv_view_projection, suv, texture(depth, suv).x), p.y, pixel_angle)
-            // A hit is the ray entering a surface, not the ray anywhere
-            // behind one: without a thickness every step that passed behind
-            // a figure counted, and the figure smeared into a stripe down to
-            // the bottom of the frame.
-            if behind > 0.03 && behind < step_len * 2.0 + 0.2 {
-                // Bisect between the last step outside and this one inside,
-                // so the hit is the surface and not a quarter-metre band.
-                lo = prev
-                hi = pos
-                residual = behind
-                k = 0
-                while k < 4 {
-                    mid = (lo + hi) * 0.5
-                    mclip = mul(view_projection, vec4(mid, 1.0))
-                    muv = vec2(mclip.x / mclip.w * 0.5 + 0.5, mclip.y / mclip.w * 0.5 + 0.5)
-                    gap = passed(view_pos, mid, world_at(inv_view_projection, muv, texture(depth, muv).x), p.y, pixel_angle)
-                    if gap > 0.0 {
-                        hi = mid
-                        residual = gap
-                    } else {
-                        lo = mid
-                    }
-                    k = k + 1
-                }
-                hclip = mul(view_projection, vec4(hi, 1.0))
-                huv = vec2(hclip.x / hclip.w * 0.5 + 0.5, hclip.y / hclip.w * 0.5 + 0.5)
-                // The cone's footprint at the hit, in screen space: wider the
-                // rougher the surface and the further the ray went, narrower
-                // the further the hit is from the eye.
-                travelled = distance(p, hi)
-                radius = min(rough * travelled / max(distance(view_pos, hi), 0.5) * 0.35, 0.06)
-                hit = reflection_at(screen, blur, huv, radius, uv * 1024.0)
-                // A wider cone loses support earlier at the edge. Also
-                // fade depth discontinuities whose refined hit remains
-                // far behind the sampled face. Reuse the bisection depth.
-                edge = min(min(huv.x, 1.0 - huv.x), min(huv.y, 1.0 - huv.y))
-                edge_fade = smoothstep(0.0, 0.125 + radius, edge)
-                if surface_roughness < 0.0 {
-                    edge_fade = edge_fade * (1.0 - smoothstep(15.0, 55.0, travelled))
-                }
-                thickness = step_len * 2.0 + 0.2
-                edge_fade = edge_fade * (1.0 - smoothstep(thickness * 0.25, thickness, residual))
-                break
-            }
-            prev = pos
-            pos = pos + r * step_len
-            // Longer steps further out, so the march reaches the far facades
-            // within its budget while the near ones are still found finely.
-            step_len = step_len * 1.05
-            i = i + 1
+        fresnel = 0.02 + 0.98 * pow(1.0 - clamp(v.x * way_up.x + v.y * way_up.y + v.z * way_up.z, 0.0, 1.0), 5.0)
+        rays = RAYS
+        looks = LOOKS_EACH
+        if rough <= SHARP {
+            rays = 1.0
+            looks = LOOKS_ALONE
         }
-        // Where a ray found something, its light in place of what the
+        // Half the lobe's rays leave within this off its middle (ae3d.shaders.
+        // glossy says why), and each of them stands for its share of that.
+        alpha = rough * rough
+        cone = alpha / (1.0 - min(alpha * alpha, 0.9)) / sqrt(rays) * focal
+        one = fract(dither(here) + turn)
+        two = fract(dither(here + vec2(47.0, 17.0)) + turn * 1.3247179572)
+        from = fract(dither(here + vec2(11.0, 83.0)) + turn)
+        light = vec3(0.0, 0.0, 0.0)
+        cover = 0.0
+        k = 0.0
+        while k < rays {
+            // Each in its own ring of the lobe, a golden turn from the last.
+            // One alone goes down its middle.
+            tilt = if (rays > 1.0) { (k + fract(two + k * 0.7548776662)) / rays } else { 0.0 }
+            way = lobe_facet_way(way_up, v, rough, xyz(plane), fract(one + k * 0.6180339887), tilt)
+            walk = walk_of(view_projection, p, plane, way, 0.0, FAR)
+            met = march(depth, depth_w, size, walk, 1.0 / focal, 0.0, looks, 1.0, fract(from + k * 0.6180339887))
+            k = k + 1.0
+            if met.w <= 0.0 { continue }
+            wide = cone * met.z / max(distance(view_pos, p + way * met.z), 0.5)
+            light = light + light_met(screen, blur, vec2(met.x, met.y), wide, fract(one + k * 0.3819660113)) * met.w
+            cover = cover + met.w
+        }
+        light = light * (1.0 / rays)
+        cover = cover / rays
+        // Where rays found something, their light in place of what the
         // surface reflects of the sky and the probes, which it hides, the
-        // damp tarmac's as much as the puddle's: as far as the hit counts,
-        // the pixel's share of that goes (#2057). A ray that finds nothing
-        // (the open sky) leaves the pixel as it is.
-        hides = min(strength, 1.0) * road * holds * edge_fade
-        return vec4(scene * (1.0 - hides * film_share(film)) + hit * (strength * fresnel * wet * edge_fade), 1.0)
+        // damp tarmac's as much as the puddle's: as far as they count, the
+        // pixel's share of that goes (#2057). A ray that finds nothing (the
+        // open sky) leaves the pixel as it is.
+        wet = mix(0.6, 1.0, pool) * road * holds
+        hides = min(strength, 1.0) * road * holds * cover
+        return vec4(scene * (1.0 - hides * film_share(film)) + light * (strength * fresnel * wet), 1.0)
     }
 }
