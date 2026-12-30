@@ -1514,6 +1514,16 @@ done
 
 fi
 
+run_example() {   # run_example <name>
+    # Two full pools' worth on software Vulkan (#2234). The default 300
+    # mannequins cost 299 s and then timed out at 300 s. Keep all ten
+    # frames and the twelve full characters available for handovers.
+    if [ "$1" = horde_strike ]; then
+        local -x AE3D_CROWD="${AE3D_CROWD:-24}"
+    fi
+    AE3D_FRAMES="$EXAMPLE_FRAMES" bounded "$RUN_LIMIT" ./build/"$1"
+}
+
 if in_tier apps && { first_shard || [ -z "$SCENES" ]; }; then
 step "examples build and run"
 # The scenes' tools are built in the same pass when the scenes run:
@@ -1561,7 +1571,7 @@ for example in $examples; do
         skip "$name" "no display"
         continue
     fi
-    AE3D_FRAMES="$EXAMPLE_FRAMES" bounded "$RUN_LIMIT" ./build/"$name" >/tmp/ae3d_run.log 2>&1
+    run_example "$name" >/tmp/ae3d_run.log 2>&1
     example_status=$?
     if [ "$example_status" -eq 124 ]; then
         fail "$name (still running after ${RUN_LIMIT}s)"
