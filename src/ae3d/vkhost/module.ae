@@ -14,13 +14,14 @@
 
 import contrib.vulkan.vk
 import ae3d.vkdevice
-import ae3d.profiler
+import ae3d.vkmemory
 import std.mem
 import std.list
 import std.os
 
 exports (
-    HostBuffer, DeviceBuffer, device, memory_type, device_local_megabytes, device_used, allocate, allocations, host_buffer, upload_buffer, mapped_buffer,
+    HostBuffer, DeviceBuffer, device, memory_type, device_local_megabytes, device_used, allocations, allocations_held, held_bytes, used_bytes, pieces, placements, left_behind,
+    buffer_memory, image_memory, memory_free, mapped_at, device_memory, host_buffer, upload_buffer, mapped_buffer,
     host_buffer_free, device_buffer, buffer_of, upload, device_buffer_free,
     VKImage, image, image_free, image_retire, host_buffer_retire, buffer_retire, frame_begun, frames_begun, frames_done, set_frames_done, settle, set_settle, retired, retired_meshes, retired_free, sampler, sampler_anisotropic, start, stop, command_pool, begun, once_begin, once_end,
     batch_commands, batch_keep, batch_serial, flush, flush_wait, batches_sent, batches_done, waits,
@@ -35,7 +36,7 @@ extern memcpy(dst: ptr, src: ptr, n: long) -> ptr
 // how long it is.
 struct HostBuffer {
     buffer: ptr                      // VkBuffer
-    memory: ptr                      // VkDeviceMemory
+    memory: ptr                      // its piece of a block (buffer_memory)
     mapped: ptr
     bytes: int
 }
@@ -44,7 +45,7 @@ struct HostBuffer {
 // null when it could not be made.
 struct DeviceBuffer {
     buffer: ptr                      // VkBuffer
-    memory: ptr                      // VkDeviceMemory
+    memory: ptr                      // its piece of a block (buffer_memory)
 }
 
 // The frame's device, its commands loaded; null before it is made.
@@ -124,52 +125,57 @@ device_used() -> long {
     return used
 }
 
-// How many times the device has been asked for memory: what a test holds a
-// frame that should ask for none by (#2018).
-var g_allocations = 0
-allocations() -> int { return g_allocations }
+// How many times the device has been asked for memory, and how many of those
+// allocations it holds now: what a test holds a frame by that should ask for
+// none, or a scene that should ask for few (#2018, #2198). Buffers and images
+// are laid in blocks (ae3d.vkmemory), so most cost neither.
+allocations() -> int { return vkmemory.asked() }
+allocations_held() -> int { return vkmemory.held() }
+// Those allocations' bytes, and the bytes of them that buffers and images
+// have; how many have some now, and how many ever were given any.
+held_bytes() -> long { return vkmemory.held_bytes() }
+used_bytes() -> long { return vkmemory.used_bytes() }
+pieces() -> int { return vkmemory.pieces() }
+placements() -> int { return vkmemory.placed() }
+// Buffers and images the last device to go was still holding: a test's.
+var g_left_behind = 0
+left_behind() -> int { return g_left_behind }
 
-// Memory of a kind `wanted` for what `requirements` asks; null when there
-// is none. `requirements` is a VkMemoryRequirements, passed as a bare
-// address as contrib.vulkan.vk's own calls take it: a signature that names the
-// Vulkan header's type is C a program built against libae3d cannot compile,
-// for it has no Vulkan header.
-allocate(requirements: ptr, wanted: int) -> ptr {
-    return allocate_addressed(requirements, wanted, false)
+// Memory with all of `wanted` for `buffer`, laid out and bound to it; null
+// when there is none. `addressed` for a buffer a shader or the rays' builder
+// reaches by its device address. What a buffer's or an image's `memory` is
+// everywhere here: a piece of a block (ae3d.vkmemory), not a VkDeviceMemory.
+buffer_memory(buffer: @keep ptr, wanted: int, addressed: bool) -> ptr {
+    memory = vkmemory.for_buffer(buffer, wanted, addressed)
+    if memory == null && made_room() { memory = vkmemory.for_buffer(buffer, wanted, addressed) }
+    return memory
 }
 
-// The same, `addressed` for a buffer a shader or the rays' builder reaches
-// by its device address, which its memory has to be allocated for.
-allocate_addressed(requirements: ptr, wanted: int, addressed: bool) -> ptr {
-    asked = requirements as *VkMemoryRequirements
-    kind = memory_type((asked.memoryTypeBits) as int, wanted)
-    if kind < 0 { return null }
-    info = calloc(1, sizeof(VkMemoryAllocateInfo)) as *VkMemoryAllocateInfo
-    info.sType = vk.STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO
-    info.allocationSize = asked.size
-    info.memoryTypeIndex = kind
-    flags = calloc(1, sizeof(VkMemoryAllocateFlagsInfo)) as *VkMemoryAllocateFlagsInfo
-    if addressed {
-        flags.sType = vk.STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO
-        flags.flags = vk.MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT
-        info.pNext = flags as ptr
-    }
-    out = calloc(1, 8)
-    began = profiler.now()
-    r = vk.vkAllocateMemory(device(), info as ptr, null, out)
-    if r != vk.SUCCESS && retired_collect(false, false) > 0 {
-        // Full, with memory waiting to go that no frame reads (FREE_NS).
-        r = vk.vkAllocateMemory(device(), info as ptr, null, out)
-    }
-    vkdevice.rare_add(vkdevice.MADE_MEMORY, began)
-    g_allocations = g_allocations + 1
-    got = (out as ptr[])[0..1][0]
-    free(out)
-    free(flags as ptr)
-    free(info as ptr)
-    if r != vk.SUCCESS { return null }
-    return got
+// The same for an image, `alone` for one whose memory is named to another
+// library (device_memory): it is then at that memory's start.
+image_memory(image: @keep ptr, wanted: int, alone: bool = false) -> ptr {
+    memory = vkmemory.for_image(image, wanted, alone)
+    if memory == null && made_room() { memory = vkmemory.for_image(image, wanted, alone) }
+    return memory
 }
+
+// The memory is full: what waits to go and no frame reads is freed (FREE_NS),
+// and the blocks that leaves empty given back. False when there was nothing.
+fn made_room() -> bool {
+    freed = retired_collect(false, false)
+    return vkmemory.trim() > 0 || freed > 0
+}
+
+// A buffer's or an image's memory given back, once the buffer or the image is
+// destroyed. Nothing for null.
+memory_free(memory: ptr) { vkmemory.release(memory) }
+
+// Where the host reads and writes it, for as long as it is there: nothing is
+// unmapped. Null for memory the host cannot reach.
+mapped_at(memory: ptr) -> ptr { return vkmemory.mapped(memory) }
+
+// The VkDeviceMemory it is in.
+device_memory(memory: ptr) -> ptr { return vkmemory.device_memory(memory) }
 
 // A buffer `bytes` long that copies land in and the host reads: cached
 // memory, the CPU reading every byte (from write-combined memory that read
@@ -210,22 +216,15 @@ make_buffer(bytes: int, usage: int, cached: bool) -> *HostBuffer {
     b = calloc(1, sizeof(HostBuffer)) as *HostBuffer
     b.buffer = (out as ptr[])[0..1][0]
     b.bytes = bytes
-    needs = calloc(1, sizeof(VkMemoryRequirements)) as *VkMemoryRequirements
-    vk.vkGetBufferMemoryRequirements(d, b.buffer, needs as ptr)
+    free(out)
     visible = vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.MEMORY_PROPERTY_HOST_COHERENT_BIT
-    if cached { b.memory = allocate(needs as ptr, visible | vk.MEMORY_PROPERTY_HOST_CACHED_BIT) }
-    if b.memory == null { b.memory = allocate(needs as ptr, visible) }
-    free(needs as ptr)
-    if b.memory == null {
-        free(out)
+    if cached { b.memory = buffer_memory(b.buffer, visible | vk.MEMORY_PROPERTY_HOST_CACHED_BIT, false) }
+    if b.memory == null { b.memory = buffer_memory(b.buffer, visible, false) }
+    b.mapped = mapped_at(b.memory)
+    if b.mapped == null {
         host_buffer_free(b)
         return null
     }
-    vk.vkBindBufferMemory(d, b.buffer, b.memory, 0)
-    (out as ptr[])[0..1][0] = null
-    vk.vkMapMemory(d, b.memory, 0, bytes, 0, out)
-    b.mapped = (out as ptr[])[0..1][0]
-    free(out)
     return b
 }
 
@@ -234,9 +233,8 @@ host_buffer_free(b: *HostBuffer) {
     if b == null { return }
     d = device()
     if d != null {
-        if b.mapped != null { vk.vkUnmapMemory(d, b.memory) }
         if b.buffer != null { vk.vkDestroyBuffer(d, b.buffer, null) }
-        if b.memory != null { vk.vkFreeMemory(d, b.memory, null) }
+        memory_free(b.memory)
     }
     free(b as ptr)
 }
@@ -265,15 +263,11 @@ buffer_of(bytes: int, usage: int, wanted: int) -> DeviceBuffer {
     buffer = (out as ptr[])[0..1][0]
     free(out)
     if r != vk.SUCCESS { return DeviceBuffer { buffer: null, memory: null } }
-    needs = calloc(1, sizeof(VkMemoryRequirements)) as *VkMemoryRequirements
-    vk.vkGetBufferMemoryRequirements(d, buffer, needs as ptr)
-    memory = allocate_addressed(needs as ptr, wanted, (usage & vk.BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0)
-    free(needs as ptr)
+    memory = buffer_memory(buffer, wanted, (usage & vk.BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0)
     if memory == null {
         vk.vkDestroyBuffer(d, buffer, null)
         return DeviceBuffer { buffer: null, memory: null }
     }
-    vk.vkBindBufferMemory(d, buffer, memory, 0)
     return DeviceBuffer { buffer: buffer, memory: memory }
 }
 
@@ -302,7 +296,7 @@ device_buffer_free(b: DeviceBuffer) {
     d = device()
     if d == null { return }
     if b.buffer != null { vk.vkDestroyBuffer(d, b.buffer, null) }
-    if b.memory != null { vk.vkFreeMemory(d, b.memory, null) }
+    memory_free(b.memory)
 }
 
 // --- images ------------------------------------------------------------------------------------------------------
@@ -310,15 +304,16 @@ device_buffer_free(b: DeviceBuffer) {
 // An image with its memory and its view; nulls when it could not be made.
 struct VKImage {
     image: ptr                       // VkImage
-    memory: ptr                      // VkDeviceMemory
+    memory: ptr                      // its piece of a block (buffer_memory)
     view: ptr                        // VkImageView
 }
 
 // A two-dimensional image of `levels` mip levels, `format`, `samples`
 // samples a pixel and `usage`, in device memory, with a view of all of it
 // through `aspect`. Nulls when it could not be made, with the reason in
-// the backend's last error; nothing is left behind then.
-image(width: int, height: int, levels: int, format: int, samples: int, usage: int, aspect: int) -> VKImage {
+// the backend's last error; nothing is left behind then. `alone` for one
+// another library is told the memory of (image_memory).
+image(width: int, height: int, levels: int, format: int, samples: int, usage: int, aspect: int, alone: bool = false) -> VKImage {
     d = device()
     out = VKImage { image: null, memory: null, view: null }
     info = calloc(1, sizeof(VkImageCreateInfo)) as *VkImageCreateInfo
@@ -344,16 +339,16 @@ image(width: int, height: int, levels: int, format: int, samples: int, usage: in
         vkdevice.fail("vkCreateImage failed")
         return out
     }
-    needs = calloc(1, sizeof(VkMemoryRequirements)) as *VkMemoryRequirements
-    vk.vkGetImageMemoryRequirements(d, made, needs as ptr)
-    memory = allocate(needs as ptr, vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
-    free(needs as ptr)
+    // DLSS is told its images' memory (ae3d.vkframe), which has no word for
+    // where in it an image begins.
+    attached = vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | vk.IMAGE_USAGE_STORAGE_BIT
+    told = alone || (vkdevice.dlss_loaded() && (usage & attached) != 0)
+    memory = image_memory(made, vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT, told)
     if memory == null {
         vk.vkDestroyImage(d, made, null)
-        vkdevice.fail("image vkAllocateMemory failed")
+        vkdevice.fail("no device memory for an image")
         return out
     }
-    vk.vkBindImageMemory(d, made, memory, 0)
     view_info = calloc(1, sizeof(VkImageViewCreateInfo)) as *VkImageViewCreateInfo
     view_info.sType = vk.STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO
     view_info.image = made
@@ -369,7 +364,7 @@ image(width: int, height: int, levels: int, format: int, samples: int, usage: in
     free(cell)
     if r != vk.SUCCESS {
         vk.vkDestroyImage(d, made, null)
-        vk.vkFreeMemory(d, memory, null)
+        memory_free(memory)
         vkdevice.fail("image vkCreateImageView failed")
         return out
     }
@@ -382,7 +377,7 @@ image_free(img: VKImage) {
     if d == null { return }
     if img.view != null { vk.vkDestroyImageView(d, img.view, null) }
     if img.image != null { vk.vkDestroyImage(d, img.image, null) }
-    if img.memory != null { vk.vkFreeMemory(d, img.memory, null) }
+    memory_free(img.memory)
 }
 
 // --- images and staging no frame will read again ---------------------------------------------------------------
@@ -451,9 +446,8 @@ host_buffer_retire(b: @keep *HostBuffer) {
     r.staging = b as ptr
 }
 
-// A buffer and its memory (mapped or not: freeing it unmaps it), with the
-// ray tracing structure over it or null, destroyed once no frame in flight
-// and no upload batch reads them.
+// A buffer and its memory, with the ray tracing structure over it or null,
+// destroyed once no frame in flight and no upload batch reads them.
 buffer_retire(buffer: @keep ptr, memory: @keep ptr, structure: @keep ptr, mesh: bool = false) {
     if buffer == null && memory == null && structure == null { return }
     r = retired_new()
@@ -493,11 +487,12 @@ retired_meshes(structures: bool) -> int {
 
 // The nanoseconds of a frame given to freeing what waits to go, and the
 // least it frees whatever they take: FREE_LEAST, or a FREE_OVERth of those
-// waiting, so a set changed every frame does not pile up. Each buffer and
-// structure has a device allocation of its own, and a driver takes 0.11 to
-// 0.2 ms to free one (RTX 4070 Ti, Windows): 67 meshes let go of in a frame
-// took 28 to 35 ms of a later one, freed all at once (#1778). A frame out of
-// memory frees every one that is ready (allocate).
+// waiting, so a set changed every frame does not pile up. When each had a
+// device allocation of its own a driver took 0.11 to 0.2 ms to free one (RTX
+// 4070 Ti, Windows), and 67 meshes let go of in a frame took 28 to 35 ms of a
+// later one, freed all at once (#1778); in blocks (#2198) most ask the driver
+// for nothing, but what is large still has its own. A frame out of memory
+// frees every one that is ready (made_room).
 const FREE_NS = 1000000
 const FREE_LEAST = 4
 const FREE_OVER = 64
@@ -511,6 +506,7 @@ frame_begun(serial: long, done: long) {
     g_frames_begun = serial
     g_frames_done = done
     _n = retired_collect(false, true)
+    vkmemory.tend()
 }
 // And the frames up to `done` known to have run since.
 set_frames_done(done: long) { g_frames_done = done }
@@ -607,7 +603,8 @@ start() -> bool {
     return true
 }
 
-// The pool gone, after everything recorded from it has run, the device idle.
+// The pool gone, after everything recorded from it has run, the device idle,
+// and the device's memory with it: the last thing before the device.
 stop() {
     flush_wait()
     retired_free()
@@ -620,6 +617,7 @@ stop() {
     g_batch_capacity = 0
     if g_pool != null { vk.vkDestroyCommandPool(device(), g_pool, null) }
     g_pool = null
+    if device() != null { g_left_behind = vkmemory.stop() }
 }
 
 command_pool() -> ptr { return g_pool }
@@ -692,7 +690,7 @@ once_end(commands: @keep ptr) {
 // structures' scratch -- is kept until it has run.
 var g_batch: ptr = null
 var g_batch_kept: ptr = null       // VkBuffer[]
-var g_batch_kept_memory: ptr = null  // VkDeviceMemory[]
+var g_batch_kept_memory: ptr = null  // their pieces of memory
 var g_batch_count = 0
 var g_batch_capacity = 0
 // Counts the flushes for as long as the process runs (a restart of the
@@ -705,7 +703,7 @@ struct SentBatch {
     commands: ptr
     fence: ptr
     buffers: ptr                   // VkBuffer[count]
-    memories: ptr                  // VkDeviceMemory[count]
+    memories: ptr                  // their pieces of memory
     count: int
     serial: int                    // g_batch_serial while it was recorded
 }
@@ -790,9 +788,8 @@ fn free_kept(buffers: ptr, memories: ptr, count: int) {
     d = device()
     i = 0
     while i < count {
-        // Staging still mapped is unmapped by freeing it.
         vk.vkDestroyBuffer(d, (buffers as ptr[])[0..count][i], null)
-        vk.vkFreeMemory(d, (memories as ptr[])[0..count][i], null)
+        memory_free((memories as ptr[])[0..count][i])
         i = i + 1
     }
 }

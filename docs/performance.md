@@ -816,9 +816,38 @@ which every model keeps of what it took. On OpenGL each of the models still
 sends it to buffers of its own.
 
 A morph and a skeleton's figure go the old way, whole. `vkmesh.writes()`,
-`vkrays.mesh_refits()` and `vkrays.mesh_builds()` count, `vkhost.allocations()`
-counts what the device is asked for, and `tests/test_written_mesh` holds them
+`vkrays.mesh_refits()` and `vkrays.mesh_builds()` count, `vkhost.placements()`
+counts every buffer and image made, and `tests/test_written_mesh` holds them
 and the picture.
+
+### Device memory comes in blocks
+
+Asking a Vulkan driver for memory is slow, and a device allows only so many
+allocations at once (`maxMemoryAllocationCount`, 4096 on many). Each buffer
+and image had one of its own, so 50 meshes that came into view in one frame
+were over a hundred calls (#2198). Now `ae3d.vkmemory` asks for blocks, 64 MB of
+the device's own memory or 32 MB of what the processor writes, and
+`ae3d.ranges` finds each buffer and image a place inside one.
+
+- **What lies together.** One memory type a block, and buffers and images in
+  blocks apart, so `bufferImageGranularity` never comes into it. On a device
+  that traces rays a block of buffers is one device addresses can be had in.
+- **What has an allocation of its own.** What the driver asks it for
+  (`VkMemoryDedicatedRequirements`), what is over half a block, and an image
+  whose memory is named to another library, as DLSS's are. A heap of 1 GB or
+  less gets blocks an eighth of its size.
+- **When the memory is full** a block is tried at a half, a quarter and an
+  eighth, then the piece alone, then the next kind of memory that will do.
+  Before giving up, all that is ready to go is freed, the empty blocks with it.
+- **Mapped once.** A block the processor writes is mapped whole the first time
+  and stays so.
+- **Given back.** A block empty for 10 s goes back to the driver, one a frame.
+
+`vkhost.allocations()` counts what the driver was asked for since the start,
+`vkhost.allocations_held()` what is held now, `vkhost.placements()` every buffer
+and image made, `vkhost.pieces()` those alive, and `vkhost.held_bytes()` and
+`vkhost.used_bytes()` say how much of what is held is in use.
+`tests/test_device_memory` holds all of it, the arithmetic with no device.
 
 ### Still things cost a frame nothing to record
 
@@ -890,9 +919,11 @@ emitters).
 - what was retired is gone frames later, from a ring and from a stream
   let go of.
 
-What is let go of together is not freed together (#1778). Each buffer and
-ray structure has a device allocation of its own, and freeing one takes a
-driver 0.11 to 0.2 ms (RTX 4070 Ti, Windows). A frame gives 1 ms to it
+What is let go of together is not freed together (#1778). When each buffer
+and ray structure had a device allocation of its own, freeing one took a
+driver 0.11 to 0.2 ms (RTX 4070 Ti, Windows). Most now give back a piece of a
+block ([below](#device-memory-comes-in-blocks)), and what is large still has
+its own. A frame gives 1 ms to it
 (`vkhost.FREE_NS`), the oldest first, and always frees at least four, or a
 64th of those waiting. An allocation that finds the memory full frees all
 that is ready and is tried again. The worst frame after so many meshes were
@@ -902,6 +933,8 @@ let go of at once:
 |---|---|---|
 | 67 meshes and a 2048 picture, ms | 23.6 to 41.5 | 1.4 to 1.6 |
 | 200 meshes and a 2048 picture, ms | 79.2 to 92.0 | 3.9 to 6.4 |
+
+The table was measured before memory came in blocks.
 
 A mesh that will be drawn again is better kept: `engine.mesh_keep`.
 
