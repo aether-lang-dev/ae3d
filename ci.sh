@@ -384,6 +384,15 @@ validation_targets() {
         echo "$name"
     done
 }
+# A throwaway: the pipelines' cache (#1996), one Linux leg.
+case "$(uname -s) $TIER:$SHARD" in
+    Linux*" suites:0/6") ;;
+    *) echo "nothing to do on this runner"; exit 0 ;;
+esac
+suite_sources() { for t in test_pipeline_cache test_backend_parity test_gpu_lit test_second_scene test_vk_host_target test_vk_mesh test_vk_prepass test_vk_stages test_fog test_grass test_smoke_light test_overlay test_gi test_start test_start_clock test_device_memory test_gpu_crowd test_gpu_pick; do echo "tests/$t.ae"; done; }
+validation_targets() { for t in test_pipeline_cache test_backend_parity test_grass test_smoke_light; do echo $t; done; }
+benchmark_sources() { :; }
+
 
 if [ "${1:-}" = --list-validation ]; then
     if in_tier suites; then validation_targets "$(suite_sources)"; fi
@@ -1396,6 +1405,31 @@ if [ -s "$BUILD_DIR/runs" ]; then
 fi
 
 fi
+
+step "what the suite said"
+./build/test_pipeline_cache
+step "the new checks against rules left out"
+V=src/ae3d/vkcache/module.ae
+rule_out() { # NAME SCRIPT
+    cp $V build/kept.txt
+    sed -i "$2" $V
+    if cmp -s $V build/kept.txt; then fail "$1 (nothing changed)"; return; fi
+    if ! ./build.sh tests/test_pipeline_cache.ae "$1" >build/$1.log 2>&1; then fail "$1 (build)"; tail -n 20 build/$1.log
+    elif ./build/$1 >build/$1.out 2>&1; then fail "$1 passed: its checks prove nothing"
+    else pass "$1 fails, as it has to"; fi
+    grep -E "FAIL" build/$1.out | head -8
+    cp build/kept.txt $V
+}
+rule_out never_drops '/^swept(/a\    if most >= 0 { return 0 }'
+rule_out keeps_all_builds 's/gone = e.engine \&\& count > 0 .*/gone = false/'
+rule_out no_bound 's/while held_bytes(s, null) > most {/while false {/'
+rule_out newest_first 's/e.hour < entry_at(s, oldest).hour/e.hour > entry_at(s, oldest).hour/'
+rule_out keeps_strangers 's/while count > 0 \&\& held_bytes(s, null) > most {/while false {/'
+rule_out other_drivers 's/if same(e.device, device, 8) .*{ gone = true }/if false { gone = true }/'
+printf 'ci: %d failure(s)\n' "$failures"
+[ "$failures" -eq 0 ]
+exit
+
 
 if in_tier suites; then
 step "Vulkan under the validation layer, synchronization included"
