@@ -36,7 +36,15 @@
 // more than its force there (crumple.force_at): the body slows over its
 // crush, not in the solver's step. So an engine on its mounts, a gearbox
 // on the tub, is torn loose when the tub is stopped under it hard enough,
-// as a struck panel is torn by the blow on it.
+// as a struck panel is torn by the blow on it. What is mounted on the part
+// (part_on) hangs on its mounts too: they give for all of it.
+//
+// A stiff joint is a group of bolts (bolt, #1404): an engine on a tub, a
+// gearbox on the engine. Those share a load as a bolt group does, not by
+// nearness: the force evenly and its moment about the group's middle by each
+// bolt's arm, so a long part stopped sideways is broken off by bending, the
+// bolts on one side pulled and those on the other pressed. A bolt has its
+// axis, and what it takes pulled and what it takes across.
 //
 // Every change to the world -- a collider off the body, a new body, a joint
 // gone -- is made in the step's `before`, from what the last step's crushes
@@ -51,8 +59,8 @@ import std.heap
 import aephysics.math
 import aephysics.dynamics
 import aephysics.hull
-import aephysics.hull (HullData)
-import aephysics.math (Transform)
+import aephysics.hull (HullData, MassData)
+import aephysics.math (Transform, Matrix3)
 import ae3d.core
 import ae3d.behaviour
 import ae3d.engine
@@ -62,7 +70,7 @@ import ae3d.crumple (Crumple, Crush)
 
 exports (
     Breakoff, Part, Mount, Breaking, KIND_BREAKOFF, KIND_BREAKOFF_PART, RIGID, HANGING, FREE,
-    attach, of, part, part_on, pieces, piece_count, mount, fracture, on_break, set_debris,
+    attach, of, part, part_on, pieces, piece_count, mount, bolt, mount_used, fracture, on_break, on_leave, off_leave, part_body, carries, push_on, Through, on_hit_through, set_debris,
     part_state, held, mount_count, mount_held, mount_left, part_object, part_count, debris_count, breaks,
     set_debris_triangles, debris_triangles, debris_sleeping, share
 )
@@ -101,6 +109,10 @@ struct Mount {
     joint: JointId                 // while the part hangs
     jointed: bool
     asked: bool                    // to let go at the next step
+    bolted: bool                   // one of a stiff joint's (bolt)
+    axis: Vec3                     // a bolt's, from what holds the part into it, in the part's model's own space
+    shear: float                   // N a bolt gives at across its axis; `strength` is along it
+    used: float                    // the most of what it takes that a blow has asked of it (mount_used)
 }
 
 struct Part {
@@ -113,6 +125,7 @@ struct Part {
     state: int
     shapes: ptr                    // ShapeId[shape_count]: its colliders on the body while rigid, or on its own once it hangs
     shape_count: int
+    weighed: ptr                   // MassData[shape_count], each collider's in its body's frame, once a bolt group asked (weights)
     pieces: ptr                    // *HullData[piece_count], its convex pieces in its model's frame (pieces), its own copies; null: one hull of its mesh
     piece_count: int
     apart: bool                    // off the body and colliding with it: clear of it, or never deep in it
@@ -127,6 +140,29 @@ struct Listener {
     state: ptr
 }
 
+// What comes in by way of a part: a force, N, and its moment about the
+// body's centre of mass, N m.
+struct Through {
+    force: Vec3
+    moment: Vec3
+}
+
+struct ThroughHeard {
+    of: fn(ptr, *Part, *Collision, Vec3, *Through)
+    state: ptr
+}
+
+struct Pushed {
+    on: ptr                        // *Part, or null: the body
+    force: Vec3
+    at: Vec3
+}
+
+struct Leaver {
+    heard: fn(ptr)
+    state: ptr
+}
+
 struct Breakoff {
     object: *GameObject            // the body
     physics: ptr                   // *Physics, null once it is freed
@@ -134,6 +170,10 @@ struct Breakoff {
     parts: ptr                     // list of *Part
     debris: ptr                    // list of *Part, free, oldest first
     heard: ptr                     // list of *Listener
+    leaves: ptr                    // list of *Leaver
+    throughs: ptr                  // list of *ThroughHeard (on_hit_through)
+    pushes: ptr                    // list of *Pushed, the first `pushed` of them this step's (push_on)
+    pushed: int
     asked: int                     // mounts asked to let go
     triangle_limit: int
     debris_max: int
@@ -164,6 +204,9 @@ attach(body: *GameObject) -> *Breakoff {
     b.parts = list.new()
     b.debris = list.new()
     b.heard = list.new()
+    b.leaves = list.new()
+    b.throughs = list.new()
+    b.pushes = list.new()
     b.triangle_limit = 0 - 1
     b.debris_max = DEBRIS
     b.debris_distance = DEBRIS_DISTANCE
@@ -226,6 +269,14 @@ released(state: ptr) {
         i = i + 1
     }
     list.free(b.heard)
+    i = 0
+    while i < list.size(b.leaves) {
+        heap.free(list.get_raw(b.leaves, i))
+        i = i + 1
+    }
+    list.free(b.leaves)
+    freed_all(b.throughs)
+    freed_all(b.pushes)
     heap.free(state)
 }
 
@@ -386,6 +437,8 @@ collide_on(p: *Part, onto: *GameObject, position: Vec3, rotation: Quat, m: Surfa
     }
     if p.shapes != null { free(p.shapes) }
     p.shapes = calloc(n, sizeof(ShapeId))
+    if p.weighed != null { free(p.weighed) }
+    p.weighed = null
     p.shape_count = 0
     ids = (p.shapes as ShapeId[])[0..n]
     k = 0
@@ -460,6 +513,32 @@ mount(p: *Part, local: Vec3, strength: float) -> *Mount {
     return t
 }
 
+// A bolt of a stiff joint at `local`, along `axis` (from what holds the part
+// into the part, both in the part's model's own space), giving at `pull`
+// newtons along it and at `shear` across it: a standard bolt's two strengths.
+// Pressed, its faces take the load and it none. The bolts of a part are one
+// group (bolts_loaded). Null for no axis or no strength.
+bolt(p: *Part, local: Vec3, axis: Vec3, pull: float, shear: float) -> *Mount {
+    if core.v3_len(axis) <= 0.0 || pull <= 0.0 || shear <= 0.0 { return null }
+    t = mount(p, local, pull)
+    if t == null { return null }
+    t.bolted = true
+    t.axis = core.v3_normalize(axis)
+    t.shear = shear
+    return t
+}
+
+// Whether the part is on a stiff joint: a bolt of it holds still.
+bolted(p: *Part) -> bool {
+    k = 0
+    while k < list.size(p.mounts) {
+        t = list.get_raw(p.mounts, k) as *Mount
+        if t.bolted && t.held && !t.asked { return true }
+        k = k + 1
+    }
+    return false
+}
+
 // Spend an explicitly allocated fracture budget at one authored seam.
 // The caller supplies the crack area (m^2, counted once) and fracture
 // energy per area (J/m^2). This is a brittle, all-or-nothing bond. Do
@@ -486,6 +565,77 @@ on_break(b: *Breakoff, heard: fn(ptr, *Breaking), state: @keep ptr) {
     l.heard = heard
     l.state = state
     list.add_raw(b.heard, l as ptr)
+}
+
+// `heard(state)` as a part leaves the body, once it and what it carries are
+// bodies of their own (part_body tells whose each is) and before its mounts
+// are let go: for what hangs on a part and must go with it, as a car's wheel
+// does (car.wheel_on_part). Told of this body's own parts only, not of those
+// that leave a part flying free. off_leave stops it, and on_hit_through.
+on_leave(b: *Breakoff, heard: fn(ptr), state: @keep ptr) {
+    l = heap.new(Leaver)
+    l.heard = heard
+    l.state = state
+    list.add_raw(b.leaves, l as ptr)
+}
+
+off_leave(b: *Breakoff, state: ptr) {
+    i = list.size(b.leaves) - 1
+    while i >= 0 {
+        l = list.get_raw(b.leaves, i) as *Leaver
+        if l.state == state {
+            list.remove(b.leaves, i)
+            heap.free(l as ptr)
+        }
+        i = i - 1
+    }
+    i = list.size(b.throughs) - 1
+    while i >= 0 {
+        th = list.get_raw(b.throughs, i) as *ThroughHeard
+        if th.state == state {
+            list.remove(b.throughs, i)
+            heap.free(th as ptr)
+        }
+        i = i - 1
+    }
+}
+
+// Whether `q` is `p` or is mounted on it, by way of others too.
+carries(p: *Part, q: *Part) -> bool { return goes_with(q, p) }
+
+// `force` N at the world point `at` pushed the body this step, by no contact
+// of its own colliders: a tyre's, a thruster's, a wing's, a rope's. `on` is
+// the part it came in by, whose bolts (bolt) hold it against the rest of the
+// body; null the body itself. Told every step it lasts. All of a step's are
+// summed, with what the body's change of speed asks of each part, and the
+// bolts are asked for that at the step's end. Mounts are not: they take blows.
+push_on(b: *Breakoff, on: *Part, force: Vec3, at: Vec3) {
+    if b.pushed == list.size(b.pushes) { list.add_raw(b.pushes, heap.new(Pushed) as ptr) }
+    g = list.get_raw(b.pushes, b.pushed) as *Pushed
+    g.on = on as ptr
+    g.force = force
+    g.at = at
+    b.pushed = b.pushed + 1
+}
+
+// `of(state, p, hit, centre, out)` adds to `out` what of the contact `hit` on
+// the body comes in by way of the part `p` or what it carries, though the
+// contact is on none of their colliders: a wheel struck, through its links.
+// `centre` is the body's centre of mass. Asked for a part with bolts only.
+on_hit_through(b: *Breakoff, of: fn(ptr, *Part, *Collision, Vec3, *Through), state: @keep ptr) {
+    l = heap.new(ThroughHeard)
+    l.of = of
+    l.state = state
+    list.add_raw(b.throughs, l as ptr)
+}
+
+freed_all(l: ptr) {
+    i = 0
+    while i < list.size(l) {
+        heap.free(list.get_raw(l, i))
+        i = i + 1
+    }
+    list.free(l)
 }
 
 // At most `count` free parts, and none asleep further than `distance`
@@ -534,7 +684,15 @@ held(p: *Part) -> int { return p.held }
 mount_count(p: *Part) -> int { return list.size(p.mounts) }
 mount_held(p: *Part, i: int) -> bool { return (list.get_raw(p.mounts, i) as *Mount).held }
 mount_left(p: *Part, i: int) -> float { return (list.get_raw(p.mounts, i) as *Mount).left }
+// The most of what mount `i` takes that a contact on the body has asked of it
+// while the part was rigid: 0 none, over 1 and it let go.
+mount_used(p: *Part, i: int) -> float { return (list.get_raw(p.mounts, i) as *Mount).used }
 part_object(p: *Part) -> *GameObject { return p.object }
+// Whose body the part is of: the one it is rigid on, or itself once it hangs.
+part_body(p: *Part) -> *GameObject {
+    if p.state == RIGID { return (p.b as *Breakoff).object }
+    return p.object
+}
 part_count(b: *Breakoff) -> int { return list.size(b.parts) }
 debris_count(b: *Breakoff) -> int { return list.size(b.debris) }
 breaks(b: *Breakoff) -> int { return b.breaks }
@@ -561,7 +719,8 @@ crushed(state: ptr, c: *Crush) {
     i = 0
     while i < list.size(b.parts) {
         p = list.get_raw(b.parts, i) as *Part
-        if p.state == RIGID && p.held > 0 && on_part(p, c) { take(b, p, c) }
+        // A stiff joint's bolts take the contact's whole push (body_hit).
+        if p.state == RIGID && p.held > 0 && !bolted(p) && on_part(p, c) { take(b, p, c) }
         i = i + 1
     }
 }
@@ -637,15 +796,270 @@ body_hit(state: ptr, o: *GameObject, hit: *Collision) {
     while i < list.size(b.parts) {
         p = list.get_raw(b.parts, i) as *Part
         if p.state == RIGID && p.held > 0 {
-            core.model_sync_transform(p.model)
-            core.model_recalculate_bounds(p.model)
-            at = p.model.bounding_center
-            dv = core.v3_add(core.v3_mul(j, 1.0 / mass), core.v3_cross(turned, core.v3_sub(at, centre)))
-            speed = core.v3_len(dv)
-            pulled(b, p, at, speed * blow * core.sqrt_of(MOUNT_STIFFNESS * p.mass) + p.mass * speed * (1.0 - blow) / b.step_s)
+            if bolted(p) {
+                bolts_loaded(b, p, hit, j, core.v3_mul(j, 1.0 / mass), turned, centre, blow)
+            } else {
+                at, carried = with_carried(b, p)
+                dv = core.v3_add(core.v3_mul(j, 1.0 / mass), core.v3_cross(turned, core.v3_sub(at, centre)))
+                speed = core.v3_len(dv)
+                pulled(b, p, at, speed * blow * core.sqrt_of(MOUNT_STIFFNESS * carried) + carried * speed * (1.0 - blow) / b.step_s)
+            }
         }
         i = i + 1
     }
+}
+
+// Whether `q` is `p` or mounted on it, by way of others or not (part_on).
+goes_with(q: *Part, p: *Part) -> bool {
+    at = q
+    while at != null {
+        if at == p { return true }
+        at = at.holder as *Part
+    }
+    return false
+}
+
+// The centre and the mass of `p` and of all that is mounted on it: what its
+// mounts hold.
+with_carried(b: *Breakoff, p: *Part) -> (Vec3, float) {
+    core.model_sync_transform(p.model)
+    core.model_recalculate_bounds(p.model)
+    middle = p.model.bounding_center
+    mass = p.mass
+    i = 0
+    while i < list.size(b.parts) {
+        q = list.get_raw(b.parts, i) as *Part
+        if q != p && q.state == RIGID && goes_with(q, p) {
+            core.model_sync_transform(q.model)
+            core.model_recalculate_bounds(q.model)
+            mass = mass + q.mass
+            middle = core.v3_lerp(middle, q.model.bounding_center, q.mass / mass)
+        }
+        i = i + 1
+    }
+    return middle, mass
+}
+
+// The bolts of part `p` loaded by a contact on the body: what keeps the part,
+// with all that is mounted on it, going as the body goes. That is each
+// collider's mass times its change of speed and its inertia times its change
+// of turning, less the contact's own push where it is on the part itself (then
+// the bolts keep the body going with the part). `j` the contact's push over
+// the step, N s, `gained` and `turned` the body's change of speed and turning
+// by it, `centre` the body's centre of mass, `blow` as body_hit has it.
+//
+// The group takes the force evenly, and its moment about the group's middle as
+// springs of one stiffness do: the bolts turn about it together and each gives
+// by its arm, theta x r, where the arms' sum gives the moment. A bolt past
+// what it takes lets go and the others are asked again, as a joint tears open
+// from one side. Two left take no moment about the line through them, and one
+// none: the part hangs from those (hang).
+bolts_loaded(b: *Breakoff, p: *Part, hit: *Collision, j: Vec3, gained: Vec3, turned: Vec3, centre: Vec3, blow: float) {
+    ask_of = Through { force: core.v3_zero(), moment: core.v3_zero() }
+    mass = borne(b, p, gained, turned, centre, &ask_of)
+    if mass <= 0.0 { return }
+    if touched(b, p, hit) {
+        ask_of.force = core.v3_sub(ask_of.force, j)
+        ask_of.moment = core.v3_sub(ask_of.moment, core.v3_cross(core.v3_sub(hit.centre, centre), j))
+    }
+    // From the step's momentum to newtons, as body_hit's.
+    per = blow * core.sqrt_of(MOUNT_STIFFNESS / mass) + (1.0 - blow) / b.step_s
+    through = Through { force: core.v3_zero(), moment: core.v3_zero() }
+    i = 0
+    while i < list.size(b.throughs) {
+        l = list.get_raw(b.throughs, i) as *ThroughHeard
+        l.of(l.state, p, hit, centre, &through)
+        i = i + 1
+    }
+    group_asked(b, p, centre, core.v3_sub(core.v3_mul(ask_of.force, per), through.force), core.v3_sub(core.v3_mul(ask_of.moment, per), through.moment))
+}
+
+// What the body gives `p` and what it carries, as momentum and its moment
+// about the body's `centre`, for them to gain `gained` and turn `turned` with
+// it; their mass returned.
+borne(b: *Breakoff, p: *Part, gained: Vec3, turned: Vec3, centre: Vec3, out: *Through) -> float {
+    mass = 0.0
+    frame = dynamics.body_get_transform(physics.rigidbody_body(physics.rigidbody_of(b.object)))
+    about = core.quat_apply(core.quat_conjugate(frame.q), turned)
+    i = 0
+    while i < list.size(b.parts) {
+        q = list.get_raw(b.parts, i) as *Part
+        if q.state == RIGID && goes_with(q, p) {
+            weights = weights_of(q)
+            k = 0
+            while k < q.shape_count {
+                md = &weights[k]
+                arm = core.v3_sub(core.v3_add(frame.p, core.quat_apply(frame.q, md.center)), centre)
+                f = core.v3_mul(core.v3_add(gained, core.v3_cross(turned, arm)), md.mass)
+                out.force = core.v3_add(out.force, f)
+                spun = core.quat_apply(frame.q, math.mul_mv(md.inertia, about))
+                out.moment = core.v3_add(out.moment, core.v3_add(core.v3_cross(arm, f), spun))
+                mass = mass + md.mass
+                k = k + 1
+            }
+        }
+        i = i + 1
+    }
+    return mass
+}
+
+// Its colliders' weights, worked out once: they do not move on their body.
+weights_of(q: *Part) -> *MassData {
+    if q.weighed == null && q.shape_count > 0 {
+        q.weighed = calloc(q.shape_count, sizeof(MassData))
+        all = (q.weighed as MassData[])[0..q.shape_count]
+        k = 0
+        while k < q.shape_count {
+            all[k] = dynamics.shape_compute_mass_data((q.shapes as ShapeId[])[0..q.shape_count][k])
+            k = k + 1
+        }
+    }
+    return q.weighed as *MassData
+}
+
+// Whether the contact `hit` on the body is on a collider of `p` or of what it
+// carries. By which collider it was, not by how near its point is to one: at
+// 20 m/s a step of 240 Hz goes 8 cm, and the point is as far off or as deep.
+touched(b: *Breakoff, p: *Part, hit: *Collision) -> bool {
+    i = 0
+    while i < list.size(b.parts) {
+        q = list.get_raw(b.parts, i) as *Part
+        if q.state == RIGID && goes_with(q, p) {
+            ids = (q.shapes as ShapeId[])[0..q.shape_count]
+            k = 0
+            while k < ids.len {
+                if ids[k].index1 == hit.collider { return true }
+                k = k + 1
+            }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// The step's pushes (push_on), as one: what the body gains by them all, and
+// of each part with bolts what that asks less what came in by it.
+pushes_borne(b: *Breakoff) {
+    body = physics.rigidbody_body(physics.rigidbody_of(b.object))
+    mass = dynamics.body_get_mass(body)
+    centre = dynamics.body_get_world_center(body)
+    force = core.v3_zero()
+    moment = core.v3_zero()
+    k = 0
+    while k < b.pushed {
+        g = list.get_raw(b.pushes, k) as *Pushed
+        force = core.v3_add(force, g.force)
+        moment = core.v3_add(moment, core.v3_cross(core.v3_sub(g.at, centre), g.force))
+        k = k + 1
+    }
+    if mass > 0.0 {
+        gained = core.v3_mul(force, 1.0 / mass)
+        turned = math.mul_mv(dynamics.body_get_world_inverse_rotational_inertia(body), moment)
+        i = 0
+        while i < list.size(b.parts) {
+            p = list.get_raw(b.parts, i) as *Part
+            if p.state == RIGID && p.held > 0 && bolted(p) {
+                ask_of = Through { force: core.v3_zero(), moment: core.v3_zero() }
+                if borne(b, p, gained, turned, centre, &ask_of) > 0.0 {
+                    k = 0
+                    while k < b.pushed {
+                        g = list.get_raw(b.pushes, k) as *Pushed
+                        if g.on != null && goes_with(g.on as *Part, p) {
+                            ask_of.force = core.v3_sub(ask_of.force, g.force)
+                            ask_of.moment = core.v3_sub(ask_of.moment, core.v3_cross(core.v3_sub(g.at, centre), g.force))
+                        }
+                        k = k + 1
+                    }
+                    group_asked(b, p, centre, ask_of.force, ask_of.moment)
+                }
+            }
+            i = i + 1
+        }
+    }
+    b.pushed = 0
+}
+
+// `force` N and `moment` N m about the body's `centre` on `p`'s bolts as a
+// group: those past what they take are asked to let go, and the rest again.
+group_asked(b: *Breakoff, p: *Part, centre: Vec3, force: Vec3, moment: Vec3) {
+    core.model_sync_transform(p.model)
+    tearing = true
+    while tearing {
+        tearing = false
+        n = 0
+        middle = core.vec3(0.0, 0.0, 0.0)
+        k = 0
+        while k < list.size(p.mounts) {
+            t = list.get_raw(p.mounts, k) as *Mount
+            if t.held && !t.asked {
+                n = n + 1
+                middle = core.v3_lerp(middle, mount_point(p, t), 1.0 / (n as float))
+            }
+            k = k + 1
+        }
+        if n == 0 { return }
+        turns = group_turn(p, middle, core.v3_sub(moment, core.v3_cross(core.v3_sub(middle, centre), force)))
+        even = core.v3_mul(force, 1.0 / (n as float))
+        k = 0
+        while k < list.size(p.mounts) {
+            t = list.get_raw(p.mounts, k) as *Mount
+            if t.held && !t.asked {
+                used = bolt_used(p, t, core.v3_add(even, core.v3_cross(turns, core.v3_sub(mount_point(p, t), middle))))
+                if used > t.used { t.used = used }
+                if used > 1.0 {
+                    ask(b, t)
+                    tearing = true
+                }
+            }
+            k = k + 1
+        }
+    }
+}
+
+// How far the held mounts of `p` turn about their middle for `moment`, each a
+// spring of 1 N/m: the arms' own tensor, sum of r r I - r r^T, inverted. About
+// a line they all lie on they take none; a millionth of the tensor's size
+// stands in for that.
+group_turn(p: *Part, middle: Vec3, moment: Vec3) -> Vec3 {
+    x = core.vec3(0.0, 0.0, 0.0)
+    y = x
+    z = x
+    k = 0
+    while k < list.size(p.mounts) {
+        t = list.get_raw(p.mounts, k) as *Mount
+        if t.held && !t.asked {
+            r = core.v3_sub(mount_point(p, t), middle)
+            x = core.v3_add(x, core.vec3(r.y * r.y + r.z * r.z, 0.0 - r.x * r.y, 0.0 - r.x * r.z))
+            y = core.v3_add(y, core.vec3(0.0 - r.x * r.y, r.x * r.x + r.z * r.z, 0.0 - r.y * r.z))
+            z = core.v3_add(z, core.vec3(0.0 - r.x * r.z, 0.0 - r.y * r.z, r.x * r.x + r.y * r.y))
+        }
+        k = k + 1
+    }
+    size = x.x + y.y + z.z
+    if size <= 0.0 { return core.vec3(0.0, 0.0, 0.0) }
+    // The part of the moment about their common line, if they have one, is
+    // not theirs to take: with it left in, its turning came to millions.
+    x.x = x.x + size * 0.000001
+    y.y = y.y + size * 0.000001
+    z.z = z.z + size * 0.000001
+    return math.mul_mv(math.invert_matrix(Matrix3 { cx: x, cy: y, cz: z }), moment)
+}
+
+// How much of what mount `t` takes `force` is (what it gives the part, N): 1
+// and it is about to go. A bolt's pull is what holds the part back along its
+// axis, and the two together go by an ellipse, the squares of each one's share
+// summed; a plain mount's strength is the same every way.
+bolt_used(p: *Part, t: *Mount, force: Vec3) -> float {
+    if !t.bolted {
+        if t.left <= 0.0 { return 2.0 }
+        return core.v3_len(force) / t.left
+    }
+    axis = core.quat_apply(p.model.world_rotation, t.axis)
+    along = core.v3_dot(force, axis)
+    across = core.v3_len(core.v3_sub(force, core.v3_mul(axis, along))) / t.shear
+    pull = 0.0
+    if along < 0.0 { pull = 0.0 - along / t.strength }
+    return core.sqrt_of(pull * pull + across * across)
 }
 
 // Part `p` pulled at `at` (its centre) with `force` newtons: its mounts
@@ -797,6 +1211,12 @@ hang(b: *Breakoff, p: *Part) {
         }
         k = k + 1
     }
+    k = 0
+    while k < list.size(b.leaves) {
+        l = list.get_raw(b.leaves, k) as *Leaver
+        l.heard(l.state)
+        k = k + 1
+    }
 }
 
 free_part(b: *Breakoff, p: *Part) {
@@ -821,6 +1241,7 @@ tell(b: *Breakoff, what: Breaking) {
 stepped(state: ptr, step: float) {
     b = state as *Breakoff
     forget_gone(b)
+    if b.pushed > 0 { pushes_borne(b) }
     p = b.physics as *Physics
     n = physics.broken_joints(p)
     i = 0
@@ -941,6 +1362,7 @@ part_free(p: *Part) {
     list.free(p.mounts)
     forget_pieces(p)
     if p.shapes != null { free(p.shapes) }
+    if p.weighed != null { free(p.weighed) }
     heap.free(p as ptr)
 }
 
