@@ -1,0 +1,723 @@
+// A body's colliders given to another object as they are (#2215):
+// physics.colliders_to, and ae3d.breakoff's parts, which go by it. Headless,
+// each world stepped by hand at the fixed step.
+//
+//   - a compound turning in flight loses a part: the same ids, the part going
+//     as the compound went at the part's centre of mass, momentum kept, the
+//     next step pushing neither, and the drawn object where it was;
+//   - lying on the ground it loses one: what stays keeps its contacts, the
+//     part keeps its own, and neither moves;
+//   - who listens is told it left the one and is on the other;
+//   - a part deep in the body it leaves is not pushed out of it, and leaves
+//     the aggregate and meets the body again once it is clear; so in an
+//     aggregate whose bodies do not meet;
+//   - each body's mass is as with the colliders removed and made again, by the
+//     colliders or set by the game, or left for the game to set;
+//   - what cannot be given changes nothing;
+//   - the object's own frame is its own: where it is put, a collider given it
+//     after, a save and its load;
+//   - a part breaking off bakes no hull, brings what is mounted on it at any
+//     depth, is drawn without a jump, and is refitted to its dents later.
+
+import std.json
+import std.heap
+import std.list
+import ae3d.core
+import ae3d.engine
+import ae3d.behaviour
+import ae3d.physics
+import ae3d.crumple
+import ae3d.breakoff
+import ae3d.breakoff (Breakoff, Part, Mount)
+import ae3d.core (Model)
+import ae3d.persist
+import ae3d.loader
+import aephysics.math
+import aephysics.hull
+import aephysics.hull (HullData, MassData)
+import aephysics.math (Matrix3)
+import aephysics.dynamics
+import aephysics.physics_world
+
+extern exit(code: int)
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+const STEP = 0.004166666666666667    // 240 Hz
+const BOXES = 7
+const GOES = 2                       // the last two of the seven
+const HALF = 0.25                    // m, each box's half side
+const APART = 0.5                    // m, from box to box: face to face
+
+var g_failures = 0
+var g_checks = 0
+
+check(name: string, ok: bool) {
+    g_checks = g_checks + 1
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        println("  FAIL ${name}")
+        g_failures = g_failures + 1
+    }
+}
+
+// A row of seven boxes along x, one body, in a world with or without gravity.
+struct Row {
+    e: *Engine
+    p: *Physics
+    o: *GameObject
+    ids: ptr                       // ShapeId[BOXES]
+}
+
+id_of(r: Row, i: int) -> ShapeId { return (r.ids as ShapeId[])[0..BOXES][i] }
+
+row_new(gravity: bool, apart: float, at: Vec3, turn: Quat) -> Row {
+    e = engine.new()
+    engine.set_fixed_step(e, STEP)
+    p = physics.attach(e)
+    if !gravity { physics.set_gravity(p, core.vec3(0.0, 0.0, 0.0)) }
+    o = engine.object(e, "Row", loader.cube(1.0))
+    behaviour.object_set_position(o, at)
+    behaviour.object_set_rotation(o, turn)
+    physics.rigidbody(o, physics.DYNAMIC)
+    ids = calloc(BOXES, sizeof(ShapeId))
+    i = 0
+    while i < BOXES {
+        h = physics.box_hull(core.vec3(HALF, HALF, HALF), core.vec3((i as float) * apart, 0.0, 0.0))
+        (ids as ShapeId[])[0..BOXES][i] = physics.hull_collider(o, h, physics.material(0.5, 0.0), 400.0)
+        i = i + 1
+    }
+    return Row { e: e, p: p, o: o, ids: ids }
+}
+
+row_free(r: Row) {
+    engine.free(r.e)
+    free(r.ids)
+}
+
+ground(r: Row) -> *GameObject {
+    road = engine.object(r.e, "Ground", null)
+    behaviour.object_set_position(road, core.vec3(0.0, 0.0 - 0.5, 0.0))
+    physics.box_collider(road, core.vec3(60.0, 0.5, 60.0), physics.material(0.8, 0.0))
+    return road
+}
+
+steps(e: *Engine, n: int) {
+    i = 0
+    while i < n {
+        engine.update(e, STEP)
+        i = i + 1
+    }
+}
+
+// The object the last two boxes go to: its model drawn at `at`, turned `turn`,
+// neither of them the row's place.
+flap_new(r: Row, at: Vec3, turn: Quat) -> *GameObject {
+    o = engine.object(r.e, "Flap", loader.cube(0.5))
+    behaviour.object_set_position(o, at)
+    behaviour.object_set_rotation(o, turn)
+    return o
+}
+
+give(r: Row, to: *GameObject, weigh: bool, hangs: bool) -> *Rigidbody {
+    return physics.colliders_to(r.o, ((&(r.ids as ShapeId[])[0..BOXES][BOXES - GOES]) as ptr), GOES, to, weigh, hangs)
+}
+
+apart_by(a: Vec3, b: Vec3) -> float { return core.v3_len(core.v3_sub(a, b)) }
+
+// How far two turnings are from each other, 0 the same.
+turned_by(a: Quat, b: Quat) -> float {
+    d = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
+    return core.abs_of(1.0 - core.abs_of(d))
+}
+
+has_shape(rb: *Rigidbody, id: ShapeId) -> bool {
+    body = physics.rigidbody_body(rb)
+    n = dynamics.body_get_shape_count(body)
+    if n < 1 { return false }
+    block = calloc(n, sizeof(ShapeId))
+    ids = (block as ShapeId[])[0..n]
+    dynamics.body_get_shapes(body, ids, n)
+    found = false
+    i = 0
+    while i < n {
+        if ids[i].index1 == id.index1 && ids[i].generation == id.generation { found = true }
+        i = i + 1
+    }
+    free(block)
+    return found
+}
+
+centre_of(rb: *Rigidbody) -> Vec3 { return dynamics.body_get_world_center(physics.rigidbody_body(rb)) }
+
+mid_flight() {
+    println("a compound turning in flight loses two of its seven boxes")
+    r = row_new(false, APART, core.vec3(3.0, 10.0, 0.0 - 4.0), core.quat_rotate(0.7, core.v3_normalize(core.vec3(1.0, 2.0, 0.5))))
+    was = physics.rigidbody_of(r.o)
+    group = physics.aggregate_new(r.p, true)
+    physics.aggregate_add(r.p, group, r.o)
+    physics.rigidbody_set_velocity(was, core.vec3(20.0, 3.0, 0.0 - 5.0))
+    physics.rigidbody_set_angular_velocity(was, core.vec3(1.5, 4.0, 0.0 - 2.0))
+    steps(r.e, 5)
+    // Drawn somewhere about the two boxes, with a turning of its own.
+    drawn = physics.rigidbody_world_point(was, core.vec3(2.9, 0.4, 0.1))
+    drawn_turn = core.quat_normalize(core.quat_mul(behaviour.object_world_rotation(r.o), core.quat_rotate(0.6, core.vec3(0.0, 1.0, 0.0))))
+    flap = flap_new(r, drawn, drawn_turn)
+    mass = physics.rigidbody_mass(was)
+    v = physics.rigidbody_velocity(was)
+    spin = physics.rigidbody_angular_velocity(was)
+    of_flap = physics.rigidbody_world_point(was, core.vec3(APART * 5.5, 0.0, 0.0))
+    of_row = physics.rigidbody_world_point(was, core.vec3(APART * 2.0, 0.0, 0.0))
+    want = physics.rigidbody_point_velocity(was, of_flap)
+    want_row = physics.rigidbody_point_velocity(was, of_row)
+    rb = give(r, flap, true, false)
+    check("the two are given", rb != null && physics.rigidbody_of(flap) == rb)
+    if rb == null { return }
+    check("the same colliders, by their ids", has_shape(rb, id_of(r, 5)) && has_shape(rb, id_of(r, 6)) && !has_shape(was, id_of(r, 5)))
+    check("the five stay", has_shape(was, id_of(r, 0)) && has_shape(was, id_of(r, 4)) && dynamics.body_get_shape_count(physics.rigidbody_body(was)) == 5)
+    off = apart_by(physics.rigidbody_velocity(rb), want)
+    check("the part goes as the row went at the part's centre of mass (${off} m/s off, ${apart_by(want, v)} from the row's)", off < 0.00001)
+    check("and the row as it went at its own new one", apart_by(physics.rigidbody_velocity(was), want_row) < 0.00001)
+    check("both turn as it did", apart_by(physics.rigidbody_angular_velocity(rb), spin) < 0.00001 && apart_by(physics.rigidbody_angular_velocity(was), spin) < 0.00001)
+    check("its centre is its boxes' middle", apart_by(centre_of(rb), of_flap) < 0.00001)
+    gone = physics.rigidbody_mass(rb)
+    check("their mass goes with them (${gone} kg of ${mass})", core.abs_of(gone - mass * 2.0 / 7.0) < 0.0001 && core.abs_of(physics.rigidbody_mass(was) + gone - mass) < 0.0001)
+    whole = core.v3_mul(v, mass)
+    now = core.v3_add(core.v3_mul(physics.rigidbody_velocity(was), mass - gone), core.v3_mul(physics.rigidbody_velocity(rb), gone))
+    check("no momentum made or lost", apart_by(whole, now) < mass * 0.00001)
+    check("the object is where it was drawn, not at the row's origin", apart_by(behaviour.object_world_position(flap), drawn) < 0.000001 && apart_by(physics.rigidbody_position(rb), drawn) < 0.00001)
+    check("in the row's aggregate as they part", physics.aggregate_of(flap) == group)
+    v1 = physics.rigidbody_velocity(rb)
+    v2 = physics.rigidbody_velocity(was)
+    steps(r.e, 1)
+    check("the next step pushes neither (${apart_by(physics.rigidbody_velocity(rb), v1)}, ${apart_by(physics.rigidbody_velocity(was), v2)} m/s)",
+          apart_by(physics.rigidbody_velocity(rb), v1) < 0.00001 && apart_by(physics.rigidbody_velocity(was), v2) < 0.00001)
+    moved = apart_by(behaviour.object_world_position(flap), drawn)
+    going = core.v3_len(physics.rigidbody_point_velocity(rb, drawn)) * STEP
+    check("and the object goes on from where it was drawn (${moved} m in the step, ${going} by its speed)", core.abs_of(moved - going) < going * 0.05)
+    steps(r.e, 2)
+    check("out of the aggregate, the row still in it", physics.aggregate_of(flap) < 0 && physics.aggregate_of(r.o) == group)
+    row_free(r)
+}
+
+// The contacts of a body touching now, their ids in one number whose order
+// does not matter, and how many.
+struct Held { count: int  sum: long }
+
+contacts(rb: *Rigidbody) -> Held {
+    body = physics.rigidbody_body(rb)
+    room = dynamics.body_get_contact_capacity(body)
+    h = Held { count: 0, sum: 0 as long }
+    if room < 1 { return h }
+    block = calloc(room, sizeof(ContactData))
+    data = (block as ContactData[])[0..room]
+    h.count = dynamics.body_get_contact_data(body, data, room)
+    i = 0
+    while i < h.count {
+        id = data[i].contact_id
+        h.sum = h.sum + (id.index1 as long) * (1000003 as long) + (id.generation as long)
+        i = i + 1
+    }
+    free(block)
+    return h
+}
+
+struct Ears {
+    enters: int
+    exits: int
+    row_exits: int
+    flap_enters: int
+    row: *GameObject
+    flap: *GameObject
+}
+
+ear_enter(state: ptr, _o: *GameObject, hit: *Collision) {
+    h = state as *Ears
+    h.enters = h.enters + 1
+    if hit.other == h.flap { h.flap_enters = h.flap_enters + 1 }
+}
+
+ear_exit(state: ptr, _o: *GameObject, hit: *Collision) {
+    h = state as *Ears
+    h.exits = h.exits + 1
+    if hit.other == h.row { h.row_exits = h.row_exits + 1 }
+}
+
+in_enter(state: ptr, _o: *GameObject, other: *GameObject) {
+    h = state as *Ears
+    h.enters = h.enters + 1
+    if other == h.flap { h.flap_enters = h.flap_enters + 1 }
+}
+
+in_exit(state: ptr, _o: *GameObject, other: *GameObject) {
+    h = state as *Ears
+    h.exits = h.exits + 1
+    if other == h.row { h.row_exits = h.row_exits + 1 }
+}
+
+on_the_ground() {
+    println("lying on the ground")
+    r = row_new(true, APART, core.vec3(0.0, HALF, 0.0), core.quat_ident())
+    road = ground(r)
+    flap = flap_new(r, core.vec3(APART * 5.5, HALF, 0.0), core.quat_ident())
+    h = heap.new(Ears)
+    h.row = r.o
+    h.flap = flap
+    k = behaviour.component_new("Ears", 9301, h as ptr)
+    k.on_collision_enter = ear_enter
+    k.on_collision_exit = ear_exit
+    behaviour.object_add_component(road, k)
+    steps(r.e, 60)
+    was = physics.rigidbody_of(r.o)
+    all = contacts(was)
+    check("seven boxes, seven contacts, each told", all.count == 7 && h.enters == 7 && h.exits == 0)
+    rb = give(r, flap, true, false)
+    if rb == null {
+        check("the two are given", false)
+        return
+    }
+    stay = contacts(was)
+    went = contacts(rb)
+    check("the five keep their contacts and the two theirs, the very same (${stay.count}, ${went.count})", stay.count == 5 && went.count == 2 && stay.sum + went.sum == all.sum)
+    check("the ground is told the row's two ended", h.exits == 2 && h.row_exits == 2 && h.enters == 7)
+    y = behaviour.object_world_position(flap).y
+    engine.update(r.e, STEP)
+    began = physics_world.contact_begin_event_count(r.p.world_id)
+    ended = physics_world.contact_end_event_count(r.p.world_id)
+    after = contacts(was)
+    after_flap = contacts(rb)
+    // The two meet the boxes beside them from here on: one pair, theirs.
+    check("the next step ends none of them (${began} began, ${ended} ended)", ended == 0 && began <= 1)
+    check("nor does it lose one (${after.count}, ${after_flap.count})", after.count >= 5 && after_flap.count >= 2)
+    check("and the ground is told of the flap's two, once", h.flap_enters == 2 && h.enters == 9 && h.exits == 2)
+    check("nothing moved (${physics.rigidbody_velocity(rb).y} m/s)", core.v3_len(physics.rigidbody_velocity(rb)) < 0.001 && core.v3_len(physics.rigidbody_velocity(was)) < 0.001 &&
+          core.abs_of(behaviour.object_world_position(flap).y - y) < 0.0001)
+    steps(r.e, 240)
+    check("a second on they lie as they lay, none told again", core.abs_of(behaviour.object_world_position(flap).y - y) < 0.001 && h.enters == 9 && h.exits == 2)
+    row_free(r)
+    heap.free(h)
+}
+
+// A trigger among the colliders that go: what is in it is told.
+triggers() {
+    println("a trigger that goes")
+    r = row_new(false, APART, core.vec3(0.0, 10.0, 0.0), core.quat_ident())
+    flap = flap_new(r, core.vec3(9.0, 10.0, 0.0), core.quat_ident())
+    zone = physics.hull_collider(r.o, physics.box_hull(core.vec3(1.0, 1.0, 1.0), core.vec3(0.0, 5.0, 0.0)), physics.material(0.5, 0.0), 1.0, true)
+    ball = engine.object(r.e, "Ball", null)
+    behaviour.object_set_position(ball, core.vec3(0.0, 15.0, 0.0))
+    physics.rigidbody(ball, physics.DYNAMIC)
+    physics.sphere_collider(ball, 0.2, physics.material(0.5, 0.0), 100.0)
+    h = heap.new(Ears)
+    h.row = r.o
+    h.flap = flap
+    k = behaviour.component_new("Ears", 9302, h as ptr)
+    k.on_trigger_enter = in_enter
+    k.on_trigger_exit = in_exit
+    behaviour.object_add_component(ball, k)
+    steps(r.e, 4)
+    check("the ball is told it is in the row's", h.enters == 1)
+    rb = physics.colliders_to(r.o, (&zone) as ptr, 1, flap)
+    check("the trigger alone is given", rb != null)
+    check("the ball is told it left the row's", h.exits == 1 && h.row_exits == 1)
+    steps(r.e, 1)
+    check("and that it is in the flap's", h.enters == 2 && h.flap_enters == 1)
+    steps(r.e, 10)
+    check("once", h.enters == 2 && h.exits == 1)
+    row_free(r)
+    heap.free(h)
+}
+
+deep_in() {
+    println("boxes 5 cm in each other")
+    r = row_new(false, 0.45, core.vec3(0.0, 10.0, 0.0), core.quat_ident())
+    was = physics.rigidbody_of(r.o)
+    group = physics.aggregate_new(r.p, true)
+    physics.aggregate_add(r.p, group, r.o)
+    steps(r.e, 2)
+    flap = flap_new(r, core.vec3(2.4, 10.0, 0.0), core.quat_ident())
+    rb = give(r, flap, true, false)
+    if rb == null {
+        check("the two are given", false)
+        return
+    }
+    check("the two are kept from colliding", physics.ignoring(flap, r.o))
+    steps(r.e, 24)
+    fast = core.v3_len(physics.rigidbody_velocity(rb))
+    check("a tenth of a second on neither was pushed (${fast} m/s)", fast < 0.00001 && core.v3_len(physics.rigidbody_velocity(was)) < 0.00001)
+    check("and they are in the aggregate still, not clear", physics.aggregate_of(flap) == group && physics.ignoring(flap, r.o))
+    physics.rigidbody_set_velocity(rb, core.vec3(1.0, 0.0, 0.0))
+    n = 0
+    while n < 60 && physics.ignoring(flap, r.o) {
+        steps(r.e, 1)
+        n = n + 1
+    }
+    // 5 cm at 1 m/s are 12 steps.
+    check("pulled out at 1 m/s they are let go of as the 5 cm are done (${n} steps)", n >= 11 && n <= 15)
+    check("out of the aggregate at that", physics.aggregate_of(flap) < 0 && physics.aggregate_of(r.o) == group)
+    steps(r.e, 24)
+    physics.rigidbody_set_velocity(rb, core.vec3(0.0 - 2.0, 0.0, 0.0))
+    steps(r.e, 60)
+    back = physics.rigidbody_velocity(was).x
+    check("and thrown back it meets the row (${back} m/s)", back < 0.0 - 0.1)
+    row_free(r)
+}
+
+// Face to face in an aggregate whose bodies do not meet each other.
+no_self_collision() {
+    println("in an aggregate whose bodies do not meet")
+    r = row_new(false, 0.45, core.vec3(0.0, 10.0, 0.0), core.quat_ident())
+    group = physics.aggregate_new(r.p, false)
+    physics.aggregate_add(r.p, group, r.o)
+    steps(r.e, 2)
+    flap = flap_new(r, core.vec3(2.4, 10.0, 0.0), core.quat_ident())
+    // The game keeps the two apart itself: not the physics' to undo.
+    physics.ignore_collision(flap, r.o, true)
+    rb = give(r, flap, true, false)
+    if rb == null {
+        check("the two are given", false)
+        return
+    }
+    steps(r.e, 12)
+    check("the part stays in it while it is in the row", physics.aggregate_of(flap) == group)
+    physics.rigidbody_set_velocity(rb, core.vec3(1.0, 0.0, 0.0))
+    steps(r.e, 18)
+    check("and leaves it once clear", physics.aggregate_of(flap) < 0)
+    check("a pair the game set apart stays apart", physics.ignoring(flap, r.o))
+    row_free(r)
+}
+
+// A part that hangs stays in the aggregate until it is asked to leave.
+hanging() {
+    println("a part that hangs")
+    r = row_new(false, APART, core.vec3(0.0, 10.0, 0.0), core.quat_ident())
+    group = physics.aggregate_new(r.p, true)
+    physics.aggregate_add(r.p, group, r.o)
+    flap = flap_new(r, core.vec3(2.75, 10.0, 0.0), core.quat_ident())
+    rb = give(r, flap, true, true)
+    check("is given", rb != null)
+    physics.rigidbody_set_velocity(rb, core.vec3(4.0, 0.0, 0.0))
+    steps(r.e, 60)
+    check("a metre off it is in the aggregate still", physics.aggregate_of(flap) == group)
+    physics.leave_when_clear(flap, r.o)
+    steps(r.e, 2)
+    check("until it is let go", physics.aggregate_of(flap) < 0)
+    row_free(r)
+}
+
+close_to(a: float, b: float, most: float) -> bool { return core.abs_of(a - b) <= most }
+
+same_mass(a: MassData, b: MassData, most: float) -> bool {
+    return close_to(a.mass, b.mass, most) && apart_by(a.center, b.center) <= most && apart_by(a.inertia.cx, b.inertia.cx) <= most &&
+           apart_by(a.inertia.cy, b.inertia.cy) <= most && apart_by(a.inertia.cz, b.inertia.cz) <= most
+}
+
+masses() {
+    println("what each weighs")
+    set = 0
+    while set < 2 {
+        r = row_new(false, APART, core.vec3(0.0, 10.0, 0.0), core.quat_ident())
+        twin = row_new(false, APART, core.vec3(0.0, 10.0, 0.0), core.quat_ident())
+        if set == 1 {
+            md = physics.rigidbody_mass_data(physics.rigidbody_of(r.o))
+            md.center.y = 0.1
+            physics.rigidbody_set_mass_data(physics.rigidbody_of(r.o), 900.0, md.center, md.inertia)
+            physics.rigidbody_set_mass_data(physics.rigidbody_of(twin.o), 900.0, md.center, md.inertia)
+        }
+        flap = flap_new(r, core.vec3(0.0, 10.0, 0.0), core.quat_ident())
+        rb = give(r, flap, true, false)
+        physics.collider_remove(twin.o, id_of(twin, 5))
+        physics.collider_remove(twin.o, id_of(twin, 6))
+        other = flap_new(twin, core.vec3(0.0, 10.0, 0.0), core.quat_ident())
+        physics.rigidbody(other, physics.DYNAMIC)
+        i = 5
+        while i < BOXES {
+            physics.hull_collider(other, physics.box_hull(core.vec3(HALF, HALF, HALF), core.vec3((i as float) * APART, 0.0, 0.0)), physics.material(0.5, 0.0), 400.0)
+            i = i + 1
+        }
+        name = "by its colliders"
+        if set == 1 { name = "set by the game" }
+        check("${name}: the row as with the two removed", rb != null && same_mass(physics.rigidbody_mass_data(physics.rigidbody_of(r.o)), physics.rigidbody_mass_data(physics.rigidbody_of(twin.o)), 0.001))
+        check("${name}: the part as made anew", rb != null && same_mass(physics.rigidbody_mass_data(rb), physics.rigidbody_mass_data(physics.rigidbody_of(other)), 0.001))
+        row_free(r)
+        row_free(twin)
+        set = set + 1
+    }
+    r = row_new(false, APART, core.vec3(0.0, 10.0, 0.0), core.quat_ident())
+    was = physics.rigidbody_of(r.o)
+    physics.rigidbody_set_angular_velocity(was, core.vec3(0.0, 3.0, 0.0))
+    before = physics.rigidbody_mass_data(was)
+    flap = flap_new(r, core.vec3(2.75, 10.0, 0.0), core.quat_rotate(1.5707963267948966, core.vec3(0.0, 1.0, 0.0)))
+    middle = physics.rigidbody_world_point(was, core.vec3(2.75, 0.0, 0.0))
+    want = physics.rigidbody_point_velocity(was, middle)
+    rb = give(r, flap, false, false)
+    check("not asked for, the row keeps what it weighed to the bit", rb != null && same_mass(physics.rigidbody_mass_data(was), before, 0.0))
+    if rb == null { return }
+    // Given in the object's frame, a quarter turn from the row's: 1 along the
+    // object's x is the row's z.
+    inertia = Matrix3 { cx: core.vec3(1.0, 0.0, 0.0), cy: core.vec3(0.0, 2.0, 0.0), cz: core.vec3(0.0, 0.0, 3.0) }
+    physics.rigidbody_set_mass_data(rb, 55.0, core.vec3(0.0, 0.0, 0.0), inertia)
+    got = physics.rigidbody_mass_data(rb)
+    check("the part weighs what the game gives it, in the object's own frame", same_mass(got, MassData { mass: 55.0, center: core.vec3(0.0, 0.0, 0.0), inertia: inertia }, 0.00001))
+    of_body = dynamics.body_get_mass_data(physics.rigidbody_body(rb))
+    check("turned into the body's", close_to(of_body.inertia.cx.x, 3.0, 0.00001) && close_to(of_body.inertia.cz.z, 1.0, 0.00001) && apart_by(of_body.center, core.vec3(2.75, 0.0, 0.0)) < 0.00001)
+    check("and it goes as the row went there", apart_by(physics.rigidbody_velocity(rb), want) < 0.00001)
+    row_free(r)
+}
+
+refused() {
+    println("what cannot be given")
+    r = row_new(true, APART, core.vec3(0.0, HALF, 0.0), core.quat_ident())
+    road = ground(r)
+    steps(r.e, 30)
+    was = physics.rigidbody_of(r.o)
+    all = contacts(was)
+    before = physics.rigidbody_mass_data(was)
+    bodies = physics.rigidbody_count(r.p)
+    flap = flap_new(r, core.vec3(2.75, HALF, 0.0), core.quat_ident())
+    physics.set_layer(flap, 3)
+    pair = calloc(2, sizeof(ShapeId))
+    ids = (pair as ShapeId[])[0..2]
+    ids[0] = id_of(r, 6)
+    ids[1] = id_of(r, 6)
+    check("one given twice", physics.colliders_to(r.o, pair, 2, flap) == null)
+    ids[1] = dynamics.null_shape_id()
+    check("one that is none", physics.colliders_to(r.o, pair, 2, flap) == null)
+    other = engine.object(r.e, "Other", null)
+    behaviour.object_set_position(other, core.vec3(0.0, 20.0, 0.0))
+    physics.rigidbody(other, physics.DYNAMIC)
+    ids[1] = physics.sphere_collider(other, 0.5, physics.material(0.5, 0.0), 1.0)
+    check("one of another body's", physics.colliders_to(r.o, pair, 2, flap) == null)
+    ids[1] = id_of(r, 5)
+    check("to one that has a body", physics.colliders_to(r.o, pair, 2, other) == null)
+    check("to itself, to none, none", physics.colliders_to(r.o, pair, 2, r.o) == null && physics.colliders_to(r.o, pair, 2, null) == null && physics.colliders_to(r.o, pair, 0, flap) == null)
+    ids[0] = physics.box_collider(road, core.vec3(1.0, 1.0, 1.0), physics.material(0.5, 0.0))
+    check("one of a body that never moves", physics.colliders_to(road, pair, 1, flap) == null)
+    ids[0] = id_of(r, 6)
+    now = contacts(was)
+    check("nothing has changed for it: contacts, mass, bodies, the layer that waits", now.count == all.count && now.sum == all.sum &&
+          same_mass(physics.rigidbody_mass_data(was), before, 0.0) && physics.rigidbody_count(r.p) == bodies + 1 && physics.layer_of(flap) == 3 && physics.rigidbody_of(flap) == null)
+    rb = physics.colliders_to(r.o, pair, 2, flap)
+    check("and the two that can go do, on the layer it was given", rb != null && physics.layer_of(flap) == 3)
+    free(pair)
+    row_free(r)
+}
+
+// The object's frame is not the body's: what is put, read, added and saved
+// goes by the object's.
+own_frame() {
+    println("an object whose body has another's frame")
+    r = row_new(false, APART, core.vec3(1.0, 10.0, 2.0), core.quat_rotate(0.5, core.vec3(0.0, 0.0, 1.0)))
+    was = physics.rigidbody_of(r.o)
+    at = physics.rigidbody_world_point(was, core.vec3(2.75, 0.0, 0.0))
+    turn = core.quat_rotate(1.1, core.vec3(0.0, 1.0, 0.0))
+    flap = flap_new(r, at, turn)
+    rb = give(r, flap, true, false)
+    if rb == null {
+        check("the two are given", false)
+        return
+    }
+    box = physics.box_collider(flap, core.vec3(0.1, 0.2, 0.3), physics.material(0.5, 0.0), 100.0)
+    round = physics.sphere_collider(flap, 0.1, physics.material(0.5, 0.0), 100.0)
+    bounds = dynamics.shape_get_aabb(box)
+    middle = core.v3_mul(core.v3_add(bounds.lower, bounds.upper), 0.5)
+    bounds_round = dynamics.shape_get_aabb(round)
+    middle_round = core.v3_mul(core.v3_add(bounds_round.lower, bounds_round.upper), 0.5)
+    check("a collider given it is at the object (${apart_by(middle, at)}, ${apart_by(middle_round, at)} m off)", apart_by(middle, at) < 0.001 && apart_by(middle_round, at) < 0.001)
+    ray = physics.ray_dynamic_hit(r.p, core.v3_add(at, core.quat_apply(turn, core.vec3(0.0, 0.0, 3.0))), core.quat_apply(turn, core.vec3(0.0, 0.0, 0.0 - 1.0)), 5.0, null)
+    check("a ray that meets it names the object", ray.hit && ray.object == flap as ptr)
+    local = core.vec3(0.3, 0.0 - 0.2, 0.4)
+    world = core.v3_add(at, core.quat_apply(turn, local))
+    check("a point of the object's, there and back", apart_by(physics.rigidbody_world_point(rb, local), world) < 0.00001 && apart_by(physics.rigidbody_local_point(rb, world), local) < 0.00001)
+    put = core.vec3(0.0 - 6.0, 30.0, 5.0)
+    put_turn = core.quat_rotate(0.9, core.vec3(1.0, 0.0, 0.0))
+    physics.rigidbody_place(rb, put, put_turn)
+    check("put somewhere, the object is there", apart_by(physics.rigidbody_position(rb), put) < 0.00001 && turned_by(physics.rigidbody_rotation(rb), put_turn) < 0.000001)
+    physics.rigidbody_set_velocity(rb, core.vec3(0.0, 0.0, 0.0))
+    physics.rigidbody_set_angular_velocity(rb, core.vec3(0.0, 0.0, 0.0))
+    steps(r.e, 1)
+    check("and drawn there after the step", apart_by(behaviour.object_world_position(flap), put) < 0.00001 && turned_by(behaviour.object_world_rotation(flap), put_turn) < 0.000001)
+
+    // Saved in flight and loaded: from there it goes the same way again.
+    physics.rigidbody_set_velocity(rb, core.vec3(3.0, 1.0, 0.0 - 2.0))
+    physics.rigidbody_set_angular_velocity(rb, core.vec3(1.0, 5.0, 2.0))
+    base = persist.baseline(engine.scene(r.e))
+    steps(r.e, 10)
+    doc = persist.state_json(engine.scene(r.e), base)
+    p0 = behaviour.object_world_position(flap)
+    q0 = behaviour.object_world_rotation(flap)
+    v0 = physics.rigidbody_velocity(rb)
+    steps(r.e, 40)
+    p1 = behaviour.object_world_position(flap)
+    q1 = behaviour.object_world_rotation(flap)
+    check("a save of it loads", persist.apply_json(engine.scene(r.e), doc))
+    rb = physics.rigidbody_of(flap)
+    check("the object where it was saved, its body with it, as fast", apart_by(behaviour.object_world_position(flap), p0) < 0.000001 && apart_by(physics.rigidbody_position(rb), p0) < 0.00001 &&
+          turned_by(physics.rigidbody_rotation(rb), q0) < 0.000001 && apart_by(physics.rigidbody_velocity(rb), v0) < 0.000001)
+    steps(r.e, 40)
+    off = apart_by(behaviour.object_world_position(flap), p1)
+    check("and goes the way it went (${off} m off after 40 steps)", off < 0.0001 && turned_by(behaviour.object_world_rotation(flap), q1) < 0.00001)
+    json.free(doc)
+    persist.baseline_free(base)
+    row_free(r)
+}
+
+// --- ae3d.breakoff ----------------------------------------------------------------------------
+
+struct Car {
+    e: *Engine
+    p: *Physics
+    o: *GameObject
+    b: *Breakoff
+}
+
+car_new() -> Car {
+    e = engine.new()
+    engine.set_fixed_step(e, STEP)
+    p = physics.attach(e)
+    physics.set_gravity(p, core.vec3(0.0, 0.0, 0.0))
+    m = loader.cube(1.0)
+    core.model_set_scale(m, 1.0, 1.0, 1.0)
+    o = engine.object(e, "Car", m)
+    behaviour.object_set_position(o, core.vec3(0.0, 20.0, 0.0))
+    physics.rigidbody(o, physics.DYNAMIC)
+    physics.box_collider(o, core.vec3(0.5, 0.5, 0.5), physics.material(0.5, 0.0), 1000.0)
+    crumple.attach(o, 400000.0)
+    return Car { e: e, p: p, o: o, b: breakoff.attach(o) }
+}
+
+// A box part, its model a child of `under`'s, at `at` there, with one mount.
+car_part(c: Car, name: string, under: *GameObject, at: Vec3, holder: *Part) -> *Part {
+    m = loader.cube(1.0)
+    o = engine.object(c.e, name, m)
+    core.model_set_parent(m, behaviour.object_model(under))
+    behaviour.object_set_position(o, at)
+    p = null as *Part
+    if holder == null { p = breakoff.part(c.b, o, 10.0) } else { p = breakoff.part_on(c.b, o, 10.0, holder) }
+    breakoff.mount(p, core.vec3(0.0, 0.0, 0.0), 1000000.0)
+    return p
+}
+
+// Its one mount asked to let go at the next step.
+let_go(p: *Part) {
+    mount = list.get_raw(p.mounts, 0) as *Mount
+    left = breakoff.fracture(mount, 1.0, 1.0, 1.0)
+    if left != 0.0 { println("  a mount kept ${left} J") }
+}
+
+shape_of(p: *Part, i: int) -> ShapeId { return (p.shapes as ShapeId[])[0..p.shape_count][i] }
+
+broken_off() {
+    println("a part that breaks off")
+    c = car_new()
+    box = car_part(c, "Gearbox", c.o, core.vec3(0.0 - 1.0, 0.0, 0.0), null)
+    wing = car_part(c, "Wing", box.object, core.vec3(0.0 - 1.0, 0.0, 0.0), box)
+    flap = car_part(c, "Flap", wing.object, core.vec3(0.0 - 1.0, 0.0, 0.0), wing)
+    nose = car_part(c, "Nose", c.o, core.vec3(1.0, 0.0, 0.0), null)
+    halves = calloc(2, 8)
+    two = (halves as ptr[])[0..2]
+    two[0] = physics.box_hull(core.vec3(0.5, 0.1, 0.5), core.vec3(0.0, 0.4, 0.0)) as ptr
+    two[1] = physics.box_hull(core.vec3(0.5, 0.1, 0.5), core.vec3(0.0, 0.0 - 0.4, 0.0)) as ptr
+    check("the nose collides as two pieces", breakoff.pieces(nose, halves, 2))
+    physics.hull_free(two[0] as *HullData)
+    physics.hull_free(two[1] as *HullData)
+    free(halves)
+    rb = physics.rigidbody_of(c.o)
+    physics.rigidbody_set_velocity(rb, core.vec3(30.0, 0.0, 0.0))
+    steps(c.e, 4)
+    made = breakoff.hulls_made()
+    id0 = shape_of(box, 0)
+    id1 = shape_of(nose, 0)
+    id2 = shape_of(nose, 1)
+    id3 = shape_of(flap, 0)
+    let_go(box)
+    let_go(nose)
+    // Every step, and between steps, each part is drawn where the car is and
+    // its own place from it: they go at one speed.
+    worst = 0.0
+    between = 0.0
+    i = 0
+    while i < 4 {
+        steps(c.e, 1)
+        car_at = behaviour.object_world_position(c.o)
+        worst = larger(worst, core.abs_of(behaviour.object_world_position(box.object).x - car_at.x + 1.0))
+        worst = larger(worst, core.abs_of(behaviour.object_world_position(nose.object).x - car_at.x - 1.0))
+        car_mid = core.model_interpolated_position(behaviour.object_model(c.o), 0.5)
+        between = larger(between, core.abs_of(core.model_interpolated_position(behaviour.object_model(box.object), 0.5).x - car_mid.x + 1.0))
+        between = larger(between, core.abs_of(core.model_interpolated_position(behaviour.object_model(nose.object), 0.5).x - car_mid.x - 1.0))
+        i = i + 1
+    }
+    check("two off in one step, neither jumps from where it is drawn (${worst} m, ${between} between steps)", worst < 0.0001 && between < 0.0001)
+    check("no hull was made for it", breakoff.hulls_made() == made)
+    check("each free, its colliders the ones it had", breakoff.part_state(box) == breakoff.FREE && breakoff.part_state(nose) == breakoff.FREE &&
+          has_shape(physics.rigidbody_of(box.object), id0) && has_shape(physics.rigidbody_of(nose.object), id1) && has_shape(physics.rigidbody_of(nose.object), id2))
+    check("what is mounted on what is mounted on it went too", breakoff.part_body(wing) == box.object && breakoff.part_body(flap) == box.object && has_shape(physics.rigidbody_of(box.object), id3))
+    check("30 kg of them, the car its own (${physics.rigidbody_mass(physics.rigidbody_of(box.object))}, ${physics.rigidbody_mass(rb)})",
+          core.abs_of(physics.rigidbody_mass(physics.rigidbody_of(box.object)) - 30.0) < 0.001 && core.abs_of(physics.rigidbody_mass(rb) - 1000.0) < 0.001)
+    check("clear of the car, each is out of its aggregate", physics.aggregate_of(box.object) < 0 && physics.aggregate_of(nose.object) < 0 && physics.aggregate_of(c.o) >= 0)
+    // The wing comes off the gearbox, the flap with it.
+    let_go(wing)
+    steps(c.e, 4)
+    check("the wing off the gearbox, the flap with it, no hull made", breakoff.part_state(wing) == breakoff.FREE && breakoff.part_body(flap) == wing.object && breakoff.hulls_made() == made)
+    check("and none of them in the car's aggregate", physics.aggregate_of(wing.object) < 0)
+    engine.free(c.e)
+}
+
+larger(a: float, b: float) -> float { if a > b { return a } return b }
+
+// A part dented before it goes: its hull is its mesh's once it is off, in a
+// later step, and one part a step.
+dented_off() {
+    println("two dented parts")
+    c = car_new()
+    left = car_part(c, "Left", c.o, core.vec3(0.0, 0.0, 1.0), null)
+    right = car_part(c, "Right", c.o, core.vec3(0.0, 0.0, 0.0 - 1.0), null)
+    steps(c.e, 2)
+    flatten(left)
+    flatten(right)
+    made = breakoff.hulls_made()
+    id = shape_of(left, 0)
+    let_go(left)
+    let_go(right)
+    steps(c.e, 1)
+    first = breakoff.hulls_made() - made
+    steps(c.e, 1)
+    second = breakoff.hulls_made() - made
+    steps(c.e, 3)
+    check("none made in the step they go in, then one a step (${first}, ${second}, ${breakoff.hulls_made() - made})", first == 0 && second == 1 && breakoff.hulls_made() - made == 2)
+    box = dynamics.shape_get_aabb(id)
+    high = box.upper.y - 20.0
+    check("the same collider, as flat as the mesh (${high} m up)", has_shape(physics.rigidbody_of(left.object), id) && high < 0.2)
+    check("its mass as it was", core.abs_of(physics.rigidbody_mass(physics.rigidbody_of(left.object)) - 10.0) < 0.001)
+    engine.free(c.e)
+}
+
+flatten(p: *Part) {
+    mesh = p.model.mesh
+    i = 0
+    while i < core.mesh_vertex_count(mesh) {
+        v = core.mesh_position(mesh, i)
+        if v.y > 0.0 { core.mesh_set_position(mesh, i, core.vec3(v.x, 0.1, v.z)) }
+        i = i + 1
+    }
+}
+
+main() {
+    mid_flight()
+    on_the_ground()
+    triggers()
+    deep_in()
+    no_self_collision()
+    hanging()
+    masses()
+    refused()
+    own_frame()
+    broken_off()
+    dented_off()
+    if g_failures > 0 {
+        println("parts keep: ${g_failures} of ${g_checks} checks FAILED")
+        exit(1)
+    }
+    println("parts keep: all checks passed (${g_checks})")
+}

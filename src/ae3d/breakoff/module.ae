@@ -62,6 +62,7 @@ import aephysics.hull
 import aephysics.hull (HullData, MassData)
 import aephysics.math (Transform, Matrix3)
 import ae3d.core
+import ae3d.geometry
 import ae3d.behaviour
 import ae3d.engine
 import ae3d.physics
@@ -72,7 +73,7 @@ exports (
     Breakoff, Part, Mount, Breaking, KIND_BREAKOFF, KIND_BREAKOFF_PART, RIGID, HANGING, FREE,
     attach, of, part, part_on, pieces, piece_count, mount, bolt, mount_used, fracture, on_break, on_leave, off_leave, part_body, carries, push_on, Through, on_hit_through, set_debris,
     part_state, held, mount_count, mount_held, mount_left, part_object, part_count, debris_count, breaks,
-    set_debris_triangles, debris_triangles, debris_sleeping, share
+    set_debris_triangles, debris_triangles, debris_sleeping, share, hulls_made
 )
 
 const KIND_BREAKOFF = 12
@@ -128,7 +129,9 @@ struct Part {
     weighed: ptr                   // MassData[shape_count], each collider's in its body's frame, once a bolt group asked (weights)
     pieces: ptr                    // *HullData[piece_count], its convex pieces in its model's frame (pieces), its own copies; null: one hull of its mesh
     piece_count: int
-    apart: bool                    // off the body and colliding with it: clear of it, or never deep in it
+    apart: bool                    // off the body and colliding with it, or the physics' to say when (physics.leave_when_clear)
+    hull_version: int              // the mesh its one hull was made of, as it was (geometry.mesh_version)
+    dented: bool                   // that mesh changed before it came off: its hull is made anew (refit)
     own: *Crumple                  // its own, once it hangs
     marker: *Component             // on its object once it hangs: told when the object goes
     gone: bool                     // its object went (the game destroyed it)
@@ -187,6 +190,13 @@ struct Breakoff {
 extern sqrt(x: float) -> float
 extern calloc(count: int, size: int) -> ptr
 extern free(p: ptr)
+
+// The hulls made for parts: as each is given (part, pieces), and for a dented
+// one once it is off (refit). None in the step it breaks in (#2215).
+var g_hulls_made = 0
+var g_refit_step = 0 - 1
+
+hulls_made() -> int { return g_hulls_made }
 
 // The breakoff of `body`, which has a rigidbody and a crumple (the blows it
 // takes are the crumple's crushes); null without them. One per body.
@@ -320,47 +330,101 @@ part_on(b: *Breakoff, o: *GameObject, mass: float, holder: *Part) -> *Part {
     return p
 }
 
-// Parts held by `p`, rigid on the body: carried onto p's own body now it
-// hangs (part_on).
-carry(b: *Breakoff, p: *Part) {
+// What `p` holds, rigid on the body (part_on), and what those hold: on a
+// breakoff of p's own body now it hangs. Their colliders went with p's
+// (`went`), or are made there.
+carry(b: *Breakoff, p: *Part, went: bool) {
     b2 = null as *Breakoff
+    them = list.new()
     i = 0
     while i < list.size(b.parts) {
         q = list.get_raw(b.parts, i) as *Part
-        if q.holder == p as ptr && q.state == RIGID {
-            if b2 == null {
-                b2 = attach(p.object)
-                if b2 == null { return }
-                b2.triangle_limit = b.triangle_limit
-                b2.debris_max = b.debris_max
-                b2.debris_distance = b.debris_distance
-                k = 0
-                while k < list.size(b.heard) {
-                    l = list.get_raw(b.heard, k) as *Listener
-                    on_break(b2, l.heard, l.state)
-                    k = k + 1
-                }
-            }
-            colliders_off(q, b.object)
-            crumple.remove_part(b.crumple, q.model)
-            position, rotation = in_body(b2, q.model)
-            rb = physics.rigidbody_of(p.object)
-            collide_on(q, p.object, position, rotation, physics.material(rb.friction, rb.restitution))
-            crumple.add_part(b2.crumple, q.model)
-            q.b = b2 as ptr
-            q.holder = null
-            // Mounts the same step asked to let go are let go from there.
-            k = 0
-            while k < list.size(q.mounts) {
-                if (list.get_raw(q.mounts, k) as *Mount).asked { b2.asked = b2.asked + 1 }
-                k = k + 1
-            }
-            list.add_raw(b2.parts, q as ptr)
-            list.remove(b.parts, i)
-        } else {
+        if q != p && q.state == RIGID && goes_with(q, p) { list.add_raw(them, q as ptr) }
+        i = i + 1
+    }
+    if list.size(them) > 0 { b2 = attach(p.object) }
+    if b2 != null {
+        b2.triangle_limit = b.triangle_limit
+        b2.debris_max = b.debris_max
+        b2.debris_distance = b.debris_distance
+        k = 0
+        while k < list.size(b.heard) {
+            l = list.get_raw(b.heard, k) as *Listener
+            on_break(b2, l.heard, l.state)
+            k = k + 1
+        }
+        i = 0
+        while i < list.size(them) {
+            handed(b, b2, p, list.get_raw(them, i) as *Part, went)
             i = i + 1
         }
     }
+    list.free(them)
+}
+
+handed(b: *Breakoff, b2: *Breakoff, p: *Part, q: *Part, went: bool) {
+    crumple.remove_part(b.crumple, q.model)
+    if !went {
+        colliders_off(q, b.object)
+        position, rotation = in_body(b2, q.model)
+        rb = physics.rigidbody_of(p.object)
+        collide_on(q, p.object, position, rotation, physics.material(rb.friction, rb.restitution))
+    }
+    crumple.add_part(b2.crumple, q.model)
+    q.b = b2 as ptr
+    // Mounted on what is that breakoff's body now; one mounted on another
+    // that went along still is.
+    if q.holder == p as ptr { q.holder = null }
+    // Mounts the same step asked to let go are let go from there.
+    k = 0
+    while k < list.size(q.mounts) {
+        if (list.get_raw(q.mounts, k) as *Mount).asked { b2.asked = b2.asked + 1 }
+        k = k + 1
+    }
+    list.add_raw(b2.parts, q as ptr)
+    i = 0
+    while i < list.size(b.parts) {
+        if list.get_raw(b.parts, i) == q as ptr { list.remove(b.parts, i) } else { i = i + 1 }
+    }
+}
+
+// The colliders of `p` and of all it holds taken over from the body by p's
+// object, as they are (physics.colliders_to): false with nothing changed
+// where they cannot be.
+take_over(b: *Breakoff, p: *Part) -> bool {
+    n = 0
+    i = 0
+    while i < list.size(b.parts) {
+        q = list.get_raw(b.parts, i) as *Part
+        if q.state == RIGID && goes_with(q, p) { n = n + q.shape_count }
+        i = i + 1
+    }
+    if n == 0 { return false }
+    block = calloc(n, sizeof(ShapeId))
+    all = (block as ShapeId[])[0..n]
+    // Its own first: what its body's surface is.
+    n = shapes_into(p, all, 0)
+    i = 0
+    while i < list.size(b.parts) {
+        q = list.get_raw(b.parts, i) as *Part
+        if q != p && q.state == RIGID && goes_with(q, p) { n = shapes_into(q, all, n) }
+        i = i + 1
+    }
+    took = physics.colliders_to(b.object, block, n, p.object, true, true) != null
+    free(block)
+    return took
+}
+
+shapes_into(p: *Part, all: ShapeId[], at: int) -> int {
+    n = at
+    ids = (p.shapes as ShapeId[])[0..p.shape_count]
+    k = 0
+    while k < ids.len {
+        all[n] = ids[k]
+        n = n + 1
+        k = k + 1
+    }
+    return n
 }
 
 // The part's convex pieces (#1549): `count` hulls, `hulls` a *HullData[count],
@@ -418,6 +482,7 @@ collide_on(p: *Part, onto: *GameObject, position: Vec3, rotation: Quat, m: Surfa
     total = 0.0
     if p.piece_count == 0 {
         hs[0] = physics.hull_of_mesh_placed(p.model.mesh, scale, position, rotation) as ptr
+        p.hull_version = geometry.mesh_version(p.model.mesh)
     } else {
         kept = (p.pieces as ptr[])[0..p.piece_count]
         k = 0
@@ -428,7 +493,10 @@ collide_on(p: *Part, onto: *GameObject, position: Vec3, rotation: Quat, m: Surfa
     }
     k = 0
     while k < hs.len {
-        if hs[k] != null { total = total + physics.hull_volume(hs[k] as *HullData) }
+        if hs[k] != null {
+            total = total + physics.hull_volume(hs[k] as *HullData)
+            g_hulls_made = g_hulls_made + 1
+        }
         k = k + 1
     }
     if total <= 0.0 {
@@ -1104,6 +1172,9 @@ stepping(state: ptr, step: float) {
     b = state as *Breakoff
     b.step_s = step
     forget_gone(b)
+    // Before what lets go now: a part's own in the step after it, at the
+    // soonest.
+    refit(b)
     if b.asked == 0 { return }
     b.asked = 0
     // Over a copy: a part let go carries what it holds off the list (carry).
@@ -1168,11 +1239,6 @@ hang(b: *Breakoff, p: *Part) {
     at = m.world_position
     turned = m.world_rotation
     scale = m.world_scale
-    // A part authored into the body cannot collide with it from where it
-    // is: the two keep apart until it is clear. Else they collide, a door
-    // against its frame, a bumper against the nose.
-    deep = colliders_deep(p, b.object)
-    colliders_off(p, b.object)
     crumple.remove_part(b.crumple, m)
     // Out of the body's hierarchy, where it is.
     core.model_set_parent(m, null)
@@ -1180,13 +1246,18 @@ hang(b: *Breakoff, p: *Part) {
     core.model_set_rotation(m, turned)
     core.model_set_scale(m, scale.x, scale.y, scale.z)
     core.model_update_matrix(m)
-    rb = physics.rigidbody(p.object, physics.DYNAMIC)
-    collide_on(p, p.object, math.vec3_zero(), math.quat_identity(), physics.material(body_rb.friction, body_rb.restitution))
-    physics.rigidbody_set_velocity(rb, physics.rigidbody_point_velocity(body_rb, at))
-    physics.rigidbody_set_angular_velocity(rb, physics.rigidbody_angular_velocity(body_rb))
-    if b.aggregate >= 0 { physics.aggregate_add(b.physics as *Physics, b.aggregate, p.object) }
-    p.apart = !deep
-    if deep { physics.ignore_collision(p.object, b.object, true) }
+    // Its colliders with it, as they are, in the body's aggregate and going
+    // as the body went at its centre of mass. A part authored into the body
+    // cannot collide with it from where it is: the two keep apart until it is
+    // clear. Else they collide, a door against its frame, a bumper against
+    // the nose.
+    told = physics.ignoring(p.object, b.object)
+    went = take_over(b, p)
+    if !went { hull_again(b, p, at) }
+    rb = physics.rigidbody_of(p.object)
+    p.apart = told || !physics.ignoring(p.object, b.object)
+    // One hull was made of the mesh as it was before the blows since.
+    p.dented = went && p.piece_count == 0 && p.shape_count == 1 && geometry.mesh_version(m.mesh) != p.hull_version
     // Dented by what it meets from here on, as the body was.
     own = crumple.attach(p.object, crumple.crush_force(b.crumple))
     crumple.set_yield_speed(own, crumple.yield_speed(b.crumple))
@@ -1201,7 +1272,7 @@ hang(b: *Breakoff, p: *Part) {
     p.marker = k0
     p.state = HANGING
     // What it holds goes with it (part_on).
-    carry(b, p)
+    carry(b, p, went)
     k = 0
     while k < list.size(p.mounts) {
         t = list.get_raw(p.mounts, k) as *Mount
@@ -1219,9 +1290,50 @@ hang(b: *Breakoff, p: *Part) {
     }
 }
 
+// Where the colliders could not be taken over, the part's object with a body
+// of its own already: made again on it.
+hull_again(b: *Breakoff, p: *Part, at: Vec3) {
+    body_rb = physics.rigidbody_of(b.object)
+    deep = colliders_deep(p, b.object)
+    colliders_off(p, b.object)
+    rb = physics.rigidbody(p.object, physics.DYNAMIC)
+    collide_on(p, p.object, core.vec3(0.0, 0.0, 0.0), core.quat_ident(), physics.material(body_rb.friction, body_rb.restitution))
+    physics.rigidbody_set_velocity(rb, physics.rigidbody_point_velocity(body_rb, at))
+    physics.rigidbody_set_angular_velocity(rb, physics.rigidbody_angular_velocity(body_rb))
+    if b.aggregate >= 0 { physics.aggregate_add(b.physics as *Physics, b.aggregate, p.object) }
+    if deep { physics.ignore_collision(p.object, b.object, true) }
+}
+
+// A dented part's hull made of its mesh as it is now, its mass the same: in a
+// step of its own, one a step of all there are, so none is made in the step
+// parts break in, which has the most to do.
+refit(b: *Breakoff) {
+    p = b.physics as *Physics
+    if g_refit_step == p.step_count { return }
+    i = 0
+    while i < list.size(b.parts) {
+        d = list.get_raw(b.parts, i) as *Part
+        if d.dented && d.state != RIGID && !d.gone {
+            d.dented = false
+            h = physics.hull_of_mesh_placed(d.model.mesh, d.model.world_scale, core.vec3(0.0, 0.0, 0.0), core.quat_ident())
+            if h != null {
+                volume = physics.hull_volume(h)
+                if volume > 0.0 { physics.collider_refit(d.object, (d.shapes as ShapeId[])[0..1][0], h, d.mass / volume) }
+                hull.destroy_hull(h)
+                g_hulls_made = g_hulls_made + 1
+                g_refit_step = p.step_count
+                return
+            }
+        }
+        i = i + 1
+    }
+}
+
 free_part(b: *Breakoff, p: *Part) {
     p.state = FREE
-    physics.aggregate_remove(p.object)
+    // Out of the body's aggregate and colliding with it once clear of it.
+    physics.leave_when_clear(p.object, b.object, !p.apart)
+    p.apart = true
     list.add_raw(b.debris, p as ptr)
 }
 
@@ -1253,7 +1365,7 @@ stepped(state: ptr, step: float) {
     k = 0
     while k < list.size(b.parts) {
         d = list.get_raw(b.parts, k) as *Part
-        if d.state != RIGID && !d.apart && clear(b, d) {
+        if d.state == HANGING && !d.apart && clear(b, d) {
             physics.ignore_collision(d.object, b.object, false)
             d.apart = true
         }
@@ -1282,7 +1394,7 @@ ours(b: *Breakoff, data: ptr) -> *Mount {
     return null
 }
 
-// Whether a free part's bounds are clear of the body's.
+// Whether a hanging part's bounds are clear of the body's.
 clear(b: *Breakoff, d: *Part) -> bool {
     body = behaviour.object_model(b.object)
     if body == null { return true }

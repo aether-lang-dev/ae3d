@@ -1047,6 +1047,48 @@ took, the listeners left out. Contact dents
 without crashes cost nothing. `tools/crumple_showcase.ae` draws a pole
 crash, a wall crash and a head-on one on Vulkan.
 
+### A body's colliders given to another object
+
+What comes off a body takes its colliders with it, as they are (#2215):
+
+```aether
+flap = engine.object(e, "Flap", flap_model)     // no body yet, its place where it is drawn
+rb = physics.colliders_to(wing, ids, 3, flap)   // ShapeId[3], colliders of the wing's
+```
+
+Removed from the one and made again on the other, each would cost a hull
+baked, a place in the broad phase and its contacts found again.
+
+- `flap` gets a moving body with the wing's frame, in the wing's aggregate, and
+  the colliders keep their ids, hulls, surfaces, hit events and contacts with
+  other bodies. The object stays where it is drawn. Its body's frame is the
+  wing's from then on, and every call that takes or gives the object's place, a
+  point of it, or its mass data goes by the object's own frame. Only
+  `dynamics` asked of `rigidbody_body(rb)` sees the body's: use
+  `rigidbody_position`, `rigidbody_rotation`, `rigidbody_world_point`.
+- It goes as fast as the wing did at the part's centre of mass, and turns with
+  it.
+- **Mass**: by default each body weighs what its colliders do; of a body whose
+  mass the game set, the part's mass, centre and inertia are taken away. With
+  `weigh` false neither is asked: the old body keeps what it had, and the game
+  gives the new one its own (`rigidbody_set_mass_data`).
+- **Collision with the body it left**: a part deep in it is kept from colliding
+  with it until it is clear, and one beside it collides at once. It leaves the
+  aggregate a step later or once it is clear, at most 64 colliders a step for
+  all parts together. With `hangs` true it stays in the aggregate, set apart if
+  it is deep, until `physics.leave_when_clear(part, from, set_apart)`.
+- **Layer**: the one the object was given before the call
+  (`physics.set_layer`), else the old body's, whose contacts it keeps.
+- **Who listens** is told as if they had been removed and made anew: what
+  touched the wing by them, that it left; what touches the flap, that it
+  entered, at the end of the next step.
+- **All or nothing**: null, with nothing changed, where one is not a collider of
+  the first object or is given twice, the second has a body, or the first never
+  moves.
+
+`physics.collider_refit(o, id, hull, density)` gives one collider another hull,
+its id kept.
+
 ### Parts that break off
 
 A part held at points comes off as it is struck (`ae3d.breakoff`, #1259): a
@@ -1184,8 +1226,15 @@ The caller supplies the meshes and the order in which seams are loaded.
   and the body collide, a door swinging back against its frame, unless
   the part's hull was authored deep into the body's: then the two keep
   apart until it is clear (`physics.shape_overlaps_body`).
+- **Its colliders go with it** (#2215): the same ones, by the same ids, taken
+  over from the body (`physics.colliders_to`) with those of every part mounted
+  on it, so no hull is made in the step parts break in
+  (`breakoff.hulls_made()` counts them). A part that was dented on the body has
+  its hull made anew from its mesh in a later step, one part a step in the
+  whole world. Until then it collides as it did on the body.
 - **Free**: when the last mount lets go, a body in the world with its own
-  hull, its dents in it, and its own crumple.
+  hull, its dents in it, and its own crumple. It leaves the body's aggregate
+  and meets the body as soon as its colliders are clear of the body's.
 - **What the game hears**: each mount that lets go, with the part, where
   the mount was, how many still hold, and the mass the body lost (the
   part's, when it first hangs; the body's mass drops by it). A wing's
