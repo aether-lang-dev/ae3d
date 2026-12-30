@@ -11,15 +11,28 @@
 //
 // A slot's fence is made unsignalled with nothing submitted to signal it,
 // which is what such a frame looks like from the waiting side.
+//
+// And the run's end after it (#2072). A queue really held up, by a batch that
+// waits for an event nobody sets, is asked whether it finishes and says no in
+// the time given, and yes once the event is set. A process whose frame never
+// came and whose queue never finishes ends by itself, within seconds, saying
+// why, its exit code 1: this program run again as a child ("hang"). Both on a
+// software device only: held up for seconds, a graphics card is reset by its
+// system, and the screen with it.
 
 import std.string
 import std.os
+import std.list
+import contrib.vulkan.vk
 import ae3d.core
 import ae3d.vulkan
 import ae3d.vkframe
 import ae3d.vkdevice
+import ae3d.vkhost
 import ae3d.loader
 extern exit(code: int)
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
 
 const WIDTH = 160
 const HEIGHT = 120
@@ -31,6 +44,49 @@ check_true(name: string, ok: bool) {
         println("FAIL ${name}")
         failures = failures + 1
     }
+}
+
+// A batch on the graphics queue that waits for the event returned.
+hold_queue() -> ptr {
+    d = vkdevice.device()
+    cell = calloc(1, 8)
+    info = calloc(1, sizeof(VkEventCreateInfo)) as *VkEventCreateInfo
+    info.sType = vk.STRUCTURE_TYPE_EVENT_CREATE_INFO
+    made = vk.vkCreateEvent(d, info as ptr, null, cell) == vk.SUCCESS
+    free(info as ptr)
+    event = (cell as ptr[])[0..1][0]
+    commands = vkhost.begun()
+    if !made || commands == null {
+        free(cell)
+        return null
+    }
+    vk.vkCmdWaitEvents(commands, 1, cell, vk.PIPELINE_STAGE_HOST_BIT, vk.PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, null, 0, null, 0, null)
+    vk.vkEndCommandBuffer(commands)
+    (cell as ptr[])[0..1][0] = commands
+    submit = calloc(1, sizeof(VkSubmitInfo)) as *VkSubmitInfo
+    submit.sType = vk.STRUCTURE_TYPE_SUBMIT_INFO
+    submit.commandBufferCount = 1
+    submit.pCommandBuffers = cell
+    given = vk.vkQueueSubmit(vkdevice.graphics_queue(), 1, submit as ptr, null) == vk.SUCCESS
+    free(submit as ptr)
+    free(cell)
+    if !given { return null }
+    return event
+}
+
+// The child: its queue held up for good, its frame's fence never to come,
+// and then the renderer let go of as at any run's end.
+hang(backend: *core.Backend) {
+    if hold_queue() == null { exit(3) }
+    vkframe.set_fence_wait_ms(100)
+    vkframe.hold_fence(0)
+    vkframe.hold_fence(1)
+    if vulkan.offscreen_pixels() != null || !vkdevice.stuck() { exit(4) }
+    // When, for the parent: its start on a software device is seconds of its own.
+    println("letting go at ${os.now_unix_ms()}")
+    core.backend_cleanup(backend)
+    println("let go")
+    exit(0)
 }
 
 main() {
@@ -56,6 +112,35 @@ main() {
     core.backend_render(&backend, cam, light)
     core.backend_render(&backend, cam, light)
     check_true("a frame that finished is read", vulkan.offscreen_pixels() != null)
+    if os.args_count() > 1 { hang(&backend) }
+    if vkdevice.software() {
+        event = hold_queue()
+        check_true("a queue is held up", event != null)
+        long asked = os.now_unix_ms()
+        finishes = vkdevice.queue_finishes(vkdevice.graphics_queue(), 200)
+        long waited = os.now_unix_ms() - asked
+        check_true("a queue held up says so in the time given (${waited} ms of 200)", !finishes && waited >= 190 && waited < 5000)
+        vk.vkSetEvent(vkdevice.device(), event)
+        check_true("and finishes once it is let go", vkdevice.queue_finishes(vkdevice.graphics_queue(), 10000))
+        vk.vkDestroyEvent(vkdevice.device(), event, null)
+        argv = list.new()
+        list.add(argv, "hang")
+        long began = os.now_unix_ms()
+        out, status, err = os.run_capture(os.argv0(), argv, null)
+        long over = os.now_unix_ms()
+        list.free(argv)
+        let_go = string.index_of(out, "letting go at ")
+        long lasted = 0 - 1
+        if let_go >= 0 {
+            at, bad = string.to_long(string.substring(out, let_go + 14, let_go + 27))
+            if bad == "" { lasted = over - at }
+        }
+        println("  a child whose queue never finishes: ran ${over - began} ms, ended ${lasted} ms after it let go, exit code ${status}")
+        check_true("a run whose card never finishes ends by itself within 10 s, with 1", status == 1 && lasted >= 0 && lasted < 10000)
+        check_true("saying why, where its buffers would have been freed", string.contains(out, "letting go") == 1 && string.contains(out, "has not finished what it was given") == 1 && string.contains(out, "\nlet go") == 0)
+    } else {
+        println("  a queue held up: not tried on a graphics card (${vkdevice.describe()})")
+    }
     check_true("and its fence passes", vkframe.frame_wait(0) && vkframe.frame_wait(1))
 
     // What the message says the process used, from Linux's own line: a name

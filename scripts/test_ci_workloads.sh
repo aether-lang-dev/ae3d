@@ -181,14 +181,16 @@ check_split() {
                 grep -Fxq tests/test_knockdowns.ae "$tmp/part"
                 # This worker keeps the gallery PNGs for the decoder.
                 grep -Fxq tests/test_image_decode.ae "$tmp/part" ;;
-            suites:4/6) grep -Fxq tests/test_gi.ae "$tmp/part" ;;
-            suites:2/6)
-                grep -Fxq tests/test_backend_parity.ae "$tmp/part"
-                grep -Fxq tests/test_cluster_cut.ae "$tmp/part" ;;
+            # The long suites by what they take, one after another to the leg
+            # with the least to do. Two of the three longest on one leg would
+            # be 12 minutes there.
+            suites:0/6) grep -Fxq tests/test_backend_parity.ae "$tmp/part" ;;
+            suites:1/6) grep -Fxq tests/test_gi.ae "$tmp/part" ;;
+            suites:4/6) grep -Fxq tests/test_knockdowns.ae "$tmp/part" ;;
             suites:5/6)
                 grep -Fxq tests/test_surface_flow.ae "$tmp/part"
+                grep -Fxq tests/test_balance.ae "$tmp/part"
                 grep -Fxq tests/test_cpucanvas_drawn.ae "$tmp/part" ;;
-            suites:3/6) grep -Fxq tests/test_balance.ae "$tmp/part" ;;
         esac
         echo "$tier $k/$n: $(wc -l < "$tmp/part") targets"
         cat "$tmp/part" >> "$tmp/parts"
@@ -906,4 +908,22 @@ SCENE
     rmdir build
     cd "$root"
     rmdir "$tmp/sampling"
+)
+
+# A fixture a program names is in the repository. One written by its generator
+# and left untracked passes where it was written and fails half an hour into
+# every leg. Files named for not being there (missing, none, no_such) are the
+# tests of that.
+(
+    git ls-files >"$tmp/tracked"
+    git grep -ohE '"(tests/fixtures|assets|examples)/[A-Za-z0-9_./-]+\.[a-z0-9]+"' -- 'tests/*.ae' 'tools/*.ae' 'examples/*.ae' |
+        tr -d '"' | grep -vE '/(missing|none|no_such[a-z_]*)\.[a-z0-9]+$' | sort -u >"$tmp/named"
+    [ -s "$tmp/named" ]
+    if grep -vxFf "$tmp/tracked" "$tmp/named" >"$tmp/absent"; then
+        echo "named by a test, a tool or an example and not in the repository:" >&2
+        cat "$tmp/absent" >&2
+        rm -f "$tmp/tracked" "$tmp/named" "$tmp/absent"
+        exit 1
+    fi
+    rm -f "$tmp/tracked" "$tmp/named" "$tmp/absent"
 )

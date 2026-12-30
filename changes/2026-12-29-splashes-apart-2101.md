@@ -1,0 +1,3 @@
+### The rain's splashes are no longer one picture many times over (#2101)
+
+Each has one of seven pictures, half of them mirrored, and most are small and few large, as drops are; where water stands a share of them are rings that open on it. They are smeared by the way the ground goes past the camera while its shutter is open, and as much fainter, view by view: a camera that stands sees crowns and one that drives fast sees none. `weather.set_splash_look(w, wide, tall, alpha)` states their size and opacity, and `core.model_set_soaks(m, true)` says that a model takes the water in, as grass and gravel do: no splash is drawn on it (`core.model_set_splashes_past` for a program's own).

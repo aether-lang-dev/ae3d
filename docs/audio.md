@@ -54,7 +54,10 @@ wins, even when the listener stays on the same object.
 - **Doppler.** `f' = f (c - v_l.u) / (c - v_s.u)`, where `u` runs from the
   source to the listener, `c` is 343 m/s, and each velocity is its object's
   movement over the frame. `set_doppler` scales the shift (0 turns it off),
-  and the pitch is kept between half and double.
+  and the pitch is kept between half and double. A sound that starts takes
+  the lesser of its last two frames' speeds: a source kept for many short
+  sounds can be put anywhere and played in the same frame, and one that was
+  already going is pitched from its first frame.
 
 ### A separate stereo viewpoint
 
@@ -736,6 +739,21 @@ noise that lay in -1.5 to -0.5, through a resonator that passed it, the
 squeal was 0.93 of its power under 100 Hz, a thump stepping with its level
 rather than a squeal (Paddock, #1543).
 
+The made squeal is a treaded road tyre's whistle: half its power is within 80
+Hz. A game gives its own slide with `car.slide_sound(c, samples, frames, rate,
+level)`, `level` against the engine at full load with a tyre fully sliding; it
+keeps the squeal's place, distances and easing. `car.slide_wave(frames)` is a
+tread slipping over its whole band, 800 to 4,000 Hz, with no tone in it, and
+`car.slide_share(c, share)` is how much of the slide is left, for a wet road,
+ice or grass:
+
+```aether
+slip = car.slide_wave(192000)
+car.slide_sound(c, slip, 192000, 48000, 0.2)
+free(slip)
+car.slide_share(c, 1.0 - 0.8 * engine.wetness(e))  // each step, as the road wets
+```
+
 When cars launch together the same noise can add in step or cancel.
 Give each a stable seed on the first call to `car.sound` (#1879).
 For example, for a 2.5 s loop on the car numbered `id`, use
@@ -771,14 +789,37 @@ thump at each ridge, the carcass ringing near 180 Hz, struck at the speed
 over the ridges' spacing). `car.surface_heard(c, material)` reads a ground's
 level as heard.
 
+A faster car strikes a kerb's ridges faster, so a kerb's loop is turned up
+with the speed. It strikes more of a gravel bed's stones, but each rings where
+it rings: turned up from 10 m/s to 36, a loop round 2.5 kHz was a hiss round 9
+(#2037). Make gravel and grass for a few speeds, give them not pitched, and the
+car fades between them:
+
+```aether
+near = car.gravel_wave(192000)                     // made at 10 m/s
+car.surface_sound(c, 7, near, 192000, 48000, 10.0, 0.3, car.SURFACE_LAW, false)
+free(near)
+fast = car.gravel_wave(192000, 40.0)               // four times the stones
+car.surface_sound_at(c, 7, fast, 192000, 48000, 40.0)
+free(fast)
+```
+
+A ground takes up to `car.SURFACE_SPEEDS` loops, recordings as well as made
+ones, each brought to the same loudness first. `level` and the law stay the
+ground's: 35 dB a decade is 19.5 dB more at 36 m/s than at 10, so set `level`
+for the speed the first loop was made at.
+
 A dry road is a ground too (#1563), material 0 where none was given. Its
 sound does not move up with the speed as a gravel's does: TRRL's LR 601
-measured one spectrum at every speed, level by third octaves to 800 Hz and
-falling 30 dB a decade over that. `car.road_wave(frames)` is that spectrum,
-most of a rolling car's sound under 100 Hz; `car.road_level(speed, mass,
-engine_db, rough)` is how loud it is against an engine heard at `engine_db`
+measured one spectrum at every speed. `car.road_wave(frames)` is a car's on a
+smooth road as IMAGINE measured it (deliverable D11, 2006, figure 24, light
+vehicles at 70 km/h; #2174): most at 1 kHz, 14 dB under that at 250 Hz and at
+4 kHz. `car.road_wave(frames, true)` is a rough road's, LR 601's: level by third octaves
+to 800 Hz and falling 30 dB a decade over that, so more of a rumble.
+`car.road_level(speed, mass, engine_db, rough)` is how loud it is against an engine heard at `engine_db`
 (unweighted, 7.5 m away, full load), from the same report's 15 + 30 log10
-(km/h) + 7 log10 (t) dB(A), 4 more on a coarse surface. Give the loop with
+(km/h) + 7 log10 (t) dB(A), 4 more on a coarse surface. Tell both the same of
+the road. Give the loop with
 its own law and not pitched:
 
 ```aether

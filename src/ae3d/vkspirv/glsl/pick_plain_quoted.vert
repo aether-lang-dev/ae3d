@@ -27,6 +27,7 @@ struct Draw {
     float lift;
     int skinned;
     int impostor;
+    int apart;
     int pick;
     int vertex_colour;
     int sway_mode;
@@ -36,6 +37,9 @@ struct Draw {
     int last_places;
     int shelter;
     float shelter_fall;
+    float point_pixel;
+    float lens_spread;
+    float lens_focus;
     vec4 streak;
     vec4 drift_low;
     vec4 drift_size;
@@ -114,6 +118,8 @@ struct WorldState {
     vec4 cloud_drift;
     vec4 dry[12];
     int dry_count;
+    float rain_rate;
+    float rain_clock;
 };
 struct Presses {
     vec4 at[32];
@@ -169,6 +175,8 @@ struct DrawMaterial {
     float rain;
     float reflection_limit;
     float grazing_loss;
+    vec2 sheet;
+    float sheet_faces;
 };
 layout(std140, set = 0, binding = 0) uniform DrawBlock {
     Draw draw;

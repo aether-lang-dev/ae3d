@@ -137,7 +137,8 @@ struct Water {
     float crest_strength;
     float shadow_intensity;
     float shadow_softness;
-    char ae_pad5[8];
+    float glitter;
+    char ae_pad5[4];
 };
 static_assert(sizeof(Water) == 512, "Water: std140");
 static_assert(__builtin_offsetof(Water, time) == 0, "Water.time: std140");
@@ -173,6 +174,7 @@ static_assert(__builtin_offsetof(Water, crest_colour) == 480, "Water.crest_colou
 static_assert(__builtin_offsetof(Water, crest_strength) == 492, "Water.crest_strength: std140");
 static_assert(__builtin_offsetof(Water, shadow_intensity) == 496, "Water.shadow_intensity: std140");
 static_assert(__builtin_offsetof(Water, shadow_softness) == 500, "Water.shadow_softness: std140");
+static_assert(__builtin_offsetof(Water, glitter) == 504, "Water.glitter: std140");
 
 struct ShadowCascades {
     int on;
@@ -216,7 +218,9 @@ struct WorldState {
     float4 cloud_drift;
     float4 dry[12];
     int dry_count;
-    char ae_pad2[12];
+    float rain_rate;
+    float rain_clock;
+    char ae_pad2[4];
 };
 static_assert(sizeof(WorldState) == 1664, "WorldState: std140");
 static_assert(__builtin_offsetof(WorldState, lights) == 0, "WorldState.lights: std140");
@@ -242,6 +246,8 @@ static_assert(__builtin_offsetof(WorldState, cloud_shadow) == 1424, "WorldState.
 static_assert(__builtin_offsetof(WorldState, cloud_drift) == 1440, "WorldState.cloud_drift: std140");
 static_assert(__builtin_offsetof(WorldState, dry) == 1456, "WorldState.dry: std140");
 static_assert(__builtin_offsetof(WorldState, dry_count) == 1648, "WorldState.dry_count: std140");
+static_assert(__builtin_offsetof(WorldState, rain_rate) == 1652, "WorldState.rain_rate: std140");
+static_assert(__builtin_offsetof(WorldState, rain_clock) == 1656, "WorldState.rain_clock: std140");
 
 struct Grid {
     float4 dims;
@@ -831,6 +837,10 @@ static float3 ae3d_shaders_lit_fog_light(float3 toward, constant Weather& climat
     return mix(climate.fog_radiance, ae3d_shaders_lit_sky_reflection(normalize(float3(ahead.x, height, ahead.z)), wide, sky_light_map, ae_smp_sky_light_map), climate.fog_height.w);
 }
 
+static float4 ae3d_shaders_skydome_of_most(float2 v, float cover) {
+    return float4(float3(v.x, v.y, 0.0), cover > 0.5 ? 1.0 : 0.0);
+}
+
 static float2 ae3d_shaders_skydome_velocity(float4 now, float4 prev, float2 nudge) {
     if (now.w <= 0.0 || prev.w <= 0.0) {
         return float2(0.0);
@@ -980,7 +990,8 @@ fragment ae_sea_frag_out ae_sea_fragment(
     if (water.sky_capture == 1) {
         sky_lit = sky_irradiance.sample(ae_smp_sky_irradiance, ae3d_shaders_sea_sea_oct_uv(float3(0.0, 1.0, 0.0), 16.0)).rgb / 3.14159265;
     }
-    float roughness = eye.wide_lights != 0 ? 1.0 : mix(0.07, 0.22, far);
+    float near_rough = clamp(water.glitter, 0.07, 1.0);
+    float roughness = eye.wide_lights != 0 ? 1.0 : mix(near_rough, max(near_rough, 0.22), far);
     float alpha_r = roughness * roughness;
     float alpha2 = alpha_r * alpha_r;
     float denom = n_dot_h * n_dot_h * (alpha2 - 1.0) + 1.0;
@@ -1118,6 +1129,6 @@ fragment ae_sea_frag_out ae_sea_fragment(
     }
     float alpha = clamp(cover, 0.001, 0.98);
     ae_out.out_colour = float4(lit / alpha, alpha * visibility);
-    ae_out.out_velocity = float4(ae3d_shaders_skydome_velocity(clip_now, clip_prev, eye.jitter), 0.0, 0.0);
+    ae_out.out_velocity = ae3d_shaders_skydome_of_most(ae3d_shaders_skydome_velocity(clip_now, clip_prev, eye.jitter), alpha * visibility);
     return ae_out;
 }

@@ -111,9 +111,11 @@ struct DrawMaterial {
     float rain;
     float reflection_limit;
     float grazing_loss;
-    char ae_pad3[8];
+    float2 sheet;
+    float sheet_faces;
+    char ae_pad3[12];
 };
-static_assert(sizeof(DrawMaterial) == 320, "DrawMaterial: std140");
+static_assert(sizeof(DrawMaterial) == 336, "DrawMaterial: std140");
 static_assert(__builtin_offsetof(DrawMaterial, diffuse) == 0, "DrawMaterial.diffuse: std140");
 static_assert(__builtin_offsetof(DrawMaterial, specular) == 16, "DrawMaterial.specular: std140");
 static_assert(__builtin_offsetof(DrawMaterial, metallic) == 28, "DrawMaterial.metallic: std140");
@@ -162,6 +164,8 @@ static_assert(__builtin_offsetof(DrawMaterial, glass_ior) == 296, "DrawMaterial.
 static_assert(__builtin_offsetof(DrawMaterial, rain) == 300, "DrawMaterial.rain: std140");
 static_assert(__builtin_offsetof(DrawMaterial, reflection_limit) == 304, "DrawMaterial.reflection_limit: std140");
 static_assert(__builtin_offsetof(DrawMaterial, grazing_loss) == 308, "DrawMaterial.grazing_loss: std140");
+static_assert(__builtin_offsetof(DrawMaterial, sheet) == 312, "DrawMaterial.sheet: std140");
+static_assert(__builtin_offsetof(DrawMaterial, sheet_faces) == 320, "DrawMaterial.sheet_faces: std140");
 
 struct Eye {
     float4x4 view_projection;
@@ -214,16 +218,20 @@ struct Draw {
     float lift;
     int skinned;
     int impostor;
+    int apart;
     int pick;
     int vertex_colour;
     int sway_mode;
+    char ae_pad0[12];
     float4 sway;
     int meadow;
     float streak_rest;
     int last_places;
     int shelter;
     float shelter_fall;
-    char ae_pad0[12];
+    float point_pixel;
+    float lens_spread;
+    float lens_focus;
     float4 streak;
     float4 drift_low;
     float4 drift_size;
@@ -236,7 +244,7 @@ struct Draw {
     float4 meadow_root;
     float4 meadow_tip;
 };
-static_assert(sizeof(Draw) == 464, "Draw: std140");
+static_assert(sizeof(Draw) == 480, "Draw: std140");
 static_assert(__builtin_offsetof(Draw, model) == 0, "Draw.model: std140");
 static_assert(__builtin_offsetof(Draw, prev_model) == 64, "Draw.prev_model: std140");
 static_assert(__builtin_offsetof(Draw, light_space) == 128, "Draw.light_space: std140");
@@ -249,26 +257,30 @@ static_assert(__builtin_offsetof(Draw, flip_rows) == 212, "Draw.flip_rows: std14
 static_assert(__builtin_offsetof(Draw, lift) == 216, "Draw.lift: std140");
 static_assert(__builtin_offsetof(Draw, skinned) == 220, "Draw.skinned: std140");
 static_assert(__builtin_offsetof(Draw, impostor) == 224, "Draw.impostor: std140");
-static_assert(__builtin_offsetof(Draw, pick) == 228, "Draw.pick: std140");
-static_assert(__builtin_offsetof(Draw, vertex_colour) == 232, "Draw.vertex_colour: std140");
-static_assert(__builtin_offsetof(Draw, sway_mode) == 236, "Draw.sway_mode: std140");
-static_assert(__builtin_offsetof(Draw, sway) == 240, "Draw.sway: std140");
-static_assert(__builtin_offsetof(Draw, meadow) == 256, "Draw.meadow: std140");
-static_assert(__builtin_offsetof(Draw, streak_rest) == 260, "Draw.streak_rest: std140");
-static_assert(__builtin_offsetof(Draw, last_places) == 264, "Draw.last_places: std140");
-static_assert(__builtin_offsetof(Draw, shelter) == 268, "Draw.shelter: std140");
-static_assert(__builtin_offsetof(Draw, shelter_fall) == 272, "Draw.shelter_fall: std140");
-static_assert(__builtin_offsetof(Draw, streak) == 288, "Draw.streak: std140");
-static_assert(__builtin_offsetof(Draw, drift_low) == 304, "Draw.drift_low: std140");
-static_assert(__builtin_offsetof(Draw, drift_size) == 320, "Draw.drift_size: std140");
-static_assert(__builtin_offsetof(Draw, drift_way) == 336, "Draw.drift_way: std140");
-static_assert(__builtin_offsetof(Draw, meadow_field) == 352, "Draw.meadow_field: std140");
-static_assert(__builtin_offsetof(Draw, meadow_heights) == 368, "Draw.meadow_heights: std140");
-static_assert(__builtin_offsetof(Draw, meadow_blade) == 384, "Draw.meadow_blade: std140");
-static_assert(__builtin_offsetof(Draw, meadow_lod) == 400, "Draw.meadow_lod: std140");
-static_assert(__builtin_offsetof(Draw, meadow_fade) == 416, "Draw.meadow_fade: std140");
-static_assert(__builtin_offsetof(Draw, meadow_root) == 432, "Draw.meadow_root: std140");
-static_assert(__builtin_offsetof(Draw, meadow_tip) == 448, "Draw.meadow_tip: std140");
+static_assert(__builtin_offsetof(Draw, apart) == 228, "Draw.apart: std140");
+static_assert(__builtin_offsetof(Draw, pick) == 232, "Draw.pick: std140");
+static_assert(__builtin_offsetof(Draw, vertex_colour) == 236, "Draw.vertex_colour: std140");
+static_assert(__builtin_offsetof(Draw, sway_mode) == 240, "Draw.sway_mode: std140");
+static_assert(__builtin_offsetof(Draw, sway) == 256, "Draw.sway: std140");
+static_assert(__builtin_offsetof(Draw, meadow) == 272, "Draw.meadow: std140");
+static_assert(__builtin_offsetof(Draw, streak_rest) == 276, "Draw.streak_rest: std140");
+static_assert(__builtin_offsetof(Draw, last_places) == 280, "Draw.last_places: std140");
+static_assert(__builtin_offsetof(Draw, shelter) == 284, "Draw.shelter: std140");
+static_assert(__builtin_offsetof(Draw, shelter_fall) == 288, "Draw.shelter_fall: std140");
+static_assert(__builtin_offsetof(Draw, point_pixel) == 292, "Draw.point_pixel: std140");
+static_assert(__builtin_offsetof(Draw, lens_spread) == 296, "Draw.lens_spread: std140");
+static_assert(__builtin_offsetof(Draw, lens_focus) == 300, "Draw.lens_focus: std140");
+static_assert(__builtin_offsetof(Draw, streak) == 304, "Draw.streak: std140");
+static_assert(__builtin_offsetof(Draw, drift_low) == 320, "Draw.drift_low: std140");
+static_assert(__builtin_offsetof(Draw, drift_size) == 336, "Draw.drift_size: std140");
+static_assert(__builtin_offsetof(Draw, drift_way) == 352, "Draw.drift_way: std140");
+static_assert(__builtin_offsetof(Draw, meadow_field) == 368, "Draw.meadow_field: std140");
+static_assert(__builtin_offsetof(Draw, meadow_heights) == 384, "Draw.meadow_heights: std140");
+static_assert(__builtin_offsetof(Draw, meadow_blade) == 400, "Draw.meadow_blade: std140");
+static_assert(__builtin_offsetof(Draw, meadow_lod) == 416, "Draw.meadow_lod: std140");
+static_assert(__builtin_offsetof(Draw, meadow_fade) == 432, "Draw.meadow_fade: std140");
+static_assert(__builtin_offsetof(Draw, meadow_root) == 448, "Draw.meadow_root: std140");
+static_assert(__builtin_offsetof(Draw, meadow_tip) == 464, "Draw.meadow_tip: std140");
 
 struct DrawBlock {
     Draw draw;
@@ -277,11 +289,11 @@ struct DrawBlock {
     Cut cut;
     Wounds wounds;
 };
-static_assert(sizeof(DrawBlock) == 2656, "DrawBlock: std140");
+static_assert(sizeof(DrawBlock) == 2688, "DrawBlock: std140");
 static_assert(__builtin_offsetof(DrawBlock, draw) == 0, "DrawBlock.draw: std140");
-static_assert(__builtin_offsetof(DrawBlock, material) == 464, "DrawBlock.material: std140");
-static_assert(__builtin_offsetof(DrawBlock, cut) == 896, "DrawBlock.cut: std140");
-static_assert(__builtin_offsetof(DrawBlock, wounds) == 1024, "DrawBlock.wounds: std140");
+static_assert(__builtin_offsetof(DrawBlock, material) == 480, "DrawBlock.material: std140");
+static_assert(__builtin_offsetof(DrawBlock, cut) == 928, "DrawBlock.cut: std140");
+static_assert(__builtin_offsetof(DrawBlock, wounds) == 1056, "DrawBlock.wounds: std140");
 
 struct CameraBlock {
     Eye eye;

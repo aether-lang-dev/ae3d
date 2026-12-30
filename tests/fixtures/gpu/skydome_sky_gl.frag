@@ -3,6 +3,7 @@
 
 uniform int kind;
 uniform vec4 env_look;
+uniform vec4 env_second;
 uniform vec3 sky_sun;
 uniform vec3 cloud_sun;
 uniform vec3 cloud_sun_colour;
@@ -213,6 +214,10 @@ vec3 ae3d_shaders_skydome_sky_discs(vec3 dir, int kind, vec3 sky_sun, vec3 cloud
     return add * (1.0 - clamp(overcast, 0.0, 1.0));
 }
 
+vec4 ae3d_shaders_skydome_of_most(vec2 v, float cover) {
+    return vec4(vec3(v.x, v.y, 0.0), cover > 0.5 ? 1.0 : 0.0);
+}
+
 vec2 ae3d_shaders_skydome_velocity(vec4 now, vec4 prev, vec2 nudge) {
     if (now.w <= 0.0 || prev.w <= 0.0) {
         return vec2(0.0);
@@ -226,14 +231,19 @@ in vec3 tex_coords;
 in vec4 clip_now;
 in vec4 clip_prev;
 layout(location = 0) out vec4 out_colour;
-layout(location = 1) out vec2 out_velocity;
+layout(location = 1) out vec4 out_velocity;
 
 void main() {
     vec3 dir = normalize(tex_coords);
     vec3 radiance = vec3(0.0);
     if (kind == 3) {
         vec2 uv = ae3d_shaders_envmap_equirect_uv(dir, env_look.z, env_look.y);
-        radiance = max(textureLod(skybox, uv, env_look.w).rgb * env_look.x, vec3(0.0));
+        vec3 seen = textureLod(skybox, uv, env_look.w).rgb * env_look.x;
+        if (env_second.z > 0.0) {
+            vec2 uv2 = ae3d_shaders_envmap_equirect_uv(dir, env_second.y, env_look.y);
+            seen = seen * (1.0 - env_second.z) + textureLod(cloud_buffer, uv2, env_second.w).rgb * env_second.x * env_second.z;
+        }
+        radiance = max(seen, vec3(0.0));
     } else {
         vec3 behind = ae3d_shaders_skydome_sky_at(dir, skybox, kind, sky_sun, cloud_sun, cloud_sun_colour, turbidity, flat_colour, overcast, overcast_colour);
         vec3 discs = ae3d_shaders_skydome_sky_discs(dir, kind, sky_sun, cloud_sun, cloud_sun_colour, overcast, sun_radius);
@@ -244,5 +254,5 @@ void main() {
         clouds = texture(cloud_buffer, gl_FragCoord.xy / screen_size);
     }
     out_colour = vec4(radiance * (1.0 - clouds.w) + clouds.rgb, 1.0);
-    out_velocity = ae3d_shaders_skydome_velocity(clip_now, clip_prev, vec2(0.0));
+    out_velocity = ae3d_shaders_skydome_of_most(ae3d_shaders_skydome_velocity(clip_now, clip_prev, vec2(0.0)), 1.0);
 }
