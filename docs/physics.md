@@ -519,24 +519,6 @@ not bodies at all but a model each, stepped with the world.
   downshift's blip is heard on load and as long at any step rate the car
   holds at (#1560). `save` and `restore` take the car's whole
   state as floats, for rewinds and replays.
-- **Ignition cut and speed limiter** (#2191): `vehicle.set_ignition_cut(v,
-  share)` makes a share of the engine's firings miss, 0 (none, the default)
-  to 1 (all), and leaves the throttle where the pedal has it. It is for a
-  law of the game's own: a launch's revs, a flat shift, an engine that
-  misses. `vehicle.set_speed_limiter(v, m_s)` holds a road speed by the
-  same cut, as a pit lane's limiter does with the foot flat; 0 is none. It
-  cuts nothing `LIMITER_BAND` (0.5 m/s) under its speed, everything at it
-  and in proportion between, so a car comes up to it and not past it. It
-  cuts and never brakes: faster than its speed, or downhill, a car is
-  slowed by its drag and its engine alone. `vehicle.engine_cut(v)` is the
-  share that misses now, the greater of the two. With `engine_throttle`
-  open it tells a cut from a lifted foot. A cut engine is braked by its
-  friction (`drive.friction`, `drive.friction_rpm`); `drive.pumping` is the
-  share of that which a shut throttle makes and an open one spares. No
-  source was found for that share, so it is 0: the same friction either
-  way, until a car's spec says otherwise. The cut is in the saved state
-  (`save`, `restore`: `STATE_FLOATS` is 88, it was 85), and a car that never
-  asks for one runs the same to the bit. `tests/test_ignition_cut` holds it.
 - **The tyre in the ride** (`set_tyre_ride(spec, corner, stiffness,
   damping, unsprung)`, #1301): the tyre's vertical stiffness and damping,
   and the corner's unsprung mass (the wheel, upright, brake and half the
@@ -1455,8 +1437,7 @@ A foot, a get-up and a meter all ask what a point stands on. The static world an
   and height field storage alive. Passing `false` releases the snapshot,
   as does freeing the physics world.
 - `ledge_ahead(controller, way, reach, high, deep, least)`: what stands in a character's way that is too high to step onto and no higher than `high`. A `Ledge` has the near edge, the level way over it (square to its side, however it is come at), its height over the ground before it, its depth and far edge where it ends within `deep`, the ground a capsule's radius past that, and the object it is of. The world is read a column every `least` metres along the one line, so a top at least that deep is met wherever it stands, and each edge is then halved to 1 mm. What hangs over the head, or lower but too high to go over, is passed under. `room` is the air over the top, a box the body's width that reaches a capsule's radius before and past it, up to the character's height; `left` and `right` are how far the top goes on to each side, up to `deep` or the body's own half width (#2019). A drop before it, a top too steep to stand on or a ceiling in the way is no ledge; what moves is not seen. Two casts a column on open ground: 80 for 4 m at 0.1 m, so look when asked to, not every step. Which take goes over it is [the animator's to choose](motion/animator.md#which-take-for-the-ledge-ahead).
-- `ground_below_near(p, at, ..., near)`: the same as `ground_below`, with the static shapes about the point gathered once (`static_near_gather`), a ray where no shape's bounds come not cast, and the others cast on the shapes gathered, not down the world's trees: the same answer to the bit. A mesh or a height field is not asked for what it cannot answer (whether the point is inside it, or, with no triangle there facing down, what is over it).
-- `static_near_about(p, near, lower, upper, spare)` (#2136): `static_near_gather` for a box that goes little way between asks (a figure's), gathered `spare` metres wider and kept while the box lies in it and nothing static has been made, moved or taken away (`static_version`). What moves (a lift, a crate) is not static ground and changes nothing. `near.rays` and `near.casts` count what the reads given it cast: rays through the world, and rays on one gathered shape. `ikrig.feet_ground_cost` gives a figure's.
+- `ground_below_near(p, at, ..., near)`: the same as `ground_below`, with the static shapes about the point gathered once (`static_near_gather`), a ray where no shape's bounds come not cast: a walker's feet read about 53 points a frame, and 70% of the rays were not cast.
 - `ground_below_from(p, at, from, ..., near)` (#1083): for a point that came from height `from` (the ground its foot stood on last). A point inside a solid hanging over a gap, come from the solid's underside's height or over it, was pressed in from over it and stands on the solid however deep it is; come from under that height, it is read as `ground_below_near` reads it (nearer the underside, from under it; nearer the top, through its side). Read so whatever it came from, a toe pressed more than halfway into the plaza ramp's 0.1 m slab took the floor under the ramp for its ground and stood 37 to 51 mm inside the ramp.
 - `static_depth(p, point, reach)`: how far a point is inside a solid, the shortest way out.
 

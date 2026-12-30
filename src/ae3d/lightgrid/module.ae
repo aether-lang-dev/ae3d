@@ -46,6 +46,8 @@
 
 import std.list
 import ae3d.core
+import ae3d.jobs
+import aephysics.native
 import ae3d.lampbudget
 import ae3d.lampbudget (LampBudget)
 
@@ -112,12 +114,29 @@ struct LightGrid {
     depths: ptr                  // float[slices + 1]
     edges_x: float[]             // float[(columns + 1) * (slices + 1)]
     edges_y: float[]             // float[(rows + 1) * (slices + 1)]
-    // Every (cell, light) a build finds, in the order found: counted as they
-    // are found, listed from here once the offsets are known.
-    pairs: ptr                   // int[pair_capacity * 2]
-    pair_capacity: int
-    pair_total: int
+    // The lights' spheres in the camera's own space, and the slices each may
+    // reach; whether it reached a cell of any.
+    spheres: ptr                 // Sphere[sphere_room]
+    sphere_room: int
+    // Every (cell, light) a build finds, a slice's in the order found: counted
+    // as they are found, listed from here once the offsets are known.
+    pairs: ptr                   // SlicePairs[slices]
     rays: *LampBudget            // which lamps have the rays, under a limit
+}
+
+struct Sphere {
+    centre: Vec3
+    radius: float
+    from: int                    // its first slice, and its last, below it for none
+    to: int
+    reached: int                 // set by any slice's thread
+}
+
+struct SlicePairs {
+    pairs: ptr                   // int[room * 2]
+    room: int
+    count: int
+    first: int                   // where the slice's first cell's list starts
 }
 
 grid_new() -> *LightGrid {
@@ -134,8 +153,7 @@ grid_new() -> *LightGrid {
     g.depths = calloc(g.slices + 1, 8)
     g.edges_x = (calloc((g.columns + 1) * (g.slices + 1), 8) as float[])[0..(g.columns + 1) * (g.slices + 1)]
     g.edges_y = (calloc((g.rows + 1) * (g.slices + 1), 8) as float[])[0..(g.rows + 1) * (g.slices + 1)]
-    g.pair_capacity = 4096
-    g.pairs = calloc(g.pair_capacity * 2, 4)
+    g.pairs = calloc(g.slices, sizeof(SlicePairs))
     g.rays = lampbudget.budget_new()
     return g
 }
@@ -156,7 +174,13 @@ grid_free(g: *LightGrid) {
     free(g.depths)
     free(g.edges_x)
     free(g.edges_y)
+    z = 0
+    while z < g.slices {
+        free(slice_pairs(g, z).pairs)
+        z = z + 1
+    }
     free(g.pairs)
+    free(g.spheres)
     free(g as ptr)
 }
 
@@ -272,18 +296,21 @@ build_with_ray_limit(g: *LightGrid, lights: ptr, key: *Light, cam: *Camera, limi
     while i < n {
         l = list.get_raw(g.placed, i) as *Light
         write_light(g, i, l)
-        before = g.pair_total
-        visit(g, i, l.position, reach(l, g.far * 2.0))
-        if bounded {
+        sphere_put(g, i, l.position, reach(l, g.far * 2.0))
+        i = i + 1
+    }
+    visit_all(g)
+    if bounded {
+        i = 0
+        while i < n {
+            l = list.get_raw(g.placed, i) as *Light
             data[i * LIGHT_FLOATS + 19] = 1.0 as f32
-            if !l.shadowless && g.pair_total > before {
+            if !l.shadowless && sphere_at(g, i).reached != 0 {
                 worth = lampbudget.given(l, cam.position)
                 if worth > 0.0 { lampbudget.offer(g.rays, l, worth) }
             }
+            i = i + 1
         }
-        i = i + 1
-    }
-    if bounded {
         lampbudget.settle(g.rays, limit)
         // The budget's are the placed lamps in the same order, fewer.
         k = 0
@@ -315,9 +342,10 @@ build_records(g: *LightGrid, records: ptr, spheres: ptr, n: int, cam: *Camera) {
     while i < n {
         at_row_at = i * 4
         at_row = at[at_row_at..at_row_at + 4]
-        visit(g, i, core.vec3(at_row[0], at_row[1], at_row[2]), at_row[3])
+        sphere_put(g, i, core.vec3(at_row[0], at_row[1], at_row[2]), at_row[3])
         i = i + 1
     }
+    visit_all(g)
     finish(g)
 }
 
@@ -347,35 +375,54 @@ prepare(g: *LightGrid, cam: *Camera) {
         counts[i] = 0
         i = i + 1
     }
-    g.pair_total = 0
 }
 
 // The offsets from the counts, then the lists from the pairs, each cell's
-// in the order its entries were visited.
+// in the order its entries were visited: a slice's cells follow one another,
+// so any thread lists a slice (#2171).
 finish(g: *LightGrid) {
-    cells = cell_count(g)
-    counts = (g.counts as int[])[0..cells]
-    grow_words(g, cells * 2 + g.pair_total)
-    g.word_total = cells * 2 + g.pair_total
-    words = (g.words as f32[])[0..g.word_capacity]
-    at = cells * 2
-    i = 0
-    while i < counts.len {
-        words[i * 2] = at as f32
-        words[i * 2 + 1] = 0.0 as f32
-        at = at + counts[i]
-        i = i + 1
+    at = cell_count(g) * 2
+    z = 0
+    while z < g.slices {
+        slice_pairs(g, z).first = at
+        at = at + slice_pairs(g, z).count
+        z = z + 1
     }
-    pairs = (g.pairs as int[])[0..g.pair_capacity * 2]
-    k = 0
-    while k < g.pair_total {
-        cell = pairs[k * 2]
-        words_row_at = cell * 2
-        words_row = words[words_row_at..words_row_at + 2]
-        slot = (words_row[0] as int) + (words_row[1] as int)
-        words[slot] = pairs[k * 2 + 1] as f32
-        words_row[1] = ((words_row[1] as int) + 1) as f32
-        k = k + 1
+    grow_words(g, at)
+    g.word_total = at
+    jobs.parallel_for(slices_listed, g.slices, slices_each(g), g as ptr)
+}
+
+fn slices_listed(start: int, end: int, _worker: int, context: ptr) {
+    g = context as *LightGrid
+    counts = (g.counts as int[])[0..cell_count(g)]
+    words = (g.words as f32[])[0..g.word_capacity]
+    in_slice = g.columns * g.rows
+    z = start
+    while z < end {
+        s = slice_pairs(g, z)
+        at = s.first
+        i = z * in_slice
+        while i < (z + 1) * in_slice {
+            words[i * 2] = at as f32
+            words[i * 2 + 1] = 0.0 as f32
+            at = at + counts[i]
+            i = i + 1
+        }
+        if s.count > 0 {
+            pairs = (s.pairs as int[])[0..s.count * 2]
+            k = 0
+            while k < s.count {
+                cell = pairs[k * 2]
+                words_row_at = cell * 2
+                words_row = words[words_row_at..words_row_at + 2]
+                slot = (words_row[0] as int) + (words_row[1] as int)
+                words[slot] = pairs[k * 2 + 1] as f32
+                words_row[1] = ((words_row[1] as int) + 1) as f32
+                k = k + 1
+            }
+        }
+        z = z + 1
     }
 }
 
@@ -461,15 +508,22 @@ pack(into: ptr, l: *Light, unbounded: float) {
     if l.shadowless { out[19] = 1.0 as f32 }
 }
 
-// Every cell entry `index`'s sphere reaches, counted and remembered as a pair. The
-// test is the distance from the light's view-space centre to the cell's
-// view-space box against its reach, taken axis by axis: a slice the sphere
-// misses in depth is passed over whole, a row it misses in y too, so only
-// the cells near the sphere are tested at all. The box bounds the cell --
-// a slice of a frustum -- so the test is conservative by the box's corners
-// and exact everywhere else.
-visit(g: *LightGrid, index: int, centre: Vec3, r: float) {
+fn sphere_at(g: *LightGrid, i: int) -> *Sphere { return (g.spheres + i * sizeof(Sphere)) as *Sphere }
+fn slice_pairs(g: *LightGrid, z: int) -> *SlicePairs { return (g.pairs + z * sizeof(SlicePairs)) as *SlicePairs }
+
+// Entry `index`'s sphere, for visit_all.
+sphere_put(g: *LightGrid, index: int, centre: Vec3, r: float) {
+    if index >= g.sphere_room {
+        g.sphere_room = g.sphere_room * 2 + 64
+        g.spheres = realloc(g.spheres, (g.sphere_room * sizeof(Sphere)) as long)
+    }
+    s = sphere_at(g, index)
     c = core.mat4_transform_point(g.view, centre)
+    s.centre = c
+    s.radius = r
+    s.reached = 0
+    s.from = 0
+    s.to = 0 - 1
     // View space looks down -z: the light's depth is -c.z.
     d = 0.0 - c.z
     nearest = d - r
@@ -477,55 +531,91 @@ visit(g: *LightGrid, index: int, centre: Vec3, r: float) {
     if farthest < g.near || nearest > g.far { return }
     if nearest < g.near { nearest = g.near }
     if farthest > g.far { farthest = g.far }
-    z0 = slice_of(g, nearest)
-    z1 = slice_of(g, farthest)
-    depths = (g.depths as float[])[0..g.slices + 1]
-    ex = g.edges_x
-    ey = g.edges_y
-    counts = (g.counts as int[])[0..cell_count(g)]
-    stride = g.slices + 1
-    r2 = r * r
-    z = z0
-    while z <= z1 {
-        dz = gap(c.z, 0.0 - depths[z + 1], 0.0 - depths[z])
-        left = r2 - dz * dz
-        if left >= 0.0 {
-            y = 0
-            while y < g.rows {
-                lo_y = min_of(ey[y * stride + z], ey[y * stride + z + 1])
-                hi_y = max_of(ey[(y + 1) * stride + z], ey[(y + 1) * stride + z + 1])
-                dy = gap(c.y, lo_y, hi_y)
-                row_left = left - dy * dy
-                if row_left >= 0.0 {
-                    x = 0
-                    while x < g.columns {
-                        lo_x = min_of(ex[x * stride + z], ex[x * stride + z + 1])
-                        hi_x = max_of(ex[(x + 1) * stride + z], ex[(x + 1) * stride + z + 1])
-                        dx = gap(c.x, lo_x, hi_x)
-                        if dx * dx <= row_left {
-                            cell = (z * g.rows + y) * g.columns + x
-                            counts[cell] = counts[cell] + 1
-                            add_pair(g, cell, index)
-                        }
-                        x = x + 1
-                    }
-                }
-                y = y + 1
-            }
+    s.from = slice_of(g, nearest)
+    s.to = slice_of(g, farthest)
+}
+
+// Every cell the entries' spheres reach, counted and remembered as a pair:
+// slice by slice over the job pool, in each the entries in their order, so a
+// cell's list is the same however many threads there are (#2171).
+visit_all(g: *LightGrid) { jobs.parallel_for(slices_visited, g.slices, slices_each(g), g as ptr) }
+
+// The slices a thread takes at a time: all of them for a few lamps, not worth
+// waking another for.
+fn slices_each(g: *LightGrid) -> int {
+    if g.light_total < 8 { return g.slices }
+    return 1
+}
+
+fn slices_visited(start: int, end: int, _worker: int, context: ptr) {
+    g = context as *LightGrid
+    z = start
+    while z < end {
+        slice_pairs(g, z).count = 0
+        i = 0
+        while i < g.light_total {
+            s = sphere_at(g, i)
+            if z >= s.from && z <= s.to { visit(g, i, z) }
+            i = i + 1
         }
         z = z + 1
     }
 }
 
-add_pair(g: *LightGrid, cell: int, index: int) {
-    if g.pair_total >= g.pair_capacity {
-        g.pair_capacity = g.pair_capacity * 2
-        g.pairs = realloc(g.pairs, (g.pair_capacity * 2 * 4) as long)
+// Entry `index` in slice `z`. The test is the distance from the light's
+// view-space centre to the cell's view-space box against its reach, taken axis
+// by axis: a slice the sphere misses in depth is passed over whole, a row it
+// misses in y too, so only the cells near the sphere are tested at all. The box
+// bounds the cell -- a slice of a frustum -- so the test is conservative by the
+// box's corners and exact everywhere else.
+visit(g: *LightGrid, index: int, z: int) {
+    s = sphere_at(g, index)
+    c = s.centre
+    r2 = s.radius * s.radius
+    depths = (g.depths as float[])[0..g.slices + 1]
+    ex = g.edges_x
+    ey = g.edges_y
+    counts = (g.counts as int[])[0..cell_count(g)]
+    stride = g.slices + 1
+    dz = gap(c.z, 0.0 - depths[z + 1], 0.0 - depths[z])
+    left = r2 - dz * dz
+    if left < 0.0 { return }
+    mine = slice_pairs(g, z)
+    before = mine.count
+    y = 0
+    while y < g.rows {
+        lo_y = min_of(ey[y * stride + z], ey[y * stride + z + 1])
+        hi_y = max_of(ey[(y + 1) * stride + z], ey[(y + 1) * stride + z + 1])
+        dy = gap(c.y, lo_y, hi_y)
+        row_left = left - dy * dy
+        if row_left >= 0.0 {
+            x = 0
+            while x < g.columns {
+                lo_x = min_of(ex[x * stride + z], ex[x * stride + z + 1])
+                hi_x = max_of(ex[(x + 1) * stride + z], ex[(x + 1) * stride + z + 1])
+                dx = gap(c.x, lo_x, hi_x)
+                if dx * dx <= row_left {
+                    cell = (z * g.rows + y) * g.columns + x
+                    counts[cell] = counts[cell] + 1
+                    add_pair(mine, cell, index)
+                }
+                x = x + 1
+            }
+        }
+        y = y + 1
     }
-    pairs = (g.pairs as int[])[0..g.pair_capacity * 2]
-    pairs[g.pair_total * 2] = cell
-    pairs[g.pair_total * 2 + 1] = index
-    g.pair_total = g.pair_total + 1
+    if mine.count > before { native.atomic_store((&s.reached) as ptr, 1) }
+}
+
+add_pair(s: *SlicePairs, cell: int, index: int) {
+    if s.count >= s.room {
+        s.room = s.room * 2 + 256
+        s.pairs = realloc(s.pairs, (s.room * 2 * 4) as long)
+    }
+    pairs = (s.pairs as int[])[0..s.room * 2]
+    pairs[s.count * 2] = cell
+    pairs[s.count * 2 + 1] = index
+    s.count = s.count + 1
 }
 
 min_of(a: float, b: float) -> float {

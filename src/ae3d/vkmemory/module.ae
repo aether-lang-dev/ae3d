@@ -1,0 +1,551 @@
+// ae3d.vkmemory -- the device's memory: asked of the driver in blocks, and
+// each buffer's and image's piece laid inside one (#2198).
+//
+// A driver's vkAllocateMemory is slow and so is its free (0.18 to 0.34 ms a
+// call where it was measured, NVIDIA on Windows), and a device allows only so
+// many allocations at once (maxMemoryAllocationCount, 4096 on many). With one
+// for each buffer, meshes that came into view in the middle of a run cost
+// their frame 25 ms. So the driver is asked for BLOCK_DEVICE bytes, or
+// BLOCK_HOST of the kinds the processor writes, and the next few hundred
+// buffers are a search in a list (ae3d.ranges).
+//
+// What may lie together:
+//
+//   - one kind of memory (a memory type) a block;
+//   - buffers and images never in one block. Between a linear thing and one
+//     laid out as the device likes there has to be a page of
+//     bufferImageGranularity (the specification, "Buffer-Image Granularity"),
+//     and every buffer here is the first and every image the second;
+//   - on a device that traces rays every block of buffers is one a device
+//     address can be had in (VkMemoryAllocateFlagsInfo), so those whose
+//     address is asked for and those whose is not share blocks. The Vulkan
+//     Memory Allocator library does the same.
+//
+// An allocation of its own is for what the driver asks it for
+// (VkMemoryDedicatedRequirements, the frame's targets on many), for what is
+// over half a block, and for an image whose memory is named to another
+// library (`alone`). When three quarters of the allocations the device allows
+// are held only what must have its own is given it.
+//
+// A block that can be mapped is mapped whole the first time something in it is,
+// once, for as long as it lives: memory may not be mapped twice. Memory that
+// is not coherent is given out in whole nonCoherentAtomSize steps, so a range
+// flushed for one piece is never another's (every kind the engine writes
+// through is coherent, and is flushed by no one).
+//
+// Whose turn it is to go is the caller's: a piece is given back when no frame
+// in flight reads it (vkhost.buffer_retire), and the next one laid there may
+// be written at once. A block that has been empty for EMPTY_NS goes back to
+// the driver, one a frame (tend), or at once when the memory is full (trim).
+//
+// A piece is laid over what was there before it and is never zeroed, which
+// the specification never promised of fresh memory either. AE3D_MEMORY_FILL=1
+// writes 0xCD over each piece the processor can reach as it is laid, to find
+// what reads before it writes: on a software device, that is everything.
+//
+// Any thread may lay and free: there is one lock.
+
+import contrib.vulkan.vk
+import ae3d.vkdevice
+import ae3d.profiler
+import ae3d.ranges
+import ae3d.ranges (Range, Space)
+import std.list
+import std.mem
+import std.os
+import std.sync
+
+exports (
+    for_buffer, for_image, release, mapped, device_memory, offset, tend, trim, stop,
+    asked, held, held_bytes, used_bytes, pieces, placed, spent_ns, limit, set_patience, patience, block_bytes,
+    BLOCK_DEVICE, BLOCK_HOST, EMPTY_NS
+)
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern memset(p: ptr, value: int, n: long) -> ptr
+extern getenv(name: string) -> string
+
+// A block's bytes, in the device's own memory and in the system's; an eighth
+// of its heap where the heap is a gigabyte or less (the window the processor
+// has on a card's memory is 256 MB on many), as the Vulkan Memory Allocator
+// library sizes its own.
+const BLOCK_DEVICE = 67108864
+const BLOCK_HOST = 33554432
+const SMALL_HEAP = 1073741824
+// A block that would not be had is asked for at half the size, so many times.
+const HALVES = 3
+// Nothing begins on less: a mapped pointer is as aligned as vkMapMemory's own
+// has to be (minMemoryMapAlignment is 64 at least).
+const STEP = 64
+// How long a block is kept empty: ten seconds, a scene's change and back.
+const EMPTY_NS = 10000000000
+
+const FILL = 205                   // 0xCD
+
+struct Block {
+    memory: ptr                    // VkDeviceMemory; null once the device has gone
+    kind: int                      // its memory type
+    visible: bool                  // the processor can reach it
+    pictures: bool                 // images lie in it, else buffers
+    addressed: bool                // a device address can be had of what is in it
+    size: long
+    at: ptr                        // where it is mapped, or null
+    space: ptr                     // *Space, or null for what has it alone
+    count: int                     // pieces in it
+    since: long                    // when it was last left empty
+}
+
+// What the engine holds as a buffer's or an image's `memory`.
+struct Piece {
+    block: ptr                     // *Block
+    range: ptr                     // *Range, or null for what has its block alone
+    at: long
+    size: long
+}
+
+// What a buffer or an image asks of its memory.
+struct Needs {
+    size: long
+    step: long
+    kinds: int                     // a bit for each memory type it may be in
+    prefers: bool                  // the driver would rather it had its own
+    must: bool                     // and has to
+}
+
+var g_lock: ptr = null
+var g_blocks: ptr = null           // list of *Block, those shared
+var g_alone: ptr = null            // and those with one piece
+var g_properties: ptr = null       // VkPhysicalDeviceMemoryProperties, the device's
+var g_atom: long = 1               // nonCoherentAtomSize
+var g_most = 4096                  // maxMemoryAllocationCount
+var g_asks2 = false                // vkGet*MemoryRequirements2 may be called
+var g_fill = false
+
+var g_asked = 0
+var g_held = 0
+var g_held_bytes: long = 0
+var g_used_bytes: long = 0
+var g_pieces = 0
+var g_placed = 0
+var g_spent: long = 0
+var g_patience: long = EMPTY_NS
+
+// How many times the driver has been asked for memory, for as long as the
+// program runs, and how many of those it holds now, with their bytes.
+asked() -> int { return g_asked }
+held() -> int { return g_held }
+held_bytes() -> long { return g_held_bytes }
+// The bytes of them buffers and images have, how many have one, and how many
+// ever had.
+used_bytes() -> long { return g_used_bytes }
+pieces() -> int { return g_pieces }
+placed() -> int { return g_placed }
+// The nanoseconds all of that has taken, a piece's search and its block.
+spent_ns() -> long { return g_spent }
+// The most the device allows to be held at once.
+limit() -> int { return g_most }
+// How long a block is kept empty, in nanoseconds: a test's to shorten.
+set_patience(ns: long) { g_patience = ns }
+patience() -> long { return g_patience }
+
+// Once a device: its kinds of memory and its limits. The lock is held.
+fn started() {
+    if g_properties != null { return }
+    g_properties = calloc(1, sizeof(VkPhysicalDeviceMemoryProperties))
+    vk.vkGetPhysicalDeviceMemoryProperties(vkdevice.physical(), g_properties)
+    props = calloc(1, sizeof(VkPhysicalDeviceProperties)) as *VkPhysicalDeviceProperties
+    vk.vkGetPhysicalDeviceProperties(vkdevice.physical(), props as ptr)
+    g_asks2 = (props.apiVersion) as int >= ((1 << 22) | (1 << 12))
+    g_atom = (props.limits.nonCoherentAtomSize) as long
+    if g_atom < 1 { g_atom = 1 as long }
+    most = (props.limits.maxMemoryAllocationCount) as long
+    // Some say 2^32 - 1, none at all.
+    if most <= 0 || most > 1000000 { most = 1000000 as long }
+    g_most = most as int
+    free(props as ptr)
+    if g_blocks == null { g_blocks = list.new() }
+    if g_alone == null { g_alone = list.new() }
+    g_fill = getenv("AE3D_MEMORY_FILL") != null
+}
+
+fn locked() {
+    // Made by the first piece, before any other thread has a device to use.
+    if g_lock == null { g_lock = sync.mutex_new() }
+    sync.mutex_lock(g_lock)
+}
+
+fn unlocked() { sync.mutex_unlock(g_lock) }
+
+// Memory type `k`'s flags, -1 past the last, and the size of its heap.
+fn kind_flags(k: int) -> int {
+    if k >= ((g_properties as *VkPhysicalDeviceMemoryProperties).memoryTypeCount) as int { return 0 - 1 }
+    return ((g_properties + 4 + k * sizeof(VkMemoryType)) as *VkMemoryType).propertyFlags as int
+}
+
+fn heap_bytes(k: int) -> long {
+    heap = ((g_properties + 4 + k * sizeof(VkMemoryType)) as *VkMemoryType).heapIndex as int
+    // The heaps are from 264, a size and flags in 16 bytes each.
+    return mem.get_long(g_properties, 264 + heap * 16)
+}
+
+// A block's size of memory type `kind`.
+block_bytes(kind: int) -> long {
+    heap = heap_bytes(kind)
+    if heap <= (SMALL_HEAP as long) { return heap / 8 / (STEP as long) * (STEP as long) }
+    if (kind_flags(kind) & vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0 { return BLOCK_HOST as long }
+    return BLOCK_DEVICE as long
+}
+
+fn needs_of(buffer: ptr, image: ptr) -> Needs {
+    out = Needs { size: 0 as long, step: 1 as long, kinds: 0, prefers: false, must: false }
+    d = vkdevice.device()
+    if g_asks2 {
+        info = calloc(1, 24)       // a type, a chain and the one handle, for either
+        own = calloc(1, sizeof(VkMemoryDedicatedRequirements)) as *VkMemoryDedicatedRequirements
+        own.sType = vk.STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS
+        told = calloc(1, sizeof(VkMemoryRequirements2)) as *VkMemoryRequirements2
+        told.sType = vk.STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2
+        told.pNext = own as ptr
+        if buffer != null {
+            b = info as *VkBufferMemoryRequirementsInfo2
+            b.sType = vk.STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2
+            b.buffer = buffer
+            vk.vkGetBufferMemoryRequirements2(d, info, told as ptr)
+        } else {
+            i = info as *VkImageMemoryRequirementsInfo2
+            i.sType = vk.STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2
+            i.image = image
+            vk.vkGetImageMemoryRequirements2(d, info, told as ptr)
+        }
+        out.size = told.memoryRequirements.size as long
+        out.step = told.memoryRequirements.alignment as long
+        out.kinds = told.memoryRequirements.memoryTypeBits as int
+        out.prefers = (own.prefersDedicatedAllocation) as int != 0
+        out.must = (own.requiresDedicatedAllocation) as int != 0
+        free(told as ptr)
+        free(own as ptr)
+        free(info)
+    } else {
+        needs = calloc(1, sizeof(VkMemoryRequirements)) as *VkMemoryRequirements
+        if buffer != null { vk.vkGetBufferMemoryRequirements(d, buffer, needs as ptr) } else { vk.vkGetImageMemoryRequirements(d, image, needs as ptr) }
+        out.size = needs.size as long
+        out.step = needs.alignment as long
+        out.kinds = needs.memoryTypeBits as int
+        free(needs as ptr)
+    }
+    return out
+}
+
+// The driver asked for `size` bytes of memory type `kind`, for `buffer` or
+// `image` alone where one is named; null when it has none.
+fn ask(kind: int, size: long, pictures: bool, addressed: bool, buffer: ptr, image: ptr) -> *Block {
+    info = calloc(1, sizeof(VkMemoryAllocateInfo)) as *VkMemoryAllocateInfo
+    info.sType = vk.STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO
+    info.allocationSize = size
+    info.memoryTypeIndex = kind
+    flags = calloc(1, sizeof(VkMemoryAllocateFlagsInfo)) as *VkMemoryAllocateFlagsInfo
+    if addressed {
+        flags.sType = vk.STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO
+        flags.flags = vk.MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT
+        info.pNext = flags as ptr
+    }
+    only = calloc(1, sizeof(VkMemoryDedicatedAllocateInfo)) as *VkMemoryDedicatedAllocateInfo
+    if g_asks2 && (buffer != null || image != null) {
+        only.sType = vk.STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO
+        only.buffer = buffer
+        only.image = image
+        only.pNext = info.pNext
+        info.pNext = only as ptr
+    }
+    cell = calloc(1, 8)
+    began = profiler.now()
+    r = vk.vkAllocateMemory(vkdevice.device(), info as ptr, null, cell)
+    vkdevice.rare_add(vkdevice.MADE_MEMORY, began)
+    g_asked = g_asked + 1
+    memory = (cell as ptr[])[0..1][0]
+    free(cell)
+    free(only as ptr)
+    free(flags as ptr)
+    free(info as ptr)
+    if r != vk.SUCCESS { return null }
+    b = calloc(1, sizeof(Block)) as *Block
+    b.memory = memory
+    b.kind = kind
+    b.visible = (kind_flags(kind) & vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0
+    b.pictures = pictures
+    b.addressed = addressed
+    b.size = size
+    g_held = g_held + 1
+    g_held_bytes = g_held_bytes + size
+    return b
+}
+
+// A block's memory back to the driver, which unmaps it.
+fn given_back(b: *Block) {
+    vk.vkFreeMemory(vkdevice.device(), b.memory, null)
+    b.memory = null
+    g_held = g_held - 1
+    g_held_bytes = g_held_bytes - b.size
+}
+
+fn block_free(b: *Block) {
+    ranges.space_free(b.space as *Space)
+    free(b as ptr)
+}
+
+fn piece_of(b: @keep *Block, range: @keep ptr, at: long, size: long) -> *Piece {
+    p = calloc(1, sizeof(Piece)) as *Piece
+    p.block = b as ptr
+    p.range = range
+    p.at = at
+    p.size = size
+    b.count = b.count + 1
+    g_pieces = g_pieces + 1
+    g_placed = g_placed + 1
+    g_used_bytes = g_used_bytes + size
+    return p
+}
+
+// A piece of a shared block, or null when it has no room.
+fn laid(b: *Block, size: long, step: long) -> *Piece {
+    r = ranges.take(b.space as *Space, size, step)
+    if r == null { return null }
+    return piece_of(b, r as ptr, r.at, r.size)
+}
+
+// A piece with a block to itself.
+fn alone_in(kind: int, size: long, addressed: bool, buffer: ptr, image: ptr) -> *Piece {
+    b = ask(kind, size, image != null, addressed, buffer, image)
+    if b == null { return null }
+    list.add_raw(g_alone, b as ptr)
+    return piece_of(b, null, 0 as long, size)
+}
+
+// A piece in memory type `kind`: alone where it is to be, else in the oldest
+// block with room, so the newest empty first, else in a new block. Null when
+// the driver has no more of it.
+fn in_kind(kind: int, needs: Needs, alone: bool, addressed: bool, buffer: ptr, image: ptr) -> *Piece {
+    whole = block_bytes(kind)
+    // With three quarters of what the device allows held, each more on its
+    // own would soon leave none.
+    rather = (needs.prefers || needs.size > whole / 2) && (g_held as long) * 4 < (g_most as long) * 3
+    if alone || needs.must || rather || needs.size > whole {
+        p = alone_in(kind, needs.size, addressed, buffer, image)
+        if p != null || alone || needs.must || needs.size > whole { return p }
+    }
+    step = needs.step
+    if step < (STEP as long) { step = STEP as long }
+    size = needs.size
+    flags = kind_flags(kind)
+    if (flags & vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0 && (flags & vk.MEMORY_PROPERTY_HOST_COHERENT_BIT) == 0 {
+        // Both are powers of two, so the greater is a multiple of the other.
+        if step < g_atom { step = g_atom }
+        size = (size + g_atom - 1) / g_atom * g_atom
+    }
+    pictures = image != null
+    k = 0
+    while k < list.size(g_blocks) {
+        b = list.get_raw(g_blocks, k) as *Block
+        if b.kind == kind && b.pictures == pictures && b.addressed == addressed {
+            p = laid(b, size, step)
+            if p != null { return p }
+        }
+        k = k + 1
+    }
+    halved = 0
+    while halved <= HALVES && whole >= size {
+        made = ask(kind, whole, pictures, addressed, null, null)
+        if made != null {
+            made.space = ranges.space_new(whole) as ptr
+            list.add_raw(g_blocks, made as ptr)
+            return laid(made, size, step)
+        }
+        whole = whole / 2 / (STEP as long) * (STEP as long)
+        halved = halved + 1
+    }
+    return alone_in(kind, needs.size, addressed, buffer, image)
+}
+
+// A piece in the first memory type with all of `wanted` that has room for it.
+fn placed_in(wanted: int, alone: bool, addressed: bool, buffer: ptr, image: ptr) -> *Piece {
+    needs = needs_of(buffer, image)
+    k = 0
+    while kind_flags(k) >= 0 {
+        if (needs.kinds & (1 << k)) != 0 && (kind_flags(k) & wanted) == wanted {
+            p = in_kind(k, needs, alone, addressed, buffer, image)
+            if p != null { return p }
+        }
+        k = k + 1
+    }
+    return null
+}
+
+fn placed_for(wanted: int, alone: bool, addressed: bool, buffer: ptr, image: ptr) -> ptr {
+    began = os.now_monotonic_ns()
+    locked()
+    started()
+    p = placed_in(wanted, alone, addressed, buffer, image)
+    if p != null {
+        b = p.block as *Block
+        bound = 0
+        if buffer != null {
+            bound = vk.vkBindBufferMemory(vkdevice.device(), buffer, b.memory, p.at)
+        } else {
+            bound = vk.vkBindImageMemory(vkdevice.device(), image, b.memory, p.at)
+        }
+        if bound != vk.SUCCESS {
+            released(p)
+            p = null
+        } else if g_fill && b.visible && map_block(b) {
+            memset(b.at + p.at, FILL, p.size)
+        }
+    }
+    g_spent = g_spent + os.now_monotonic_ns() - began
+    unlocked()
+    return p as ptr
+}
+
+// Memory with all of `wanted` for `buffer`, which is bound to it; null when
+// there is none. `addressed` for one a shader or the rays' builder reaches by
+// its device address.
+for_buffer(buffer: ptr, wanted: int, addressed: bool) -> ptr {
+    return placed_for(wanted, false, addressed || vkdevice.ray_query(), buffer, null)
+}
+
+// The same for `image`, `alone` for one whose memory is told to another
+// library, which takes it to begin at the memory's start.
+for_image(image: ptr, wanted: int, alone: bool) -> ptr {
+    return placed_for(wanted, alone, false, null, image)
+}
+
+fn removed(from: ptr, b: *Block) {
+    k = 0
+    while k < list.size(from) {
+        if list.get_raw(from, k) == b as ptr {
+            list.remove(from, k)
+            return
+        }
+        k = k + 1
+    }
+}
+
+fn released(p: *Piece) {
+    b = p.block as *Block
+    g_pieces = g_pieces - 1
+    g_used_bytes = g_used_bytes - p.size
+    b.count = b.count - 1
+    if b.memory == null {
+        // The device went before it (stop).
+        if b.count == 0 { block_free(b) }
+    } else if p.range == null {
+        removed(g_alone, b)
+        given_back(b)
+        block_free(b)
+    } else {
+        ranges.give(b.space as *Space, p.range as *Range)
+        if b.count == 0 { b.since = os.now_monotonic_ns() }
+    }
+    free(p as ptr)
+}
+
+// A piece given back, its buffer or image destroyed first. Nothing for null.
+release(memory: ptr) {
+    if memory == null { return }
+    locked()
+    released(memory as *Piece)
+    unlocked()
+}
+
+fn map_block(b: *Block) -> bool {
+    if b.at != null { return true }
+    if !b.visible || b.memory == null { return false }
+    cell = calloc(1, 8)
+    if vk.vkMapMemory(vkdevice.device(), b.memory, 0, vk.WHOLE_SIZE, 0, cell) == vk.SUCCESS { b.at = (cell as ptr[])[0..1][0] }
+    free(cell)
+    return b.at != null
+}
+
+// Where the processor writes and reads a piece, for as long as it is there:
+// there is nothing to unmap. Null for memory it cannot reach.
+mapped(memory: ptr) -> ptr {
+    if memory == null { return null }
+    p = memory as *Piece
+    locked()
+    there = null as ptr
+    if map_block(p.block as *Block) { there = (p.block as *Block).at + p.at }
+    unlocked()
+    return there
+}
+
+// The VkDeviceMemory a piece is in, and where in it: what another library is
+// told, of an image laid alone.
+device_memory(memory: ptr) -> ptr {
+    if memory == null { return null }
+    return ((memory as *Piece).block as *Block).memory
+}
+offset(memory: ptr) -> long {
+    if memory == null { return 0 as long }
+    return (memory as *Piece).at
+}
+
+// The empty blocks back to the driver, those that have been so for `waited`
+// nanoseconds, `most` of them at most. How many went.
+fn emptied(waited: long, most: int) -> int {
+    if g_blocks == null { return 0 }
+    went = 0
+    now = os.now_monotonic_ns()
+    k = 0
+    while k < list.size(g_blocks) && went < most {
+        b = list.get_raw(g_blocks, k) as *Block
+        if b.count == 0 && now - b.since >= waited {
+            list.remove(g_blocks, k)
+            given_back(b)
+            block_free(b)
+            went = went + 1
+        } else { k = k + 1 }
+    }
+    return went
+}
+
+// A frame's share: one block that has been empty long enough. The driver
+// takes about as long to free as to allocate.
+tend() {
+    if g_blocks == null { return }
+    locked()
+    _n = emptied(g_patience, 1)
+    unlocked()
+}
+
+// All that are empty, now: the memory is full. How many went.
+trim() -> int {
+    if g_blocks == null { return 0 }
+    locked()
+    n = emptied(0 as long, list.size(g_blocks))
+    unlocked()
+    return n
+}
+
+// The device is about to go: every block back to it. How many pieces nobody
+// had given back; each may still be, and is then nothing but its record.
+stop() -> int {
+    if g_properties == null { return 0 }
+    locked()
+    left = g_pieces
+    lists_of = 0
+    while lists_of < 2 {
+        from = g_blocks
+        if lists_of == 1 { from = g_alone }
+        while list.size(from) > 0 {
+            b = list.get_raw(from, list.size(from) - 1) as *Block
+            list.remove(from, list.size(from) - 1)
+            given_back(b)
+            if b.count == 0 { block_free(b) }
+        }
+        lists_of = lists_of + 1
+    }
+    free(g_properties)
+    g_properties = null
+    unlocked()
+    return left
+}
