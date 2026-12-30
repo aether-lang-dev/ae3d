@@ -3240,6 +3240,8 @@ sheds. No shader is asked and no other pass draws it. The heights by which
 it by a stone or a tuft. A mesh posed by bones or by morph targets goes by its
 model alone. `tests/test_soaking.ae`, `tests/test_splashes.ae`.
 
+![Heavy rain on one ground of asphalt and grass: above, splashes on both; below, its grass told to take the water in, on the asphalt alone](images/layers-soak.webp)
+
 **Rings.** Water that lies on a surface (`engine.set_wetness`, what a
 material's porosity leaves of it) is ringed by the rain (#2012): the weather
 says how much comes down (`core.rain_rings_set(rate, seconds)`, millimetres an
