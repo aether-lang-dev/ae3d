@@ -38,7 +38,7 @@ if build tests/test_jump.ae jump; then { run jump jump AE3D_SU=0 AE3D_JUMP_TRACE
 if build tests/test_walk_round_body.ae round; then { run round round AE3D_SU=0 AE3D_SEED=1 AE3D_SEEDS=2 AE3D_ROUND_STEPS=1 AE3D_ROUND_TRACE=1; run round.old round AE3D_SU=0 AE3D_SEED=1 AE3D_SEEDS=2 AE3D_ROUND_STEPS=1 AE3D_ROUND_TRACE=1 $old; } & fi
 build tests/test_anim_pipeline.ae anim && { run anim anim & }
 build tests/test_get_up_arms_kerb.ae arms && { run arms arms & }
-build tests/test_knockdowns.ae knock && { run knock knock & }
+build tests/test_knockdowns.ae knock && { { run knock knock; run knock.loaded knock AE3D_SU=0 AE3D_LOADED=1; } & }
 for t in feet_kerbs feet_edges feet_steep humanoid; do
     build "tests/test_$t.ae" "$t" || continue
     { run "$t.0" "$t" AE3D_SU=0 AE3D_FT=0; run "$t.1" "$t" AE3D_SU=0 AE3D_FT=1; } &
