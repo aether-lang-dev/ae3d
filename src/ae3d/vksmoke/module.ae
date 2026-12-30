@@ -10,6 +10,8 @@
 // or by how many clouds lie over one another. Nothing is made or run before the
 // first frame with such particles in it.
 //
+//   vksmoke.clouds_begin()
+//   vksmoke.cloud(points, count, across, tall, opacity, shares, frames)  // one the device moves
 //   vksmoke.run(commands, frame_slot, puffs, count, eye, looking, toward_the_light)
 //   ... vksmoke.light() bound for the scene's shaders, with row(0) to row(5)
 //
@@ -25,7 +27,7 @@ import ae3d.vkhost (HostBuffer, DeviceBuffer)
 import ae3d.vkdevice
 import ae3d.vkspirv
 
-exports (run, clear, stop, light, lit, row, ROWS, LEVELS, SIDE, CELL, MOST)
+exports (run, clouds_begin, cloud, clear, stop, light, lit, row, ROWS, LEVELS, SIDE, CELL, MOST, CLOUDS)
 
 extern calloc(count: int, size: int) -> ptr
 extern free(p: ptr)
@@ -47,7 +49,23 @@ const PUFF_BYTES = 163840           // MOST * 32
 // The parameters (std140): the three axes, the grids' corners, the counts.
 const ROWS = 6
 const PARAMS_BYTES = 112
-const BINDINGS = 4
+const BINDINGS = 5
+// The clouds a frame takes that the device moves (ae3d.particles' kernels), and
+// the frames of their pictures. Past MOST points of one, some stand for the rest.
+const CLOUDS = 16
+const COVERS = 4096
+const SETS = 17                     // a frame's: the puffs', and each cloud's
+const PUSH_BYTES = 32
+
+struct SmokeCloud {
+    points: ptr                     // VkBuffer
+    count: int
+    across: float
+    tall: float
+    opacity: float
+    first: int
+    frames: int
+}
 
 var g_failed = false
 var g_set_layout: ptr = null
@@ -58,6 +76,11 @@ var g_lay: ptr = null
 var g_sweep: ptr = null
 var g_params: ptr = null            // *HostBuffer[FRAMES]
 var g_puffs: ptr = null             // *HostBuffer[FRAMES]
+var g_covers: ptr = null            // *HostBuffer[FRAMES]
+var g_clouds: ptr = null            // SmokeCloud[CLOUDS]
+var g_cloud_count = 0
+var g_shares: ptr = null            // f32[COVERS]
+var g_share_count = 0
 var g_cells = DeviceBuffer { buffer: null, memory: null }
 var g_light = DeviceBuffer { buffer: null, memory: null }
 var g_rows: ptr = null              // f32[ROWS * 4], as the scene's shaders take them
@@ -156,7 +179,7 @@ fn make_layouts() -> bool {
     (layouts as ptr[])[0..1][0] = g_set_layout
     range = calloc(1, sizeof(VkPushConstantRange)) as *VkPushConstantRange
     range.stageFlags = vk.SHADER_STAGE_COMPUTE_BIT
-    range.size = 4
+    range.size = PUSH_BYTES
     pl = calloc(1, sizeof(VkPipelineLayoutCreateInfo)) as *VkPipelineLayoutCreateInfo
     pl.sType = vk.STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO
     pl.setLayoutCount = 1
@@ -181,13 +204,13 @@ fn make_sets() -> bool {
     sizes = calloc(2, sizeof(VkDescriptorPoolSize))
     s0 = sizes as *VkDescriptorPoolSize
     s0.type = vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER
-    s0.descriptorCount = FRAMES
+    s0.descriptorCount = FRAMES * SETS
     s1 = (sizes + sizeof(VkDescriptorPoolSize)) as *VkDescriptorPoolSize
     s1.type = vk.DESCRIPTOR_TYPE_STORAGE_BUFFER
-    s1.descriptorCount = FRAMES * (BINDINGS - 1)
+    s1.descriptorCount = FRAMES * SETS * (BINDINGS - 1)
     pool = calloc(1, sizeof(VkDescriptorPoolCreateInfo)) as *VkDescriptorPoolCreateInfo
     pool.sType = vk.STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO
-    pool.maxSets = FRAMES
+    pool.maxSets = FRAMES * SETS
     pool.poolSizeCount = 2
     pool.pPoolSizes = sizes
     out = cell()
@@ -199,16 +222,16 @@ fn make_sets() -> bool {
         g_pool = null
         return failed("smoke vkCreateDescriptorPool failed")
     }
-    g_sets = calloc(FRAMES, 8)
-    all = calloc(FRAMES, 8)
-    each = (all as ptr[])[0..FRAMES]
+    g_sets = calloc(FRAMES * SETS, 8)
+    all = calloc(FRAMES * SETS, 8)
+    each = (all as ptr[])[0..FRAMES * SETS]
     for k in 0..each.len {
         each[k] = g_set_layout
     }
     alloc = calloc(1, sizeof(VkDescriptorSetAllocateInfo)) as *VkDescriptorSetAllocateInfo
     alloc.sType = vk.STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO
     alloc.descriptorPool = g_pool
-    alloc.descriptorSetCount = FRAMES
+    alloc.descriptorSetCount = FRAMES * SETS
     alloc.pSetLayouts = all
     r = vk.vkAllocateDescriptorSets(d, alloc as ptr, g_sets)
     free(alloc as ptr)
@@ -217,10 +240,12 @@ fn make_sets() -> bool {
     return true
 }
 
-fn write_set(k: int) {
+// The set of frame slot `k` that lays from `points`: the puffs' at 0, cloud
+// `which`'s after it.
+fn write_set(k: int, which: int, points: @keep ptr) {
     params = (g_params as ptr[])[0..FRAMES][k] as *HostBuffer
-    puffs = (g_puffs as ptr[])[0..FRAMES][k] as *HostBuffer
-    buffers = [params.buffer, puffs.buffer, g_cells.buffer, g_light.buffer]
+    covers = (g_covers as ptr[])[0..FRAMES][k] as *HostBuffer
+    buffers = [params.buffer, points, g_cells.buffer, g_light.buffer, covers.buffer]
     infos = calloc(BINDINGS, sizeof(VkDescriptorBufferInfo))
     writes = calloc(BINDINGS, sizeof(VkWriteDescriptorSet))
     i = 0
@@ -230,7 +255,7 @@ fn write_set(k: int) {
         info.range = vk.WHOLE_SIZE
         w = (writes + i * sizeof(VkWriteDescriptorSet)) as *VkWriteDescriptorSet
         w.sType = vk.STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
-        w.dstSet = (g_sets as ptr[])[0..FRAMES][k]
+        w.dstSet = (g_sets as ptr[])[0..FRAMES * SETS][k * SETS + which]
         w.dstBinding = i
         w.descriptorCount = 1
         w.descriptorType = vk.DESCRIPTOR_TYPE_STORAGE_BUFFER
@@ -257,14 +282,17 @@ fn start() -> bool {
     if g_cells.buffer == null || g_light.buffer == null { return failed("smoke's grids failed") }
     g_params = calloc(FRAMES, 8)
     g_puffs = calloc(FRAMES, 8)
+    g_covers = calloc(FRAMES, 8)
     k = 0
     while k < FRAMES {
         params = vkhost.mapped_buffer(PARAMS_BYTES, vk.BUFFER_USAGE_UNIFORM_BUFFER_BIT)
         (g_params as ptr[])[0..FRAMES][k] = params as ptr
         puffs = vkhost.mapped_buffer(PUFF_BYTES, vk.BUFFER_USAGE_STORAGE_BUFFER_BIT)
         (g_puffs as ptr[])[0..FRAMES][k] = puffs as ptr
-        if params == null || puffs == null { return failed("smoke's buffers failed") }
-        write_set(k)
+        covers = vkhost.mapped_buffer(COVERS * 4, vk.BUFFER_USAGE_STORAGE_BUFFER_BIT)
+        (g_covers as ptr[])[0..FRAMES][k] = covers as ptr
+        if params == null || puffs == null || covers == null { return failed("smoke's buffers failed") }
+        write_set(k, 0, puffs.buffer)
         k = k + 1
     }
     g_rows = calloc(ROWS * 4, 4)
@@ -316,14 +344,77 @@ fn barrier(commands: ptr, from_stage: int, to_stage: int, from: int, to: int) {
     free(b as ptr)
 }
 
-// `count` particles of ae3d.airgrid's laid before `eye`, which looks along
+// The clouds the device moves, told anew each frame before run.
+clouds_begin() {
+    g_cloud_count = 0
+    g_share_count = 0
+}
+
+// One: `points` (a VkBuffer) holds `count` of a point stream's rows
+// (geometry.POINT_FLOATS), written by the device before run's commands or by
+// them. `across` is the square metres a point of size 1 is a disc of, `tall` its
+// height, `opacity` the model's, and `shares` how much of that disc each of its
+// picture's `frames` hides (f32), null for a disc thin at its rim. False past
+// CLOUDS of them.
+cloud(points: @keep ptr, count: int, across: float, tall: float, opacity: float, shares: ptr, frames: int) -> bool {
+    if points == null || count < 1 || g_cloud_count >= CLOUDS { return false }
+    if g_clouds == null {
+        g_clouds = calloc(CLOUDS, sizeof(SmokeCloud))
+        g_shares = calloc(COVERS, 4)
+    }
+    c = (g_clouds + g_cloud_count * sizeof(SmokeCloud)) as *SmokeCloud
+    c.points = points
+    c.count = count
+    c.across = across
+    c.tall = tall
+    c.opacity = opacity
+    c.first = g_share_count
+    c.frames = 0
+    if shares != null && frames > 0 && g_share_count + frames <= COVERS {
+        from = (shares as f32[])[0..frames]
+        to = (g_shares as f32[])[g_share_count..g_share_count + frames]
+        for k in 0..from.len {
+            to[k] = from[k]
+        }
+        c.frames = frames
+        g_share_count = g_share_count + frames
+    }
+    g_cloud_count = g_cloud_count + 1
+    return true
+}
+
+// Set `which` of frame slot `frame` bound, and what the pass is told: `laid` of
+// them, every `every`th of cloud `c`'s points, or the puffs where it is null.
+fn tell(commands: ptr, frame: int, which: int, level: int, laid: int, every: int, c: *SmokeCloud) {
+    sets = cell()
+    (sets as ptr[])[0..1][0] = (g_sets as ptr[])[0..FRAMES * SETS][frame * SETS + which]
+    vk.vkCmdBindDescriptorSets(commands, vk.PIPELINE_BIND_POINT_COMPUTE, g_layout, 0, 1, sets, 0, null)
+    free(sets)
+    push = calloc(1, PUSH_BYTES)
+    whole = (push as int[])[0..4]
+    whole[0] = level
+    whole[1] = laid
+    whole[2] = every
+    if c != null {
+        whole[3] = c.frames
+        part = (push as f32[])[4..8]
+        part[0] = (c.across * (every as float)) as f32
+        part[1] = c.tall as f32
+        part[2] = c.opacity as f32
+        part[3] = (c.first as float) as f32
+    }
+    vk.vkCmdPushConstants(commands, g_layout, vk.SHADER_STAGE_COMPUTE_BIT, 0, PUSH_BYTES, push)
+    free(push)
+}
+
+// `count` particles of ae3d.airgrid's, and the clouds told since clouds_begin, laid before `eye`, which looks along
 // `looking` (a length of one), under a light that is `toward` which way, recorded into `commands` outside any render pass for
 // frame slot `frame`. False where there are none, or it could not.
 run(commands: ptr, frame: int, puffs: @keep ptr, count: int, eye: Vec3, looking: Vec3, toward: Vec3) -> bool {
     g_lit = false
-    if commands == null || puffs == null || count < 1 || core.v3_dot(toward, toward) < 0.000001 { return false }
+    if commands == null || (puffs == null || count < 1) && g_cloud_count < 1 || core.v3_dot(toward, toward) < 0.000001 { return false }
     if !start() { return false }
-    n = count
+    n = if puffs == null { 0 } else { count }
     if n > MOST { n = MOST }
     place(eye, looking, toward)
     from = (puffs as float[])[0..n * PUFF]
@@ -348,29 +439,44 @@ run(commands: ptr, frame: int, puffs: @keep ptr, count: int, eye: Vec3, looking:
     (((g_params as ptr[])[0..FRAMES][frame] as *HostBuffer).mapped as int[])[0..28][24] = n
 
     compute = vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT
-    // The last frame's shading has read what is written over here.
+    if g_share_count > 0 {
+        shares = (((g_covers as ptr[])[0..FRAMES][frame] as *HostBuffer).mapped as f32[])[0..g_share_count]
+        held = (g_shares as f32[])[0..g_share_count]
+        for k in 0..held.len {
+            shares[k] = held[k]
+        }
+    }
+    // The last frame's shading has read what is written over here, and the
+    // device's clouds have been moved.
     barrier(commands, vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT | compute, vk.PIPELINE_STAGE_TRANSFER_BIT | compute,
-            vk.ACCESS_SHADER_READ_BIT | vk.ACCESS_SHADER_WRITE_BIT, vk.ACCESS_TRANSFER_WRITE_BIT | vk.ACCESS_SHADER_WRITE_BIT)
+            vk.ACCESS_SHADER_READ_BIT | vk.ACCESS_SHADER_WRITE_BIT, vk.ACCESS_TRANSFER_WRITE_BIT | vk.ACCESS_SHADER_READ_BIT | vk.ACCESS_SHADER_WRITE_BIT)
     vk.vkCmdFillBuffer(commands, g_cells.buffer, 0, vk.WHOLE_SIZE, 0)
     barrier(commands, vk.PIPELINE_STAGE_TRANSFER_BIT, compute, vk.ACCESS_TRANSFER_WRITE_BIT,
             vk.ACCESS_SHADER_READ_BIT | vk.ACCESS_SHADER_WRITE_BIT)
-    sets = cell()
-    (sets as ptr[])[0..1][0] = (g_sets as ptr[])[0..FRAMES][frame]
-    vk.vkCmdBindDescriptorSets(commands, vk.PIPELINE_BIND_POINT_COMPUTE, g_layout, 0, 1, sets, 0, null)
-    free(sets)
     vk.vkCmdBindPipeline(commands, vk.PIPELINE_BIND_POINT_COMPUTE, g_lay)
-    vk.vkCmdDispatch(commands, (n + 63) / 64, 1, 1)
+    if n > 0 {
+        tell(commands, frame, 0, 0, n, 0, null)
+        vk.vkCmdDispatch(commands, (n + 63) / 64, 1, 1)
+    }
+    // Each is added to the same cells by itself, in any order.
+    i = 0
+    while i < g_cloud_count {
+        c = (g_clouds + i * sizeof(SmokeCloud)) as *SmokeCloud
+        write_set(frame, i + 1, c.points)
+        every = (c.count + MOST - 1) / MOST
+        laid = (c.count + every - 1) / every
+        tell(commands, frame, i + 1, 0, laid, every, c)
+        vk.vkCmdDispatch(commands, (laid + 63) / 64, 1, 1)
+        i = i + 1
+    }
     vk.vkCmdBindPipeline(commands, vk.PIPELINE_BIND_POINT_COMPUTE, g_sweep)
-    which = calloc(1, 4)
     level = LEVELS - 1
     while level >= 0 {
         barrier(commands, compute, compute, vk.ACCESS_SHADER_WRITE_BIT, vk.ACCESS_SHADER_READ_BIT)
-        (which as int[])[0..1][0] = level
-        vk.vkCmdPushConstants(commands, g_layout, vk.SHADER_STAGE_COMPUTE_BIT, 0, 4, which)
+        tell(commands, frame, 0, level, 0, 0, null)
         vk.vkCmdDispatch(commands, SIDE / 8, SIDE / 8, 1)
         level = level - 1
     }
-    free(which)
     barrier(commands, compute, vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT, vk.ACCESS_SHADER_WRITE_BIT, vk.ACCESS_SHADER_READ_BIT)
     g_lit = true
     return true
@@ -387,14 +493,23 @@ stop() {
     while k < FRAMES {
         if g_params != null { vkhost.host_buffer_free((g_params as ptr[])[0..FRAMES][k] as *HostBuffer) }
         if g_puffs != null { vkhost.host_buffer_free((g_puffs as ptr[])[0..FRAMES][k] as *HostBuffer) }
+        if g_covers != null { vkhost.host_buffer_free((g_covers as ptr[])[0..FRAMES][k] as *HostBuffer) }
         k = k + 1
     }
     free(g_params)
     free(g_puffs)
+    free(g_covers)
+    free(g_clouds)
+    free(g_shares)
     free(g_sets)
     free(g_rows)
     g_params = null
     g_puffs = null
+    g_covers = null
+    g_clouds = null
+    g_cloud_count = 0
+    g_shares = null
+    g_share_count = 0
     g_sets = null
     g_rows = null
     vkhost.device_buffer_free(g_cells)
