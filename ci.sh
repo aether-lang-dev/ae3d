@@ -23,10 +23,11 @@ run() { # TAG NAME VAR=..: runs build/NAME into TAG.txt
 }
 if build tests/test_beside_solids.ae beside; then
     run beside.new beside A=1
-    run beside.old beside AE3D_BS_ONSET=0
+    run beside.old beside AE3D_BS_ONSET=0 AE3D_BS_WRIST=0
+    run beside.onset beside AE3D_BS_WRIST=0
     for s in 1 2; do
         run beside.new.t$s beside AE3D_BESIDE_SCENE=$s AE3D_BESIDE_TRACE=1 &
-        run beside.old.t$s beside AE3D_BS_ONSET=0 AE3D_BESIDE_SCENE=$s AE3D_BESIDE_TRACE=1 &
+        run beside.old.t$s beside AE3D_BS_ONSET=0 AE3D_BS_WRIST=0 AE3D_BESIDE_SCENE=$s AE3D_BESIDE_TRACE=1 &
     done
     wait
     run beside.f07 beside AE3D_BS_FAST=0.7 &
