@@ -1,0 +1,195 @@
+// A scene's textures laid out for the device over the job pool, a start's
+// longest part (#2169).
+//
+// A texture on its way to the device is copied into memory the device reads,
+// and what is worked out of its texels (its mean, the small picture the
+// mirrors' rays read, a cutout's mips, a surface's channels put together out of
+// three files) is worked out there. All of it needs that texture alone, and the
+// renderer did it for one after another, on the thread that starts. Here it is
+// done for many at once, and the renderer then takes each as it is: the same
+// texels, the same texture.
+//
+//     lays = list.new()
+//     list.add_raw(lays, texturelay.picture_lay(path, true, 0.0, false, image) as ptr)
+//     texturelay.fill(lays, 0, list.size(lays))
+//     handle = texturelay.take(lay)
+//     texturelay.dispose(lay)
+//
+// The pictures are borrowed, and only read, so two textures of one file
+// (a colour and a mask of it) are laid out of one picture.
+
+import std.heap
+import std.list
+import std.strarr
+import std.string
+import ae3d.geometry
+import ae3d.picture
+import ae3d.vktexture
+import ae3d.vktexture (Ahead)
+
+exports (Lay, picture_lay, surface_lay, source, bytes, fill, take, dispose, surface_texels)
+
+struct Lay {
+    key: string                      // the texture's name in the renderer's cache
+    srgb: bool
+    cutout: float
+    bumps: bool                      // a normal map
+    width: int
+    height: int
+    rough: ptr                      // the picture it is of; of a surface its roughness and metal, or null
+    occlusion: ptr
+    high: ptr
+    files: ptr                       // strarr: where each of the three is from, "" for none
+    surface: bool
+    ahead: ptr                      // *vktexture.Ahead
+}
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern texturelay_fill_for_pool(context: ptr, start: int, end: int)
+
+fn lay_of(key: string, rough: string, occlusion: string, high: string, width: int, height: int) -> *Lay {
+    l = heap.new(Lay)
+    l.key = string.copy(key)
+    l.files = strarr.new()
+    strarr.push_copy(l.files, rough)
+    strarr.push_copy(l.files, occlusion)
+    strarr.push_copy(l.files, high)
+    l.width = width
+    l.height = height
+    return l
+}
+
+// A texture of one file: a colour (`srgb`) or data, for a material that cuts
+// at `cutout` (0 none); of data a normal map (`bumps`), whose levels say what
+// bumps they hide.
+picture_lay(path: string, srgb: bool, cutout: float, bumps: bool, image: @keep ptr) -> *Lay {
+    l = lay_of(path, path, "", "", picture.width(image), picture.height(image))
+    l.srgb = srgb
+    l.cutout = cutout
+    l.bumps = bumps
+    l.rough = image
+    return l
+}
+
+// A surface's maps in one texture, any of them "" and null, all of one size.
+surface_lay(key: string, rough_file: string, rough: @keep ptr, occlusion_file: string, occlusion: @keep ptr, high_file: string,
+            high: @keep ptr) -> *Lay {
+    of = rough
+    if of == null { of = occlusion }
+    if of == null { of = high }
+    l = lay_of(key, rough_file, occlusion_file, high_file, picture.width(of), picture.height(of))
+    l.surface = true
+    l.rough = rough
+    l.occlusion = occlusion
+    l.high = high
+    return l
+}
+
+// The file its picture `k` of three is from, "" for none.
+source(l: *Lay, k: int) -> string { return strarr.get(l.files, k) }
+
+// How much memory it is laid in.
+bytes(l: *Lay) -> int { return l.width * l.height * 4 }
+
+struct Filling {
+    lays: ptr
+    from: int
+}
+
+// Textures `from` up to `to` of `lays` laid out, over the job pool: the memory
+// made here, one after another, and all the rest on whichever thread. One
+// there is no memory for is left without (take gives 0).
+fill(lays: ptr, from: int, to: int) {
+    for i in from..to {
+        l = list.get_raw(lays, i) as *Lay
+        if l.ahead != null { continue }
+        if l.bumps {
+            l.ahead = vktexture.ahead_bumps(l.width, l.height) as ptr
+        } else {
+            l.ahead = vktexture.ahead_new(l.width, l.height, l.srgb, l.cutout) as ptr
+        }
+    }
+    f = Filling { lays: lays, from: from }
+    geometry.run_blocks(to - from, 1, (&texturelay_fill_for_pool) as ptr, (&f) as ptr)
+}
+
+@c_callback("texturelay_fill_for_pool")
+fill_some(context: ptr, start: int, end: int) {
+    f = context as *Filling
+    i = start
+    while i < end {
+        fill_one(list.get_raw(f.lays, f.from + i) as *Lay)
+        i = i + 1
+    }
+}
+
+fn fill_one(l: *Lay) {
+    if l.ahead == null { return }
+    a = l.ahead as *Ahead
+    if !l.surface {
+        vktexture.ahead_fill(a, picture.pixels(l.rough))
+        return
+    }
+    texels = surface_texels(l.rough, l.occlusion, l.high, l.width, l.height)
+    if texels == null {
+        vktexture.ahead_free(a)
+        l.ahead = null
+        return
+    }
+    vktexture.ahead_fill(a, texels)
+    free(texels)
+}
+
+// The texture, recorded into the upload batch on the drawing thread; 0 for one
+// that could not be laid.
+take(l: *Lay) -> int {
+    if l.ahead == null { return 0 }
+    handle = vktexture.ahead_texture(l.ahead as *Ahead)
+    l.ahead = null
+    return handle
+}
+
+dispose(l: *Lay) {
+    if l == null { return }
+    if l.ahead != null { vktexture.ahead_free(l.ahead as *Ahead) }
+    strarr.free(l.files)
+    string.free(l.key)
+    heap.free(l)
+}
+
+// A surface's maps as one picture of `w` by `h` texels, glTF's layout: its
+// occlusion in R, its roughness in G, its metal in B and its height in A, which
+// is the clear coat's amount (#1232) where it has no height (#1264). Each
+// source is `w` by `h` or null, whose channel is white, and black for metal.
+// The caller's to free.
+surface_texels(rough: ptr, occlusion: ptr, high: ptr, w: int, h: int) -> ptr {
+    n = w * h * 4
+    packed = calloc(w * h, 4)
+    if packed == null { return null }
+    o = (packed as uint8[])[0..n]
+    pa = (null as uint8[])[0..0]
+    pb = (null as uint8[])[0..0]
+    pc = (null as uint8[])[0..0]
+    if rough != null { pa = (picture.pixels(rough) as uint8[])[0..n] }
+    if occlusion != null { pb = (picture.pixels(occlusion) as uint8[])[0..n] }
+    if high != null { pc = (picture.pixels(high) as uint8[])[0..n] }
+    t = 0
+    while t < n {
+        row = o[t..t + 4]
+        row[0] = 255
+        row[1] = 255
+        row[2] = 0
+        row[3] = 255
+        if rough != null {
+            row[0] = pa[t]
+            row[1] = pa[t + 1]
+            row[2] = pa[t + 2]
+            row[3] = pa[t + 3]
+        }
+        if occlusion != null { row[0] = pb[t] }
+        if high != null { row[3] = pc[t] }
+        t = t + 4
+    }
+    return packed
+}
