@@ -998,8 +998,11 @@ the normal lies in it, and the scene's shader reads the map through a 3 by
 3 tent that keeps to the surface; under the temporal pass or the vendor's
 upscaler it is another at each frame too.
 
-On Vulkan the map is half the frame's size each way (#2116): each of its
-texels is the occlusion of the frame's pixel at its corner, with the same
+The map has a texel for each of the frame's pixels. On Vulkan it can be half
+the frame's size each way (`engine.set_ssao_full(e, false)`, read back by
+`engine.ssao_full`; `quality_ssao_full` in a preset, and what LOW asks for)
+(#2116, #2217): each of its
+texels is then the occlusion of the frame's pixel at its corner, with the same
 samples, and a pass of its own smooths it over the three by three texels
 round each that are of its surface (within 5 % of its depth) before the
 scene reads it. A quarter of the pixels: at 2560x1440 on an M1 Pro the
@@ -1009,7 +1012,12 @@ where it added 4.4 (1.9 where it added 3.5 without the depth prepass). Its
 grain, a pixel's at full size, is two pixels' at half: the smoothing is what
 keeps it from showing. Against the full-size pass over boxes on the ground
 and a wall, the half-size one differs by a tenth of what the occlusion
-itself changes (a mean of 0.3 of 255 against 3.2). What it cannot find is what the
+itself changes (a mean of 0.3 of 255 against 3.2). Along an outline a texel's
+four pixels are of two surfaces: what the rays found is the mean over those of
+the texel's own, by the same 5 % of the depth, and the scene reads the texels
+themselves where every filtered read takes in some of the other surface.
+
+What it cannot find is what the
 frame does not show: the underside of a high floor, a wall behind the camera.
 Those are the rays' to find.
 

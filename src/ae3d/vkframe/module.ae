@@ -136,7 +136,7 @@ exports (frames_lost, stat_cpu_ms, fence_slow, picture_update, picture_update_pa
     stage_name, mark_grass_placed, mark_grass_drawn, STAGES,
     set_upscaler, set_upscale_learned, upscale_learned, upscaler, upscaler_in_force, upscaling_over_time, upscale_camera, folding, upscale_targets, upscale_sharpness, set_dof, dof, dof_focus, dof_aperture, dof_max_radius,
     set_motion_blur, set_motion_blur_camera, motion_blur_camera, motion_blur, motion_blur_scale, motion_blur_max, motion_blur_samples,
-    render_scale, set_taa, taa, taa_history, set_taa_sharpness, taa_sharpness, set_ssr, ssr, set_ssr_params, set_ssr_roughness, ssr_road_height, ssr_strength, ssr_roughness, set_ssao, ssao, ssao_radius,
+    render_scale, set_taa, taa, taa_history, set_taa_sharpness, taa_sharpness, set_ssr, ssr, set_ssr_params, set_ssr_roughness, ssr_road_height, ssr_strength, ssr_roughness, set_ssao, ssao, set_ssao_full, ssao_full, ssao_radius,
     ssao_intensity, occlusion_pass, prepass_ao_ready, prepass_ao, hemisphere_ready, hemisphere_begin, mark_sky_done, mark_opaque_done, begin_fragments, end_fragments, fragment_sample, fragments_blended, fragments_available, mark_occlusion_done,
     prepass_available, solid_prepass, depth_block, depth_batch, prepass_begin, prepass_end, prepass_over, set_prepassable, prepass_takes_draw, prepass_recording, set_prepass_cutout, set_field_map, cutout_prepass_available, set_capture_bypass, default_texture,
     max_texture_size, texture_destroy, dlss_available, set_dlss, dlss, dlss_asked, dlss_failed, dlss_recover, dlss_camera, history_drop, clip_correct,
@@ -605,6 +605,7 @@ var g_taa_pass: ptr = null
 // The screen's occlusion (ae3d.shaders.ssao).
 var g_ssao_pass: ptr = null
 var g_ssao_blur_pass: ptr = null   // the occlusion map smoothed at its half size (#2116)
+var g_ssao_full = true            // the map at the frame's size (set_ssao_full)
 // The wet road's reflection (ae3d.shaders.ssr).
 var g_ssr_pass: ptr = null
 // The sky, its capture and its clouds, written with quote
@@ -1864,6 +1865,7 @@ start(width: int, height: int, measure: bool = true) -> bool {
     g_ssao_enabled = false
     g_ssao_radius = 0.0
     g_ssao_intensity = 0.0
+    g_ssao_full = true
     g_taa_enabled = false
     g_scene_depth_wanted = false
     g_capture_bypass = false
@@ -2373,11 +2375,11 @@ flush_uploads() { vkhost.flush() }
 // The camera depth made at the scene's size where something reads it and
 // it is not; remade the device idle first.
 ensure_camdepth() {
-    if vktargets.camdepth_fits() { return }
+    if vktargets.camdepth_fits(g_ssao_full) { return }
     vkdevice.wait_idle(vkdevice.device())
     vktargets.camdepth_destroy()
     // The temporal pass's history beside it, where that pass is the one drawn.
-    vktargets.camdepth_create(vktargets.render_width(), vktargets.render_height(), g_taa_enabled && !over_time())
+    vktargets.camdepth_create(vktargets.render_width(), vktargets.render_height(), g_taa_enabled && !over_time(), g_ssao_full)
 }
 
 // The frame remade at `width` by `height`: the sets go with the images
@@ -5621,6 +5623,11 @@ ssao() -> bool { return g_ssao_enabled && !g_light_only }
 ssao_radius() -> float { return g_ssao_radius }
 ssao_intensity() -> float { return g_ssao_intensity }
 
+// The occlusion map at the frame's size, a texel a pixel, or at half of it each
+// way and smoothed (#2116, #2217). From the next frame on.
+set_ssao_full(on: bool) { g_ssao_full = on }
+ssao_full() -> bool { return g_ssao_full }
+
 // Temporal anti-aliasing on or off. It reads the scene's depth, so the
 // target that holds it is made the same way, with the two history
 // textures beside it; and it composites through the post chain, which is
@@ -5633,7 +5640,7 @@ set_taa(on: bool) {
     vktargets.camdepth_destroy()
     if !on { release_unused_upscale_targets() }
     if on || g_ssr_enabled || g_ssao_enabled || g_scene_depth_wanted || g_dof_enabled || g_motion_blur {
-        vktargets.camdepth_create(vktargets.render_width(), vktargets.render_height(), on && !over_time())
+        vktargets.camdepth_create(vktargets.render_width(), vktargets.render_height(), on && !over_time(), g_ssao_full)
     }
 }
 taa() -> bool { return g_taa_enabled && !g_light_only }
@@ -6174,8 +6181,7 @@ fn signal_pass(p: ptr, draw: int, framebuffer: @keep ptr, w: int, h: int) {
 
 draw_occlusion() -> bool {
     if !vkhost.recording() || vkhost.pass_open() || !g_ssao_enabled || g_light_only || g_ssao_pass == null || g_capture_bypass { return false }
-    if g_ssao_blur_pass == null || vktargets.occlusion_framebuffer() == null || vktargets.occlusion_raw_framebuffer() == null ||
-       vktargets.camdepth_view() == null { return false }
+    if g_ssao_blur_pass == null || vktargets.occlusion_framebuffer() == null || vktargets.camdepth_view() == null { return false }
     // The camera as the scene block holds it now, Vulkan's clip correction
     // in its matrices: what the pass read from the block before it was
     // quoted, at the same moment.
@@ -6200,16 +6206,19 @@ draw_occlusion() -> bool {
     frame = 0
     if folding() { frame = (g_frame_serial % 64) as int }
     _f = gpu.set_float(s, "frame", frame as float)
-    // Drawn at the map's size, half the frame's each way (#2116): the shader
-    // takes the frame's pixel each of its own stands for from the depth's
-    // size over this one.
+    // Drawn at the map's size, the frame's or half of it each way (#2116): the
+    // shader takes the frame's pixel each of its own stands for from the
+    // depth's size over this one.
     w = vktargets.occlusion_size(vktargets.render_width())
     h = vktargets.occlusion_size(vktargets.render_height())
     _z = gpu.set_vec2(s, "screen_size", w as float, h as float)
     _e = gpu.set_vec3(s, "view_pos", eye[0] as float, eye[1] as float, eye[2] as float)
     _v = gpu.set_mat4_f32(s, "view_projection", block + vkscene.OFF_VIEWPROJECTION)
     _n = gpu.set_mat4_f32(s, "inv_view_projection", block + vkscene.OFF_INVVIEWPROJECTION)
-    begin_pass(vktargets.hdr_pass(), vktargets.occlusion_raw_framebuffer(), w, h, 0)
+    whole = vktargets.occlusion_whole()
+    into = vktargets.occlusion_framebuffer()
+    if !whole { into = vktargets.occlusion_raw_framebuffer() }
+    begin_pass(vktargets.hdr_pass(), into, w, h, 0)
     vkhost.set_pass_open(true)
     viewport(w, h)
     signal_depth(g_ssao_pass)
@@ -6217,6 +6226,7 @@ draw_occlusion() -> bool {
     draw_quoted_with(g_ssao_pass as *QuotedPass, 0)
     vk.vkCmdEndRenderPass(commands_now())
     vkhost.set_pass_open(false)
+    if whole { return true }
     // Smoothed into the map the scene reads (#2116).
     b = vkquote.shader(g_ssao_blur_pass as *QuotedPass)
     _b = gpu.set_vec2(b, "screen_size", w as float, h as float)

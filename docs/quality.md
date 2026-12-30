@@ -108,6 +108,7 @@ mirrors, and the rest are traced as before.
 | Lamps with shadow maps | 2 | 4 | 10 | 10 |
 | Anisotropy | 2 | 8 | 16 | 16 |
 | Scene's occlusion (SSAO) | held off | held off | allowed | allowed |
+| Its map, of the frame's size (`engine.set_ssao_full`) | half each way | all | all | all |
 | Scene's bloom | held off | allowed | allowed | allowed |
 | Scene's volumetric fog | held off | allowed | allowed | allowed |
 | Scene's screen-space reflections | held off | held off | allowed | allowed |

@@ -12,7 +12,9 @@
 //     Aether over ae3d.shaderlib: the pixels agree, the corner is occluded
 //     and the open floor is not;
 //   - run as OpenGL over the same depth stored as OpenGL stores it, it
-//     rebuilds the same positions (the depth it reports in green).
+//     rebuilds the same positions (the depth it reports in green);
+//   - along an outline the map at half size leaves each surface what the rays
+//     found on it, read by the scene's own function (#2217).
 //
 // On a GPU, the pass is drawn when the occlusion is on: tests/test_ssao and
 // tests/test_backend_parity. AE3D_GPU_WRITE_GOLDEN=1 writes the fixtures.
@@ -28,6 +30,8 @@ import std.quote
 import ae3d.core
 import ae3d.core (Mat4, Vec3, Vec4)
 import ae3d.gpu
+import ae3d.gpu (GpuShader)
+import ae3d.shaders.lit
 import ae3d.shaders.ssao
 import ae3d.shaderlib
 import ae3d.shaderlib (vec2, vec3, vec4, mat4, Texture, ShaderImage, texture, frag_coord, set_frag_coord, mul, xyz,
@@ -485,6 +489,113 @@ blurred() {
     image_free(raw)
 }
 
+// The pass `s` run over a target `w` by `h`, as the picture it leaves there.
+drawn(s: *GpuShader, w: int, h: int) -> *ShaderImage {
+    img = image_new(w, h)
+    cx = gpu.cpu_new(s)
+    gpu.cpu_set_viewport(cx, w, h)
+    y = 0
+    while y < h {
+        x = 0
+        while x < w {
+            uv = gpu.v2((x + 0.5) / w, (y + 0.5) / h)
+            got = gpu.cpu_run(cx, uv)
+            heap.free(uv)
+            if got != null {
+                image_set(img, x, y, gpu.val_x(got), gpu.val_y(got), gpu.val_z(got), gpu.val_w(got))
+                heap.free(got)
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    gpu.cpu_free(cx)
+    gpu.shader_free(s)
+    return img
+}
+
+// A box 4 m off before a wall 20 m off, its outline crossing the half-size
+// map's texels: its first column and row the second pixels of theirs, its last
+// the first of theirs. The rays found 0.6 of the sky hidden on the box and 0.1
+// on the wall. What the scene reads, pixel by pixel, is that of the surface the
+// pixel is of, at half the size as at the whole: along the outline as elsewhere
+// (#2217). The mean of a texel's four pixels whatever they were of, and a read
+// that took in some of the wall being no read, left it 0.6 of the light off.
+outline(w: int, h: int, proj: Mat4) {
+    vp = vulkan_clip(proj)
+    inv = core.mat4_inverse(vp)
+    eye3 = vec3(0.0, 0.0, 0.0)
+    left = 21
+    right = 40
+    top = 9
+    foot = 24
+    near_at = core.mat4_mul_v4(vp, Vec4 { x: 0.0, y: 0.0, z: 0.0 - 4.0, w: 1.0 })
+    far_at = core.mat4_mul_v4(vp, Vec4 { x: 0.0, y: 0.0, z: 0.0 - 20.0, w: 1.0 })
+    depth = image_new(w, h)
+    hidden = image_new(w, h)
+    y = 0
+    while y < h {
+        x = 0
+        while x < w {
+            on = x >= left && x <= right && y >= top && y <= foot
+            image_set(depth, x, y, if on { near_at.z / near_at.w } else { far_at.z / far_at.w }, 0.0, 0.0, 1.0)
+            image_set(hidden, x, y, if on { 0.6 } else { 0.1 }, 0.0, 0.0, 1.0)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    hw = (w + 1) / 2
+    hh = (h + 1) / 2
+    whole = drawn(ssao.ssao(texture_of(depth), texture_of(hidden), 1.0, vec2(w * 1.0, h * 1.0), RADIUS, 1.0, mat4_of(&inv), mat4_of(&vp), eye3, 0.0), w, h)
+    raw = drawn(ssao.ssao(texture_of(depth), texture_of(hidden), 1.0, vec2(hw * 1.0, hh * 1.0), RADIUS, 1.0, mat4_of(&inv), mat4_of(&vp), eye3, 0.0), hw, hh)
+    half = drawn(ssao.ssao_blur(texture_of(raw), vec2(hw * 1.0, hh * 1.0)), hw, hh)
+    // The furthest a pixel is from what the rays left its surface: on the
+    // outline, a pixel to each side of it, and off it.
+    whole_off = 0.0
+    line_off = 0.0
+    rest_off = 0.0
+    line = 0
+    y = 0
+    while y < h {
+        x = 0
+        while x < w {
+            on = x >= left && x <= right && y >= top && y <= foot
+            inside = x > left && x < right && y > top && y < foot
+            about = x >= left - 1 && x <= right + 1 && y >= top - 1 && y <= foot + 1
+            at = if on { near_at.w } else { far_at.w }
+            want = if on { 0.4 } else { 0.9 }
+            clip = vec4(vec3(((x + 0.5) / w * 2.0 - 1.0) * at, ((y + 0.5) / h * 2.0 - 1.0) * at, 0.0), at)
+            a = f2(lit.screen_occlusion(3, false, clip, clip, texture_of(whole)))
+            b = f2(lit.screen_occlusion(3, false, clip, clip, texture_of(half)))
+            whole_off = max(whole_off, absf(a.y - want))
+            if about && !inside {
+                line = line + 1
+                line_off = max(line_off, absf(b.y - want))
+            } else {
+                rest_off = max(rest_off, absf(b.y - want))
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    check("${w} by ${h}, the map at the frame's size: every pixel reads what the rays left its surface (off by ${whole_off} at most)", whole_off < 0.001)
+    check("at half of it: the ${line} pixels of an outline as the rest (off by ${line_off} at most, the rest by ${rest_off})",
+          line > 100 && rest_off < 0.001 && line_off < 0.001)
+    image_free(depth)
+    image_free(hidden)
+    image_free(whole)
+    image_free(raw)
+    image_free(half)
+}
+
+outlines() {
+    println("along an outline (#2217)")
+    proj = core.mat4_perspective(1.0, 64.0 / 36.0, 0.1, 50.0)
+    outline(64, 36, proj)
+    // A frame with odd sides, whose texels are just under two pixels.
+    outline(63, 35, proj)
+}
+
 // The CPU's run of the pass `cx` over an `n` by `n` target at texel (x, y).
 run_at(cx: ptr, n: int, x: int, y: int) -> ptr {
     uv = gpu.v2((x + 0.5) / n, (y + 0.5) / n)
@@ -660,6 +771,7 @@ main() {
     gpu.cpu_free(gcx)
     half_size(depth, size, inv, vp, eye3)
     blurred()
+    outlines()
     gpu.shader_free(gs)
     gpu.shader_free(s)
     image_free(gl_depth)
