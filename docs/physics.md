@@ -53,6 +53,13 @@ to the object's local place under its parent
 (`object_set_world_position`); a group can be moved and its bodies still
 fall where it is.
 
+A world takes memory for contacts as they come, so the first step of a big
+crash pays for it as well. `physics.set_contact_room(n)` before `attach` takes
+it when the world is made, for that world and those of the scenes loaded
+after it. `physics.most_contacts(p)` says how many a world has held at once:
+play the busiest moment, read it, ask for it. `AE3D_PROFILE=1` prints it as
+the world goes. The steps are the same to the bit either way (#2178).
+
 | | |
 |---|---|
 | `rigidbody(o, DYNAMIC \| KINEMATIC \| STATIC)` | the component; a collider on an object without one makes a static body |
