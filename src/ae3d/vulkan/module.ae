@@ -91,7 +91,7 @@ exports (
     renderer_shelter_stats, renderer_morph_stats, renderer_morph_report, renderer_read_vertices, renderer_read_posed, renderer_time_morph,
     renderer_model_count, renderer_model, renderer_light_count, renderer_light, renderer_draw_calls, renderer_seen_asks, renderer_set_clear_color,
     renderer_report_map_casters, skin_traced,
-    renderer_shadow_ms, renderer_scene_ms, renderer_post_ms, renderer_stage_ms, fragment_sample, fragments_blended, set_passes_apart, passes_apart, pieces_drawn, renderer_set_prepass, renderer_prepass, STAGE_COUNT, stage_name, renderer_cpu_work_ms, renderer_post_active, renderer_program_binds, renderer_material_binds, renderer_set_writes, renderer_uniform_bytes,
+    renderer_shadow_ms, renderer_scene_ms, renderer_post_ms, renderer_stage_ms, fragment_sample, fragments_blended, set_passes_apart, passes_apart, pieces_drawn, places_pooled, renderer_set_prepass, renderer_prepass, STAGE_COUNT, stage_name, renderer_cpu_work_ms, renderer_post_active, renderer_program_binds, renderer_material_binds, renderer_set_writes, renderer_uniform_bytes,
     renderer_set_normal_strength, renderer_set_anisotropy, set_texture_blocks, texture_bytes, renderer_set_ground_bounce, renderer_set_haze, HOT_SOURCES, renderer_set_hot_source, renderer_set_hot_ground, renderer_set_lens, renderer_set_television, renderer_view_set_television, renderer_view_television, renderer_set_occlusion_strength, renderer_set_capture_channel, renderer_set_wetness, renderer_set_frame_exposure, renderer_set_meter_exposure, renderer_set_meter,renderer_meter, renderer_set_metering, renderer_material_texture_size,
     renderer_grade_new, renderer_set_tone_mapper, renderer_set_grade, renderer_load_texture, renderer_load_data_texture, renderer_release_texture, renderer_texture_held, renderer_texture_laid, renderer_resolve_texture, renderer_texture_count, renderer_sample_count, renderer_set_post,
     renderer_set_bloom_intensity, renderer_bloom_intensity, renderer_sky_irradiance,
@@ -9190,7 +9190,10 @@ fn draw_camera(r: *VKRenderer, cam: *Camera, light: *Light) {
     vkcrowd.frame_start()
     vkgrass.frame_start()
     // Before the lamps, the shadows and the cull read them.
-    if prepares { core.models_ready(models_of(KIND_READY), r.riders) }
+    if prepares {
+        core.models_ready(models_of(KIND_READY), r.riders)
+        places_worked()
+    }
     ride_camera(r, cam)
     set_lens(r, cam)
     phase_done(r, PHASE_UPLOADS)
@@ -9658,7 +9661,8 @@ const KIND_SKINNED = 5             // with a skeleton
 const KIND_CROWD = 6               // a crowd's the device sorts
 const KIND_CUT = 7                 // a crowd's, or drawn by a cut of its mesh's clusters
 const KIND_STREAM = 8              // with copies of the program's
-const KINDS = 9
+const KIND_MOVED = 9               // shown, its place still to be worked out from what it was given
+const KINDS = 10
 var g_kinds: ptr = null            // int[g_kind_room]: a bit a kind, of each model of the renderer's
 var g_kind_room = 0
 var g_kind_lists: ptr = null       // list[KINDS], of *Model in the scene's order
@@ -9712,6 +9716,60 @@ fn kinds_over(start: int, end: int, _worker: int, context: ptr) {
     }
 }
 
+// The places of what moved since the last frame, worked out over the pool
+// (#2171): each step that comes to a model whose place is not has the frame's
+// own thread work it out, a street's thousand moving parts one after the other.
+// Those with nothing over them first, then those that ride on them, as many
+// levels as there are, each a run of its own, since one reads what the one above
+// wrote. What a thread may not work out beside the others is left as it was: a
+// model on a node that is no model of the scene's, one with a skeleton or copies,
+// and one whose mesh has no bounds yet.
+const PLACES_LEAST = 64
+const PLACE_LEVELS = 8
+var g_places_found = 0             // atomic: how many were found that can be worked out now
+var g_places_pooled = 0            // how many the frame worked out so
+places_pooled() -> int { return g_places_pooled }
+fn places_worked() {
+    g_places_pooled = 0
+    moved = models_of(KIND_MOVED)
+    count = list.size(moved)
+    if count < PLACES_LEAST || !passes_wide() || !looks_sized(count) { return }
+    for _level in 0..PLACE_LEVELS {
+        native.atomic_store((&g_places_found) as ptr, 0)
+        jobs.parallel_for(places_asked, count, LOOK_GRAIN, moved)
+        found = native.atomic_load((&g_places_found) as ptr)
+        if found == 0 { return }
+        g_places_pooled = g_places_pooled + found
+        jobs.parallel_for(places_over, count, LOOK_GRAIN, moved)
+    }
+}
+
+fn places_asked(start: int, end: int, _worker: int, moved: ptr) {
+    looks = (g_looks as int[])[0..g_look_room]
+    found = 0
+    for i in start..end {
+        looks[i] = 0
+        if place_ready(list.get_raw(moved, i) as *Model) {
+            looks[i] = 1
+            found = found + 1
+        }
+    }
+    if found > 0 { _was = native.atomic_add((&g_places_found) as ptr, found) }
+}
+
+fn places_over(start: int, end: int, _worker: int, moved: ptr) {
+    looks = (g_looks as int[])[0..g_look_room]
+    for i in start..end {
+        if looks[i] != 0 { core.model_update_matrix(list.get_raw(moved, i) as *Model) }
+    }
+}
+
+// Whether a model's place is to be worked out, and what it is made from is not.
+fn place_ready(m: *Model) -> bool {
+    if m.is_instanced || m.skeleton != null || !geometry.mesh_bounded(m.mesh) || core.model_transform_settled(m) { return false }
+    return m.parent == null || core.model_transform_settled(m.parent as *Model)
+}
+
 fn kinds_of(m: *Model) -> int {
     if m == null { return 0 }
     bits = 0
@@ -9726,6 +9784,7 @@ fn kinds_of(m: *Model) -> int {
     if m.is_instanced && m.device_crowd == null { bits = bits | (1 << KIND_STREAM) }
     if m.visible {
         if m.bounds_behind != 0 || core.model_rides(m) || core.model_sheltered(m) { bits = bits | (1 << KIND_READY) }
+        if !core.model_transform_settled(m) { bits = bits | (1 << KIND_MOVED) }
         // Its mesh's number asked for without giving one out (mesh_version_given):
         // refresh_geometry gives it.
         given = geometry.mesh_version_given(m.mesh)

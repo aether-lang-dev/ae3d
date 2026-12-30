@@ -15,3 +15,8 @@
   records the passes on the frame's own thread.
 - **`benchmarks/bench_record`** says what the recording costs, section by
   section, both ways, and ends with 1 when the two did not draw the same.
+- **What moved, placed over the pool.** A model that rides on another, and any
+  written to since the last frame, had its matrix and its bounds worked out by
+  the first step that came to it, on the frame's own thread. They are worked out
+  over the pool at the frame's begin, the ones above before those that ride on
+  them.
