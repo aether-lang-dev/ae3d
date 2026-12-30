@@ -82,8 +82,18 @@ by the piece's name.
   exported dielectric reflected half (rubber 0.38 of the same made in
   code). The repository's exported materials are re-exported.
 
-OBJ has no words for these; `alpha_cutoff`, `double_sided` and
-`alpha_mode` are ae3d's, named after glTF's, and other readers skip them.
+- A sheet of thin round strands, a chain link fence or netting, whose picture's
+  alpha is their cover seen square on, says which way they run with
+  `strands 45 135`: degrees from the picture's U toward its V, one way or two
+  (`core.material_set_strands`, #1467). It then covers what real wire would from
+  each side: 3 mm wire 50 mm apart hides 12 percent of what is behind it face
+  on, and 58 percent seen 7 degrees off its length, where the picture alone
+  stays at 12. Written by hand, or by a game's own tool; the exporter does not
+  write it.
+
+OBJ has no words for these; `alpha_cutoff`, `double_sided`, `alpha_mode` and
+`strands` are ae3d's, the first three named after glTF's, and other readers skip
+them.
 A material with none writes none and reads as before.
 
 ### Clear coats (#1387)

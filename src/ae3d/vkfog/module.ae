@@ -15,7 +15,8 @@
 //     transmittance left;
 //   - the scene's light seen through it, every pixel by the distance its
 //     depth gives, into a target of its own the post chain reads on
-//     (ae3d.vkframe, before the temporal pass and the tone curve).
+//     (ae3d.vkframe, before the temporal pass and the tone curve); past
+//     the reach through the same medium in closed form (#1320).
 // Three volumes of half floats (two the lit grid's, this frame's and last
 // frame's, one the integral), 7.4 MB each, and the fogged frame.
 //
@@ -31,7 +32,7 @@ import ae3d.vkspirv
 import ae3d.vktexture
 
 exports (
-    start, stop, set_grid, grid, configure, enabled, set_sun, set_ambient, clear_lamps, add_lamp, lamp_count, run, forget_history,
+    start, stop, set_grid, grid, configure, enabled, set_sun, set_ambient, set_sky_share, clear_lamps, add_lamp, lamp_count, run, forget_history,
     view_new, view_free, view_swap, FogView,
     GRID_X, GRID_Y, GRID_Z, MAX_LAMPS, NEAR
 )
@@ -53,7 +54,7 @@ const MAX_LAMPS = 16
 const NEAR = 0.5
 // How much of last frame's grid a cell keeps, where the cell was in it.
 const HISTORY = 0.9
-const BINDINGS = 10
+const BINDINGS = 11
 
 // The parameters' places, as COMPUTE_FOG_*'s Fog block has them (std140).
 const P_INVVP = 0
@@ -71,6 +72,7 @@ const P_RANGE = 512
 const P_GRID = 528
 const P_LAMPS = 544
 const P_LIGHTING_CHANGED = 1568
+const P_SKY_SHARE = 1572
 const PARAMS_BYTES = 1584
 
 var g_ready = false
@@ -151,6 +153,7 @@ var g_albedo = 0.9
 var g_sun_dir: ptr = null        // f32[3], the way toward the sun
 var g_sun_colour: ptr = null     // f32[3], its radiance
 var g_ambient: ptr = null        // f32[3]
+var g_sky_share = 0.0            // set_sky_share
 var g_lamps: ptr = null          // f32[MAX_LAMPS * 16]
 var g_lamp_count = 0
 
@@ -172,8 +175,9 @@ fn floats3() -> ptr { return calloc(3, 4) }
 
 // The fog on or off, and its medium: `density` the extinction a metre at
 // and below `base` metres up, falling by e every 1 / `falloff` metres above
-// it (0, a fog as thick at every height); drawn out to `reach` metres from
-// the eye, past which the scene is seen through all of it; `anisotropy`
+// it (0, a fog as thick at every height); its shadows and lamps drawn out to
+// `reach` metres from the eye, past which the same medium goes on in the open
+// to whatever is seen, but for the sky; `anisotropy`
 // the phase's g (0 scatters every way alike, toward 1 forward, into the
 // shafts round the sun); `albedo` the share of what it takes out of a ray
 // that it scatters (the rest it absorbs). The grid's history is let go.
@@ -242,6 +246,11 @@ set_ambient(r: float, g: float, b: float) {
     a[1] = g as f32
     a[2] = b as f32
 }
+
+// How much of the fog's light is the sky's where the eye looks, 0 to 1
+// (core.fog_with_sky): of the air past the reach, and of the sky's own pixels,
+// which at 1 the fog leaves as they are but for its shadows and its lamps.
+set_sky_share(share: float) { g_sky_share = share }
 
 clear_lamps() { g_lamp_count = 0 }
 lamp_count() -> int { return g_lamp_count }
@@ -316,7 +325,8 @@ fn pipeline(id: int, what: string) -> ptr {
 // The kind of each binding of the one set the three passes share: 0 the
 // parameters; 1 the lit grid written, 2 last frame's read, 3 the shadow
 // cascades; 4 the lit grid read, 5 the integral written; 6 the integral
-// read, 7 the scene's light, 8 its depth, 9 the fogged frame written.
+// read, 7 the scene's light, 8 its depth, 9 the fogged frame written; 10 the
+// sky's light.
 fn binding_kind(i: int) -> int {
     if i == 0 { return vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER }
     if i == 1 || i == 5 || i == 9 { return vk.DESCRIPTOR_TYPE_STORAGE_IMAGE }
@@ -367,7 +377,7 @@ fn make_sets() -> bool {
     d = vkdevice.device()
     sizes = calloc(3, sizeof(VkDescriptorPoolSize))
     kinds = [vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER, vk.DESCRIPTOR_TYPE_STORAGE_IMAGE, vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER]
-    counts = [1, 3, 6]
+    counts = [1, 3, 7]
     k = 0
     while k < 3 {
         size = (sizes + k * sizeof(VkDescriptorPoolSize)) as *VkDescriptorPoolSize
@@ -814,7 +824,10 @@ fn fill_params(block: ptr) {
         }
     }
     memset(g_params, 0, PARAMS_BYTES as long)
-    put4(P_LIGHTING_CHANGED, changed, 0.0, 0.0, 0.0)
+    share = g_sky_share
+    if vkdesc.sky_view(0) == null { share = 0.0 }
+    put(P_LIGHTING_CHANGED, changed)
+    put(P_SKY_SHARE, share)
     copy_from(block, vkscene.OFF_INVVIEWPROJECTION, P_INVVP, 64)
     copy_from(block, vkscene.OFF_PREVVIEWPROJECTION, P_PREVVP, 64)
     copy_from(block, vkscene.OFF_CASCADEMATRICES, P_CASCADES, 256)
@@ -876,6 +889,12 @@ fn write_set(set: @keep ptr, params: *HostBuffer, source_view: @keep ptr, source
     image_info(images + 7 * step, source_sampler, source_view, read)
     image_info(images + 8 * step, depth_sampler, depth_view, read)
     image_info(images + 9 * step, null, vktexture.view(g_out), general)
+    // Any picture where there is none: the share is 0 and it is not read.
+    if vkdesc.sky_view(0) != null {
+        image_info(images + 10 * step, vkdesc.sky_sampler(0), vkdesc.sky_view(0), read)
+    } else {
+        image_info(images + 10 * step, source_sampler, source_view, read)
+    }
     buffer = calloc(1, sizeof(VkDescriptorBufferInfo)) as *VkDescriptorBufferInfo
     buffer.buffer = params.buffer
     buffer.range = PARAMS_BYTES
@@ -969,7 +988,7 @@ run(commands: ptr, frame: int, source: int, w: int, h: int, depth_view: @keep pt
         g_volumes_fresh = false
     }
     // What the frame's passes wrote (the scene's light, its depth, the
-    // shadow cascades) and last frame's grid, seen by the compute passes.
+    // shadow cascades, the sky's light) and last frame's grid, seen by the compute passes.
     memory_barrier(commands, vk.PIPELINE_STAGE_ALL_GRAPHICS_BIT | compute, compute,
                    vk.ACCESS_COLOR_ATTACHMENT_WRITE_BIT | vk.ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | vk.ACCESS_SHADER_WRITE_BIT,
                    vk.ACCESS_SHADER_READ_BIT | vk.ACCESS_SHADER_WRITE_BIT)
