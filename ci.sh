@@ -41,6 +41,12 @@ if build tests/test_feet_kerbs.ae kerbs; then
     run kerbs.soleold kerbs AE3D_SOLE_OLD=1 &
     wait
 fi
+if build tests/test_crew_pool.ae crew; then
+    run crew.new crew AE3D_CREW_TRACE=1 &
+    run crew.free crew AE3D_CREW_TRACE=1 AE3D_LOCK_S=0 &
+    wait
+    for s in 0.02 0.04 0.1; do run crew.$s crew AE3D_LOCK_S=$s; done
+fi
 if build tools/probe_paced.ae paced; then
     for hz in 60 120; do
         run paced.$hz.locked paced P_HZ=$hz AE3D_LOCK_S=1 &
