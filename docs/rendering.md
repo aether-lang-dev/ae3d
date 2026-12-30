@@ -59,6 +59,12 @@ The feature list in full, with the reasoning behind each. The [README](../README
   normal map's averaged-away bumps widen its roughness (Toksvig's idea; the
   map's levels keep in their alpha how rough what they hide is), so a
   highlight over bumps finer than a pixel spreads instead of sparkling.
+  The light they take is the mean over them too, each bump turned from the
+  sun taking none (`bumps_lit`; #1449): lit by their mean slope alone, gravel
+  from afar was flat ground, a fifth too bright under a high sun and half as
+  bright as from near under a low one (`tests/test_bumps_far.ae`). A normal
+  map casts no shadow on itself, near or far. The sky's light still goes by
+  the mean slope.
 - **Instances as matrices or as points.** An instanced model carries a
   matrix, a colour and a phase per instance, or -- `model_enable_point_instancing`
   -- a position, a scale, a colour and a phase, and a particle's alpha, life
