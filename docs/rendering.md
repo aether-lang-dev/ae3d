@@ -3343,6 +3343,36 @@ whole at any distance and slant.
 
 ![Lamps in standing water, still and in rain of 25 mm an hour](images/rain-rings.png)
 
+**Water that stands.** Those rings are all there is on a road's film. Where water
+stands deeper, rain raises longer waves too, 2 to 6 cm, which last and cross one
+another (#2201). A surface says how deep it is:
+
+```aether
+core.material_set_water_depth(puddle, 0.009)   // metres; 0, the default, says nothing
+core.model_set_water_depth(m, 0.009)           // of every material of a model
+```
+
+| Rain, mm an hour | No depth stated, far off | 3.5 mm | 9 mm | Deep |
+|---|---|---|---|---|
+| 10 | 0.14 | 0.25 | 0.34 | 0.39 |
+| 25 | 0.17 | 0.28 | 0.38 | 0.44 |
+| 50 | 0.20 | 0.31 | 0.42 | 0.49 |
+
+*How rough the water is once its waves are too small to be seen: the fourth root
+of their mean square slope.* The deep column is Craeye, Sobieski and Bliven's fit
+to measured ring waves (1997), as Balasubramaniam and Ruf quote it (Remote Sensing
+of Environment 239, 2020); their own paper was not read. The thin ones are worked
+out and not measured: the fit, less what the bed's drag takes of each wave after
+linear wave theory, over clean water. Dirt or oil on it would leave more.
+
+As the rings, a pixel shows what it can of the waves and has the rest as
+roughness. They come and go with the rain, so a puddle is a mirror again when it
+stops, with nothing for the game to do but the depth. State the depth or a
+roughness that has the rain in it (`material_set_wet_roughness`), not both. A
+depth wets nothing: the scene's wetness, a game's own or the weather's, does.
+`tests/test_pool_waves.ae` holds the waves to that table and looks for any of them
+that comes again.
+
 `engine.shelter_stats(e)` counts the tiles, how often one was placed, its still
 layer drawn and copied, and what moves drawn over it. `tests/test_shelter.ae`
 holds the tiles to their numbers, `tests/test_shelter_drawn.ae` the drop under a
@@ -3785,7 +3815,23 @@ and the sun, before what is seen of it. So a cloud has a bright side and a dark
 one, its near puffs stand in the shade of those before them, and the ground, the
 grass and whatever else is lit under it are in its shade. Light goes on through
 smoke mostly the way it came, so with the sun behind it a cloud glows at its thin
-edges; what is sent on again and again is taken as Wrenninge's octaves take it.
+edges.
+
+It sends on as much as it takes in (#2177): over all the ways a white puff can be
+looked at it is a quarter as bright as a wall that faces the light, by as much as it
+hides. Light sent on once is all there is in a haze. What is sent on again and again
+needs smoke all round the place, so it goes by how thick the bank is along the
+light, before the place and behind it, which the grids hold too: a bank of many thin
+puffs is as bright on its lit side as the thick thing it is, 0.4 of a wall's under a
+sun at 30 degrees. Lamps are sent on by the same rule through the puff's own ball
+alone, so a puff in a headlight's beam has a bright side and glows against the
+lamp; what other smoke stops of a lamp is in no grid. Flakes and drops, which keep
+their edges (`core.model_set_soft` below 0), are lit as before.
+`tests/test_smoke_energy.ae` adds it up and holds it to photons counted through
+banks 0.1 to 8 deep, and `tests/test_smoke_drawn.ae` holds what is drawn to them, a
+ball and a bank of 1,400 puffs. A wide flat bank with the sun high over
+it is the one shape left too dark, by up to a half (#2188): nothing leaves such a
+bank by its sides, and the smoke is not asked how wide it is.
 
 What stands before a place is one read of a grid. Each frame the particles are
 shared out among three grids of 64 cells a side, one in another before the eye, of
@@ -3800,8 +3846,8 @@ It is there whenever there is such smoke and the key light is the sun, and costs
 nothing otherwise. `engine.set_smoke_light(e, false)`, or `AE3D_SMOKE_LIGHT=0`,
 turns it off. What it does not do: particles born and moved on the device
 (`gpu(true)`) are lit by it and are not in it; some 4,100 particles stand for
-all of them, the rest picked evenly; the water is not in its shade; lamps shine
-through smoke as before; and OpenGL lights smoke evenly.
+all of them, the rest picked evenly; the water is not in its shade; a lamp is not
+dimmed by the smoke before a puff; and OpenGL lights smoke evenly.
 
 ![A plume of smoke with the sun low on the right and with the sun behind it, lit evenly on the left and by what gets through it on the right](images/smoke-light.webp)
 
@@ -3816,8 +3862,7 @@ has shading rates (`VK_KHR_fragment_shading_rate`). The light, the cover the
 particle's picture gives and its fade where it meets a surface are one value a
 block, so a puff's own rim is in steps of a block. What stands before it is
 tested and what is behind it blended at every pixel, so a pole in front of a
-cloud keeps its edge, which drawing the cloud at half resolution and laying it
-back would not. A block across an edge of a pole fades by what is behind the
+cloud keeps its edge. A block across an edge of a pole fades by what is behind the
 pole; where a puff touches the pole itself, up to a block of the pole beside
 its outline fades by that too. `core.model_set_shade_size(m, 1)`
 shades a model at every pixel, 4 once for 4 by 4; `AE3D_NO_COARSE=1` turns
@@ -3825,6 +3870,36 @@ blocks off. 228 puffs over one another at 1920 by 1080 on an RTX 4070 Ti went
 from 17.8 ms, wet and with every ray on, to 3.7, and shaded a pixel at a time
 they take 11.5; the two pictures are 2 of 255 apart at the most. The path costs
 an opaque pixel 2 to 6 percent of its pass too (#2060).
+
+Many clouds one over another are drawn into a target of half the picture's size
+and laid over it once (#1959, `ae3d.cloudruns`, `ae3d.shaders.cloudlay`), as
+UE5's separate translucency and Unity's off-screen particles are. A puff then
+costs a quarter of the pixels, and one sample in place of the picture's four.
+What keeps the picture:
+
+- **Edges.** The small target has a depth of its own, of each four pixels the
+  nearest and the farthest by turns, as a chessboard, and each of the picture's
+  samples takes the four small pixels about it that lie as deep as it does. A
+  wire a pixel wide before a cloud stays a wire, and the cloud goes on up to it.
+- **Order.** What is see-through and overlaps such clouds on the screen, a pane
+  or a flame, is drawn before or after them as it was: the clouds between two of
+  those are one run, at most four runs a frame. What is beside them ends none.
+- **Light.** What a cloud gives and what it lets through are kept apart until
+  the lay, so the picture is no lighter and no darker.
+- **Motion.** A pixel has the motion of a puff that hides more than half of what
+  is behind it, and else what is behind it keeps its own, as without.
+
+By itself it is done where it pays: where the clouds of a run would fill the
+picture three times over. `vulkan.renderer_set_small_clouds(r, mode)` asks for it
+never (`SMALL_CLOUDS_NEVER`) or always (`SMALL_CLOUDS_ALWAYS`), and
+`renderer_small_clouds_laid(r)` is how many runs the last frame laid. It is for
+clouds shaded by blocks (`core.model_set_shade_size` 2 or 4, what a soft cloud
+has by itself) under a camera with perspective; the pipelines are made while
+frames go on, and until they are the clouds are drawn into the picture as before.
+
+A view that is seen small, a mirror or a map, can state a coarser block for its
+clouds: `engine.engine_view_set_cloud_blocks(e, view, 4)` shades them once for 4
+by 4 of its pixels, whatever the models ask, and 0 goes back to theirs.
 
 A CPU emitter moves its particles in the fixed step and writes them to its
 model once a frame, after the last of them (#1962), so a frame that holds three
@@ -4649,6 +4724,61 @@ foot of a wall, and the pass skips their pixels. Smoke or glass drawn over
 a road leaves the road's (`tests/test_ssr.ae`).
 
 ![Boards behind wet grass and a wet road: both mirrored them, now the road alone](images/wet-porous-reflection.png)
+
+**Water that is not still.** The film is as rough as still water, 0.05, until
+a game says how rough: only it knows how deep a puddle is and what stirs it.
+
+```aether
+core.material_set_wet_roughness(road, 0.3)     // the water over it; 0 is still water's own
+core.model_set_wet_roughness(m, 0.3)           // of every material of a model
+core.water_roughness(0.05, wind)               // still water under a wind, metres a second
+```
+
+A surface goes from the roughness it has dry to the one stated, by how much
+water lies on it (the wetness, less what its porosity takes in), so a stated
+0.35 is 0.35 where all of it is under water. It is one number in the material's
+own part of a draw, which is written every frame as it is: a game may state
+another each frame, and nothing is made or sent again for it. Models that share
+a material state it together, and two that state different ones are two draws.
+
+The rain's rings (#2012) are not in the number: where it rains the shader adds
+their slopes to whatever is stated, those too small for the picture as
+roughness, to the fourth power 0.00075 at 25 mm an hour and in proportion to
+the rate; and where a depth is stated, the waves of water that stands (below the
+rings, "Water that stands"). **State what the water has without them**: the wind,
+a car that has just gone through. A number measured with
+all of the rain in it has the rings twice, which is little on churned water
+(at 50 mm an hour 0.31 is drawn as 0.32 and 0.42 as 0.425) and much on still
+water (0.08 as 0.2). To take them out, state the fourth root of its fourth
+power less 0.00003 for each millimetre an hour.
+
+`core.water_roughness(still, wind)` is the wind's part, nothing without one: the
+slopes' mean square grows by 0.00512 for each metre a second at 12.5 m, as C.
+Cox and W. Munk measured it from the sun's glitter (JOSA 44, 1954, from 1 to
+14 m/s; read in the paper, and the same on the [Ocean Optics Web
+Book](https://www.oceanopticsbook.info/view/surfaces/cox-munk-sea-surface-slope-statistics)'s
+page), and adds to what the water has. Theirs is the open sea, where waves have room to grow. A
+puddle has none, and a road's film a millimetre deep hardly moves, so the
+engine does not put the scene's wind on them by itself: a game gives it as much
+of the wind as the water feels.
+
+What a rough film mirrors by ray (`engine.set_ray_reflections`) has two more
+settings:
+
+- **The roughness limit.** Rays fade out from half of it up to all of it. Under a
+  limit of 0.38, water stated 0.31 rough keeps three tenths of its ray's light and water
+  of 0.42 none: what they then mirror is the sky's and the probes'. A road that
+  is to go on mirroring what stands on it states a limit of its own, twice the
+  roughest its water gets (`core.material_set_reflection_limit(road, 0.84)`).
+- **Whether the reflections are filtered.** Without the filter one ray goes down
+  the middle of the lobe, as sharp at 0.42 as at 0.05: churned water then mirrors
+  a lamp dimmer and no wider. With `engine.set_glossy_reflections(e, true)` the
+  rays go all over the lobe and are filtered, and it is as wide as it is rough.
+
+The screen's reflection (`engine.set_ssr`)
+has a finish of its own, `engine.set_ssr_roughness`.
+`tests/test_wet_roughness.ae` holds water stated 0.35 rough to the picture of a
+dry surface that is.
 
 ### The camera
 

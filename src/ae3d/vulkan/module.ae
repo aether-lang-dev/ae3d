@@ -66,6 +66,8 @@ import ae3d.posing
 import ae3d.geometry
 import ae3d.picture
 import ae3d.lightgrid
+import ae3d.cloudruns
+import ae3d.cloudruns (CloudPlan)
 import ae3d.airgrid
 import ae3d.airgrid (AirGrid)
 import ae3d.decals
@@ -101,7 +103,7 @@ exports (
     request_capture, capture_ready, capture_pixels, capture_width, capture_height, snapshot, record_frame,
     renderer_pick_ask, renderer_pick_read, renderer_pick_ready, renderer_pick_pending, renderer_view_new, renderer_view_free, renderer_view_render, renderer_view_render_deferred, REFLECTION_PROBES, renderer_reflection_probe_add, renderer_reflection_probe_place,
     renderer_reflection_probe_remove, renderer_reflection_probe_recapture, renderer_reflection_probes, renderer_reflection_probe_face, renderer_reflection_level_mean,
-    renderer_reflection_probe_set_refresh, renderer_reflection_probe_set_hidden_layers, renderer_reflection_probe_set_shadows, renderer_view_texture, renderer_view_light, renderer_view_set_shadows, renderer_view_shadow_atlases, renderer_view_shadow_sizes,
+    renderer_reflection_probe_set_refresh, renderer_reflection_probe_set_hidden_layers, renderer_reflection_probe_set_shadows, renderer_view_texture, renderer_view_light, renderer_view_set_shadows, renderer_view_set_cloud_blocks, renderer_set_small_clouds, renderer_small_clouds_laid, SMALL_CLOUDS_NEVER, SMALL_CLOUDS_WHERE_IT_PAYS, SMALL_CLOUDS_ALWAYS, renderer_view_shadow_atlases, renderer_view_shadow_sizes,
     renderer_view_width, renderer_view_height, renderer_view_set_exposure, renderer_view_pixels, renderer_view_blit,
     live_shadow_targets, renderer_add_model, renderer_remove_model, renderer_set_overlay
 )
@@ -257,6 +259,10 @@ struct VKRenderer {
     batch_heads: ptr
     opaque_singles: ptr            // the opaque models drawn on their own this frame
     opaque_grass: ptr              // and the grass fields' levels, drawn after them (their stage, #1275)
+    cloud_plan: ptr                // *CloudPlan: which of them are drawn together into the clouds' small target
+    small_clouds: int              // SMALL_CLOUDS_*
+    small_clouds_laid: int         // the runs the last camera laid
+    cloud_blocks: int              // the least block a cloud is shaded by in the view being drawn; 0 for the window
     clear_singles: ptr             // and those the camera sees with a transparent surface
     last_seen_asks: int            // how many times a camera's frame asked of a model drawn on its own whether it is seen
     // The opaque depth prepass (ae3d.vkframe): 1 on, 0 off, -1 the device's
@@ -567,6 +573,8 @@ renderer_new() -> *VKRenderer {
     r.opaque_singles = list.new()
     r.opaque_grass = list.new()
     r.clear_singles = list.new()
+    r.cloud_plan = cloudruns.plan_new() as ptr
+    r.small_clouds = SMALL_CLOUDS_WHERE_IT_PAYS
     vkframe.set_guide_view(core.env_int("AE3D_GUIDE", 0))
     r.prepass = core.env_int("AE3D_PREPASS", 0 - 1)
     if r.prepass > 1 { r.prepass = 1 }
@@ -633,6 +641,8 @@ renderer_free(r: *VKRenderer) {
     if r.opaque_singles != null { list.free(r.opaque_singles) }
     if r.opaque_grass != null { list.free(r.opaque_grass) }
     if r.clear_singles != null { list.free(r.clear_singles) }
+    cloudruns.plan_free(r.cloud_plan as *CloudPlan)
+    r.cloud_plan = null
     if r.ray_later != null { list.free(r.ray_later) }
     if r.waiting != null { list.free(r.waiting) }
     if r.together != null { list.free(r.together) }
@@ -5778,6 +5788,13 @@ apply_emissive(r: *VKRenderer, material: *Material) {
     porous = 0.0
     if material != null { porous = material.porosity }
     vkdesc.set_float(vkscene.OFF_MATERIALPOROSITY, porous)
+    // How rough the water over it is: still water's where it says nothing.
+    water = core.WATER_ROUGHNESS
+    if material != null && material.wet_roughness > 0.0 { water = material.wet_roughness }
+    vkdesc.set_float(vkscene.OFF_MATERIALWETROUGHNESS, water)
+    depth = 0.0
+    if material != null { depth = material.water_depth }
+    vkdesc.set_float(vkscene.OFF_MATERIALWATERDEPTH, depth)
     if material != null {
         vkdesc.set_float(vkscene.OFF_MATERIALBRUSH, material.brush)
         vkdesc.set_float(vkscene.OFF_MATERIALGLASSIOR, material.glass_ior)
@@ -7030,8 +7047,12 @@ fn lay_smoke(r: *VKRenderer, key: *Light, cam: *Camera) {
 }
 
 // How the scene's shaders read it, into the current program's block.
-fn smoke_uniforms() {
-    set_row(vkscene.OFF_SMOKEACROSS, vksmoke.row(0))
+fn smoke_uniforms(r: *VKRenderer) {
+    across = vksmoke.row(0)
+    // No sun, no grids, and lamps go through smoke all the same: a quarter where
+    // there is 1 with the grids.
+    if !vksmoke.lit() && r.smoke_light { across.w = 0.25 }
+    set_row(vkscene.OFF_SMOKEACROSS, across)
     if !vksmoke.lit() { return }
     set_row(vkscene.OFF_SMOKEUP, vksmoke.row(1))
     set_row(vkscene.OFF_SMOKETOWARD, vksmoke.row(2))
@@ -7376,6 +7397,7 @@ struct VKView {
     frame: ptr              // vkframe's: the view's history
     kept: ptr               // *ViewKept
     texture: int            // the final image, as a material samples it
+    cloud_blocks: int       // the least block its clouds are shaded by (renderer_view_set_cloud_blocks)
     unshadowed: bool        // drawn with no shadow pass of its own (renderer_view_set_shadows)
     handle: int
     waiting_camera: *Camera // the camera it waits for the window's frame with, or null
@@ -7923,6 +7945,7 @@ renderer_view_render(r: *VKRenderer, handle: int, cam: *Camera, light: *Light) {
     if !r.probing && (v.lod_camera == 0 || v.lod_camera == core.LOD_CAMERAS - 1) { v.lod_camera = core.lod_camera_take() }
     g_view_slot = v.lod_camera
     r.view_drawn = handle
+    r.cloud_blocks = v.cloud_blocks
     r.own_light = vktargets.post_texture()
     r.own_texture = v.texture
     r.window_shadows = shadowed
@@ -7933,6 +7956,7 @@ renderer_view_render(r: *VKRenderer, handle: int, cam: *Camera, light: *Light) {
     r.viewing = false
     g_view_slot = 0
     r.view_drawn = 0
+    r.cloud_blocks = 0
     vkframe.set_shadows(shadowed)
     swap_kept(r, v.kept as *ViewKept)
     vkframe.view_frame_out(v.frame)
@@ -7959,6 +7983,29 @@ renderer_view_set_shadows(r: *VKRenderer, handle: int, on: bool) {
     v = view_of(r, handle)
     if v != null { v.unshadowed = !on }
 }
+
+// The least block of pixels a side a cloud (core.model_set_shade_size) is shaded
+// by in the view, 1, 2 or 4 (#1959); 0, as made, takes each cloud's own. A mirror
+// a few hundred pixels across shows no puff's grain, and pays then for its
+// clouds by the picture it makes of them and not by the window's.
+renderer_view_set_cloud_blocks(r: *VKRenderer, handle: int, pixels: int) {
+    v = view_of(r, handle)
+    if v == null { return }
+    v.cloud_blocks = if pixels > 2 { 4 } else { if pixels == 2 { 2 } else { 0 } }
+}
+
+// Whether clouds shaded by blocks of two pixels and more are drawn into a
+// target of half the size and laid over the scene (#1959): never, where so
+// many puffs lie over one another that it costs less than drawing them into
+// the scene itself (the default), or whenever it can be.
+const SMALL_CLOUDS_NEVER = 0
+const SMALL_CLOUDS_WHERE_IT_PAYS = 1
+const SMALL_CLOUDS_ALWAYS = 2
+renderer_set_small_clouds(r: *VKRenderer, mode: int) {
+    if mode >= SMALL_CLOUDS_NEVER && mode <= SMALL_CLOUDS_ALWAYS { r.small_clouds = mode }
+}
+// How many times the last camera drawn laid clouds so.
+renderer_small_clouds_laid(r: *VKRenderer) -> int { return r.small_clouds_laid }
 
 // The view's picture as RGBA bytes, top row first, `width` by `height`: the
 // pixels a material shows, read back (the device waited on). The buffer is
@@ -8692,7 +8739,7 @@ fn draw_camera(r: *VKRenderer, cam: *Camera, light: *Light) {
         }
         vkdesc.set_int(vkscene.OFF_REFLECTIONLAMPLIMIT, lamps)
         air_uniforms(r)
-        smoke_uniforms()
+        smoke_uniforms(r)
         k = k + 1
     }
     // The frame's values are all in: the camera's and the world's blocks of
@@ -8728,13 +8775,7 @@ fn draw_camera(r: *VKRenderer, cam: *Camera, light: *Light) {
     // What is blended, the farthest first: models are added in an order that
     // says nothing of where the camera stands (#2040).
     core.models_back_to_front(r.clear_singles, cam.position)
-    vkframe.begin_fragments(2)
-    i = 0
-    while i < list.size(r.clear_singles) {
-        draw_seen(r, list.get_raw(r.clear_singles, i) as *Model, true)
-        i = i + 1
-    }
-    vkframe.end_fragments(2)
+    draw_blended(r)
 
     if labels_ready { draw_world_text(cam) }
     phase_done(r, PHASE_TRANSPARENT)
@@ -9067,22 +9108,29 @@ draw_grass_set(r: *VKRenderer) {
 // Whether the prepass takes a model's opaque surfaces: none that drops
 // pixels -- a cut, a wound: the prepass has no pixel shader to drop them;
 // a cutout's prepass has one for its holes -- no impostor (its picture's
-// alpha is its shape), no crowd (drawn by its own path), no points, no
-// water. A mesh drawn as clusters is taken, by the cut its lit draw takes
+// alpha is its shape), no points, no water. A crowd posed from a bank is
+// taken where the device made its pipelines (#2193): left out, each of its
+// pixels was lit once for every figure standing behind it, half of what its
+// levels cost. A mesh drawn as clusters is taken, by the cut its lit draw takes
 // (draw_cut, #2121): left out, occlusion was worked out from what lies under
 // it and showed that through its skin. A mask or damage (#1128) is taken: it
 // changes a pixel's colour, never whether it is drawn, and runtime ground
 // masked for its blends was most of a frame's pixels lit again under
 // whatever stood on it.
 prepassable(m: *Model) -> bool {
-    return m != null && m.pose_bank == null && depth_takes(m)
+    if m == null || (m.pose_bank != null && !(vkframe.crowd_prepass() && vkmesh.skinned(m.vbo))) { return false }
+    return depth_takes(m)
 }
 
 // The same but for a crowd's posing: whether the prepass takes the still
 // levels of one posed from a bank (#2167), which are drawn as any instanced
-// model's.
+// model's, whether or not it takes the posed ones.
 fn depth_takes(m: *Model) -> bool {
-    if m.device_crowd != null { return false }
+    // A device's crowd (ae3d.vkcrowd) by its tiers, but for one drawn as its
+    // cluster cut whose picture has holes: that cut's prepass has no pixel
+    // shader.
+    if m.device_crowd != null &&
+       (m.pose_bank == null || !vkframe.crowd_prepass() || (m.cluster_draw >= 0 && cut_anywhere(m))) { return false }
     // The foreground's depth is its own, in the front of the range.
     if m.foreground { return false }
     // A cut, a fade, a section or a wound drops pixels the prepass (no
@@ -9164,7 +9212,7 @@ batch_glow(b: *VKBatch) -> bool {
 surface_state(r: *VKRenderer, m: *Model, material: *Material) -> int {
     if vkframe.solid_prepass() && m.meadow == null && !core.model_bends(m) { return 0 }
     set_material_uniforms(material)
-    set_blend_uniforms(m, material)
+    set_blend_uniforms(r, m, material)
     // Each group its own map, as its own colour: a group drawn with the one
     // the draw before it left bound -- or with none -- was shaded by another
     // surface's bumps.
@@ -9468,13 +9516,161 @@ draw_model_now(r: *VKRenderer, m: *Model, transparent_pass: bool) {
     vkframe.set_face_culling(core.face_culling())
 }
 
+// How large a block a cloud is shaded by: its own, or the view's where that is
+// more. What is no cloud keeps its pixels.
+shade_size_now(r: *VKRenderer, m: *Model, material: *Material) -> int {
+    size = core.model_shade_size(m, material)
+    if size > 1 && r.cloud_blocks > size { return r.cloud_blocks }
+    return size
+}
+
+// Whether the model is a cloud the small target can hold: blended points shaded
+// by blocks, of one material.
+fn small_cloud(r: *VKRenderer, m: *Model) -> bool {
+    if !m.is_instanced || geometry.inst_is_points(m.instances) == 0 || m.foreground || m.nearest_only { return false }
+    if core.model_group_count(m) > 0 || m.device_crowd != null || device_grass(m) { return false }
+    blend = core.surface_blend(m, m.material)
+    if blend != core.BLEND_ALPHA && blend != core.BLEND_ADD { return false }
+    return shade_size_now(r, m, m.material) >= 2
+}
+
+// About how many pixels of a target `w` by `h` its puffs fill, one over another:
+// of up to 64 of them, taken evenly, those before the camera `seen` is the
+// matrix of, `tall` the height of a metre a metre off, in pixels.
+fn cloud_pixels(m: *Model, seen: Mat4, tall: float, w: float, h: float) -> float {
+    count = core.model_instances_shown(m)
+    if count <= 0 { return 0.0 }
+    // Points the device moves are never here: a thousandth of the picture each.
+    if m.device_points != null || geometry.inst_point_data(m.instances) == null { return (count as float) * w * h * 0.001 }
+    to_clip = core.mat4_mul(seen, m.model_matrix)
+    points = (geometry.inst_point_data(m.instances) as f32[])[0..count * geometry.POINT_FLOATS]
+    step = (count + 63) / 64
+    taken = 0
+    sum = 0.0
+    i = 0
+    while i < count {
+        at = i * geometry.POINT_FLOATS
+        p = core.mat4_mul_v4(to_clip, Vec4 { x: points[at] as float, y: points[at + 1] as float, z: points[at + 2] as float, w: 1.0 })
+        size = points[at + 3] as float
+        taken = taken + 1
+        i = i + step
+        if p.w <= 0.05 || points[at + 8] <= 0.0 as f32 { continue }
+        side = size * tall / p.w
+        across = side / w
+        up = side / h
+        if p.x / p.w > 1.0 + across || p.x / p.w < 0.0 - 1.0 - across || p.y / p.w > 1.0 + up || p.y / p.w < 0.0 - 1.0 - up { continue }
+        if side > w { side = w }
+        high = side
+        if high > h { high = h }
+        sum = sum + side * high
+    }
+    return sum / (taken as float) * (count as float)
+}
+
+// Many clouds one over another fill the picture this many times before the
+// small target costs less than drawing them into the scene: its own depth, the
+// lay and the scene's pass begun again are paid for once a run.
+const CLOUD_FILL = 3.0
+// More blended models than this are drawn as they are.
+const CLOUD_MODELS = 1024
+
+// What is blended, in r.clear_singles' order, the runs of clouds that fill
+// enough of the picture through the small target.
+draw_blended(r: *VKRenderer) {
+    count = list.size(r.clear_singles)
+    p = r.cloud_plan as *CloudPlan
+    runs = 0
+    r.small_clouds_laid = 0
+    if r.small_clouds != SMALL_CLOUDS_NEVER && count > 0 && count <= CLOUD_MODELS && plan_clouds(r, p) && vkframe.clouds_ready() { runs = cloudruns.plan_runs(p) }
+    if runs == 0 {
+        vkframe.begin_fragments(2)
+        for i in 0..count {
+            draw_seen(r, list.get_raw(r.clear_singles, i) as *Model, true)
+        }
+        vkframe.end_fragments(2)
+        return
+    }
+    counted = vkframe.fragments_available()
+    vkframe.clouds_wait(true)
+    vkframe.begin_fragments(2, true)
+    run = 0
+    i = 0
+    while i < count {
+        into = false
+        if run < runs && i == cloudruns.plan_first(p, run) { into = vkframe.clouds_begin() }
+        if into {
+            after = cloudruns.plan_after(p, run)
+            while i < after {
+                draw_seen(r, list.get_raw(r.clear_singles, cloudruns.plan_at(p, i)) as *Model, true)
+                i = i + 1
+            }
+            vkframe.clouds_end(cloudruns.plan_corner(p, run, 0), cloudruns.plan_corner(p, run, 1), cloudruns.plan_corner(p, run, 2),
+                               cloudruns.plan_corner(p, run, 3))
+            r.small_clouds_laid = r.small_clouds_laid + 1
+            run = run + 1
+            // The last: what is left goes on with the scene to its end.
+            if run == runs && !counted { vkframe.clouds_wait(false) }
+        } else {
+            draw_seen(r, list.get_raw(r.clear_singles, cloudruns.plan_at(p, i)) as *Model, true)
+            i = i + 1
+        }
+    }
+    if counted { vkframe.clouds_wait(false) }
+    vkframe.end_fragments(2)
+}
+
+// The frame's plan (ae3d.cloudruns), and whether there is a run in it.
+fn plan_clouds(r: *VKRenderer, p: *CloudPlan) -> bool {
+    count = list.size(r.clear_singles)
+    some = false
+    for i in 0..count {
+        if small_cloud(r, list.get_raw(r.clear_singles, i) as *Model) { some = true }
+    }
+    if !some { return false }
+    w = vkframe.render_width() as float
+    h = vkframe.render_height() as float
+    seen = r.frame_view_projection
+    // The lengths of the matrix's rows: how far a metre goes across the screen
+    // and up it, a metre off.
+    across = sqrt(seen.m0 * seen.m0 + seen.m4 * seen.m4 + seen.m8 * seen.m8)
+    up = sqrt(seen.m1 * seen.m1 + seen.m5 * seen.m5 + seen.m9 * seen.m9)
+    away = sqrt(seen.m3 * seen.m3 + seen.m7 * seen.m7 + seen.m11 * seen.m11)
+    cloudruns.plan_begin(p)
+    for i in 0..count {
+        m = list.get_raw(r.clear_singles, i) as *Model
+        cloud = small_cloud(r, m)
+        pixels = 0.0
+        if cloud { pixels = cloud_pixels(m, seen, up * h * 0.5, w, h) }
+        c = m.bounding_center
+        q = core.mat4_mul_v4(seen, Vec4 { x: c.x, y: c.y, z: c.z, w: 1.0 })
+        reach = m.bounding_radius
+        near = q.w - reach * away
+        if m.device_points != null || m.device_crowd != null || device_grass(m) || m.foreground || near <= 0.05 {
+            cloudruns.plan_add(p, cloud, 0.0 - 1.0, 0.0 - 1.0, 1.0, 1.0, pixels)
+            continue
+        }
+        far = q.w + reach * away
+        cloudruns.plan_add(p, cloud, least_of((q.x - reach * across) / near, (q.x - reach * across) / far),
+                           least_of((q.y - reach * up) / near, (q.y - reach * up) / far),
+                           most_of((q.x + reach * across) / near, (q.x + reach * across) / far),
+                           most_of((q.y + reach * up) / near, (q.y + reach * up) / far), pixels)
+    }
+    least = CLOUD_FILL * w * h
+    if r.small_clouds == SMALL_CLOUDS_ALWAYS { least = 0.0 }
+    cloudruns.plan_make(p, least, vkframe.CLOUD_RUNS)
+    return cloudruns.plan_runs(p) > 0
+}
+
+fn least_of(a: float, b: float) -> float { return if a < b { a } else { b } }
+fn most_of(a: float, b: float) -> float { return if a > b { a } else { b } }
+
 // How the surface goes over the frame (core.surface_blend, #728): the
 // pipeline the draw takes -- added, for flames -- and what alpha the shader
 // writes.
-set_blend_uniforms(m: *Model, material: *Material) {
+set_blend_uniforms(r: *VKRenderer, m: *Model, material: *Material) {
     blend = core.surface_blend(m, material)
     vkframe.set_additive(blend == core.BLEND_ADD)
-    vkframe.set_shade_size(core.model_shade_size(m, material))
+    vkframe.set_shade_size(shade_size_now(r, m, material))
     vkdesc.set_int(vkscene.OFF_SURFACEBLEND, blend)
 }
 
