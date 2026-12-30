@@ -76,6 +76,7 @@ struct DrawMaterial {
     float rain;
     float reflection_limit;
     float grazing_loss;
+    vec2 sheet;
 };
 struct Eye {
     mat4 view_projection;
@@ -117,6 +118,7 @@ struct Draw {
     int last_places;
     int shelter;
     float shelter_fall;
+    int apart;
     vec4 streak;
     vec4 drift_low;
     vec4 drift_size;

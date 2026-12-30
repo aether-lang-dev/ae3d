@@ -952,9 +952,12 @@ bitmask of Therrien et al. 2023). The samples a thing gives count once, so
 the ground under a body held close over it goes as dark as it should: at the
 edge of a car's floor 50 mm up, where the rays take 79 % of the shown light,
 the screen's pass takes 67 %; it took 8 %. The depth does not say how thick a
-thing is; it is taken to be as deep as the reach is wide, and only what of it
-is in reach counts, so a large reach darkens a little of what stands well
-behind a body. The slice is another at each pixel and counts by how much of
+thing is: it is taken to be as deep as it is wide in the slice, half a metre at
+the most (a sixth of the reach where that is more), and that deep where one of
+its sides is not in sight. So a suspension arm near the lens is an arm and not
+a wall (#2149): the ground between three bars 2 to 4 cm thick, a metre from the
+eye, keeps 0.89 of the sky's light, where rays leave it 0.92 and the pass, with
+things as deep as the reach is wide, left it 0.39. The slice is another at each pixel and counts by how much of
 the normal lies in it, and the scene's shader reads the map through a 3 by
 3 tent that keeps to the surface; under the temporal pass or the vendor's
 upscaler it is another at each frame too. What it cannot find is what the
@@ -2661,6 +2664,123 @@ AE3D_RAIN=10 ./build/race_track` is one to look through.
 ![The same drops at rest, at 60, 120 and 250 km/h](images/visor-speeds.png)
 ![Dirt on it against a low sun, and a glove across](images/visor-dirt.png)
 
+#### Drops on glass in the scene (#2100, Vulkan)
+
+The same water lies on a sheet of thin glass that is part of the scene: a car's
+low screen seen from inside, a motorbike's, a canopy, a shop's window.
+
+```aether
+core.model_thin_glass(screen, 1.52, 0.92, 0.04)
+l = lens.on_glass(e, screen)      // null for a mesh with no U and V
+lens.set_rain(l, 20.0)
+lens.free(l)                      // before the model
+```
+
+The mesh lays its U and V once over the sheet, V 0 to 1 from one edge to the
+other, and its normals point to the weather. Its size in metres and its ways
+come from there and from its model's scale. The air over it is its model's own
+speed against the world's wind, and what pulls on the drops is gravity and the
+model's own push, so on a screen that leans back they stand while the car does
+and go up and over its edge as it drives; `set_air` states another. `wipe`,
+`splash`, `add_drop` and the rest are as they are before the eye, places in U
+and V.
+
+A drop is drawn with the glass: a cap of water that leans the glass's normal,
+so it glints as the glass does, and bends the eye's ray as it does before a
+lens. What it shows is traced along that ray where the device traces rays
+(`engine.set_ray_reflections`), so it is the scene the other way up; elsewhere
+it is the sky and the reflection probes. A pixel reads the drops only where it
+is less than 1.5 mm wide on the glass, fading from 0.8: a pane further off is
+drawn as dry glass, to the bit. A small drop, a few pixels across, takes four
+rays a pixel, since its way turns by a good part of the scene from one to the
+next.
+
+What is too fine to be told apart, the wet veil and the dirt that a lens before
+the eye shows, is not shown on a sheet; that is #2114. At 60
+m/s a screen is near clear for it: what is left there is too small for a drop.
+
+`benchmarks/bench_glass_drops` at 1920x1080 on an RTX 4070 Ti, medians, drops
+against dry glass: 0.12 ms for a screen of 0.9 by 0.1 m 0.6 m from the eye, 0.5
+for a pane that is all of the picture, nothing for one 6 m off. On the CPU the
+water steps in 0.12 ms a frame with 4096 drops at rest and in 0.5 to 0.6 at 60
+m/s. `tests/test_glass_drops.ae` holds the rest.
+
+![Rain on a low screen at rest and on a window, a street behind](images/glass-drops.png)
+
+### Mirrors: a second camera on a model's glass (#2119)
+
+`ae3d.mirror` puts a mirror on a model in one call:
+
+```aether
+import ae3d.mirror
+
+m = mirror.new(e, glass, mirror.MEDIUM)        // a flat one, on the model's flattest side
+door = mirror.new(e, door_glass, mirror.LOW, 1.4)   // one that bulges, 1.4 m round
+mirror.aim(door, eyes, behind)                 // turned as a driver turns it: eyes see behind
+```
+
+It is the mirror of the window's camera, from any place it goes to. The scene is
+drawn a second time, small, from the camera's image behind the glass, with the
+glass as the near plane and its edges as the picture's: nothing behind the glass
+is in it, and no pixel is drawn beside it. The image of an eye `d` metres before
+a glass of radius `R` stands at `d R / (2 d + R)` behind it and is as much nearer
+its middle, which is why a door mirror sees so wide.
+
+| Quality | Most lines | Reach | Levels | Shadows | Drawn |
+|---|---|---|---|---|---|
+| `mirror.LOW` | 128 | 120 m | as if 3 times as far | none | every third frame |
+| `mirror.MEDIUM` | 256 | 300 m | as if twice as far | none | every other frame |
+| `mirror.HIGH` | 512 | 1000 m | as the window's | its own | every frame |
+
+- The lines are the most it has: it is drawn as large as the glass is on the
+  screen, in one of three sizes, each half the last.
+- While the glass is out of the picture, hidden, or turned away, nothing is
+  drawn. One that a wall hides is still drawn.
+- Mirrors drawn every second or third frame take turns, by the order they were
+  made in.
+- `mirror.set_lines`, `set_reach`, `set_detail`, `set_shadows`, `set_every` and
+  `set_hidden_layers` change one part of the cost after the quality.
+- The model's texture coordinates are laid anew over the glass, and it shows the
+  view's light as its own: a material's colour and pictures are not seen. Let
+  the glass be a model of its own, and its housing another.
+- A mirror in a mirror shows its last picture there, laid for the window's
+  camera and not for the mirror's.
+
+`core.camera_set_shift(cam, x, y)` is what draws a picture through a pane from
+one side: the picture moved across its own plane, in halves of its width and
+height, as a view camera's lens is.
+
+![A flat mirror and one that bulges, in a room](images/mirrors.webp)
+
+*`examples/mirrors.ae`.*
+
+![Three mirrors in an open car, seen by its driver](images/mirrors-car.webp)
+
+*`AE3D_CAR=formula AE3D_HELMET=1 ./build/race_track`: a flat one on a stalk and
+one at each side that bulges, aimed for the eyes in the helmet.*
+
+The card's ms for the whole frame of that drive at 1920x1080, on an RTX 4070 Ti,
+the least of five runs taken in turns:
+
+| | None | One | Three |
+|---|---|---|---|
+| `mirror.LOW` | 1.14 | 1.18 | 1.23 |
+| `mirror.MEDIUM` | 1.14 | 1.24 | 1.31 |
+| `mirror.HIGH` | 1.14 | 1.58 | 1.70 |
+
+- They are means over the frames, so one drawn every third frame counts a third.
+- It is a small scene. What a mirror costs follows what its reach has in it, and
+  most of what HIGH adds is its own shadows and levels.
+- The processor's frame was 2.1 ms with none and between 1.9 and 2.1 with them,
+  which is what one run differs from the next by. The mirrors' own part is 0.03
+  ms for the three.
+- With no glass in the picture, `examples/mirrors.ae` looking the other way
+  (`AE3D_AWAY=1`): 0.44 ms on the card and 1.2 on the processor, with two and
+  with none.
+
+`tests/test_mirror.ae` holds where things stand in the glass, flat, bulging and
+turned, and how often and how large it is drawn.
+
 ### Tone mapping
 
 The default ACES fit maps each channel independently. To compare bright
@@ -3634,6 +3754,8 @@ painted on while the game runs, and a model's materials past the 63rd.
 percent of the wall itself, and `benchmarks/bench_mirror_room.ae` measures a
 room with a mirror.
 
+![A room with baked light and its image in the mirror on the far wall](images/mirror-room.png)
+
 ### Anisotropy: brushed metal and woven fibre (#1675, Vulkan)
 
 Metal that has been turned or brushed, and a fibre lying in a weave, draw a
@@ -3735,6 +3857,10 @@ in one mesh and one draw:
   level one), how many times it repeats a UV unit (or, for a triplanar
   material, the metres of a repeat) and its roughness factor. A material
   with layers draws them in place of its texture and normal map.
+- `core.model_set_layer_roughness(m, k, roughness)` and
+  `core.model_set_layer_scale(m, k, scale)` (`material_set_...`) change a
+  layer's number while the game runs, for the next draw and with no map read
+  again: a road that gets wet, smoother along the strips the water lies on.
 - `core.mesh_set_splat(mesh, i, w0, w1, w2, w3)` gives a vertex its
   weights of the four, taken over their sum. They ride in the mesh's
   second stream as four bytes, beside the second UV set and the colour; a
@@ -4442,7 +4568,19 @@ What is left out:
   them, each level cut by its own material;
 - the water, whose vertex shader raises its waves and whose draw is its
   own pass: the depth of its flat mesh would be the wrong surface;
-- impostors, crowds, cluster cuts and points, which draw by their own paths.
+- impostors, crowds and points, which draw by their own paths.
+
+A mesh drawn as clusters takes part, by the frame's own cut: the same commands
+over the same indices as its lit draw (#2121). Left out, the depth the
+occlusion is worked out from held what lies behind its skin, and a part 30 mm
+under a panel of 8,192 triangles or more showed through it as a dark block.
+`tests/test_cluster_prepass` holds the picture to the one of the mesh drawn
+whole, and `benchmarks/bench_cluster_prepass` times it.
+
+What is left out takes no reading of the occlusion worked out from that depth,
+which is of whatever lies behind it (#2134). A model that is cut, faded,
+sectioned or wounded, and glass, trace their own by ray where occlusion is by
+ray; a crowd, an impostor, points and the foreground have none.
 
 A masked model is still drawn on its own, not merged with others of its
 mesh and material: each has its own mask texture, read at its own place in

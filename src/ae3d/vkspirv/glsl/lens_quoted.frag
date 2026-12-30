@@ -14,12 +14,75 @@ layout(set = 0, binding = 3) uniform sampler2D far;
 layout(set = 0, binding = 4) uniform sampler2D near;
 layout(set = 0, binding = 5) uniform sampler2D depth;
 
+struct DropHere {
+    vec2 off;
+    float radius;
+    float steep;
+    float share;
+};
+
 vec4 ae3d_shaders_pane_drop_word(sampler2D drops, float at) {
     return texelFetch(drops, ivec2(vec2(mod(at, 256.0) + 0.5, floor(at / 256.0) + 0.5)), 0);
 }
 
 float ae3d_shaders_pane_word(float low, float high) {
     return floor(low * 255.0 + 0.5) + 256.0 * floor(high * 255.0 + 0.5);
+}
+
+DropHere ae3d_shaders_pane_drop_over(sampler2D drops, vec2 uv, float across) {
+    vec2 p = vec2(uv.x * across, uv.y);
+    vec2 off = vec2(0.0, 0.0);
+    float radius = 0.0;
+    float steep = 0.87;
+    float share = 1.0;
+    float top = 0.0;
+    float cell = 12288.0 + 4.0 * (min(floor(uv.y * 54.0), 53.0) * 96.0 + min(floor(uv.x * 96.0), 95.0));
+    vec4 two = vec4(0.0);
+    float k = 0.0;
+    while (k < 8.0) {
+        float one = 0.0;
+        if (mod(k, 2.0) < 0.5) {
+            two = ae3d_shaders_pane_drop_word(drops, cell + k * 0.5);
+            one = ae3d_shaders_pane_word(two.x, two.y);
+        } else {
+            one = ae3d_shaders_pane_word(two.z, two.w);
+        }
+        if (one < 0.5) {
+            break;
+        }
+        k = k + 1.0;
+        float from = (one - 1.0) * 3.0;
+        vec4 place = ae3d_shaders_pane_drop_word(drops, from);
+        vec4 size = ae3d_shaders_pane_drop_word(drops, from + 1.0);
+        float broad = ae3d_shaders_pane_word(size.x, size.y) * (0.5 / 65535.0);
+        float reach = ae3d_shaders_pane_word(size.z, size.w) * (0.5 / 65535.0);
+        vec2 rel = p - vec2((ae3d_shaders_pane_word(place.x, place.y) * (1.25 / 65535.0) - 0.125) * across, ae3d_shaders_pane_word(place.z, place.w) * (1.25 / 65535.0) - 0.125);
+        if (broad <= 0.0 || dot(rel, rel) > reach * reach * 2.09) {
+            continue;
+        }
+        vec4 way = ae3d_shaders_pane_drop_word(drops, from + 2.0);
+        float heading = ae3d_shaders_pane_word(way.x, way.y) * (6.2831853 / 65536.0);
+        float wx = cos(heading);
+        float wy = sin(heading);
+        float along = (rel.x * wx + rel.y * wy) / reach;
+        float beside = (rel.y * wx - rel.x * wy) / (broad * (1.0 + 0.35 * along * (1.0 - broad / reach)));
+        float round2 = max(along * along + beside * beside, 0.000001);
+        float lobes = (fract(way.w * 37.0) * 2.0 - 1.0) * along * beside * 2.0 / round2 + (fract(way.w * 91.0) * 2.0 - 1.0) * along * (along * along - 3.0 * beside * beside) / (round2 * sqrt(round2));
+        float told = floor(way.z * 255.0 + 0.5);
+        bool running = told > 127.5;
+        float stays = running ? (told - 128.0) / 127.0 : 1.0;
+        float uneven = 1.0 + 0.26 * lobes * stays;
+        float r2 = round2 * uneven;
+        if (r2 < 1.0 && (1.0 - r2) * broad * stays > top) {
+            top = (1.0 - r2) * broad * stays;
+            off = vec2(along * wx - beside * wy, along * wy + beside * wx) * sqrt(uneven);
+            radius = broad;
+            share = stays;
+            float leans = running ? 1.0 : told / 127.0;
+            steep = 0.87 + 0.1 * leans * along;
+        }
+    }
+    return DropHere(off, radius, steep, share);
 }
 
 float ae3d_shaders_pane_drop_bend(float lean) {
@@ -88,57 +151,11 @@ layout(location = 0) out vec4 FragColor;
 
 void main() {
     vec2 p = vec2(uv.x * pane.x, uv.y);
-    vec2 out_ = vec2(0.0, 0.0);
-    float radius = 0.0;
-    float steep = 0.87;
-    float share = 1.0;
-    float top = 0.0;
-    float cell = 12288.0 + 4.0 * (min(floor(uv.y * 54.0), 53.0) * 96.0 + min(floor(uv.x * 96.0), 95.0));
-    vec4 two = vec4(0.0);
-    float k = 0.0;
-    while (k < 8.0) {
-        float one = 0.0;
-        if (mod(k, 2.0) < 0.5) {
-            two = ae3d_shaders_pane_drop_word(drops, cell + k * 0.5);
-            one = ae3d_shaders_pane_word(two.x, two.y);
-        } else {
-            one = ae3d_shaders_pane_word(two.z, two.w);
-        }
-        if (one < 0.5) {
-            break;
-        }
-        k = k + 1.0;
-        float from = (one - 1.0) * 3.0;
-        vec4 place = ae3d_shaders_pane_drop_word(drops, from);
-        vec4 size = ae3d_shaders_pane_drop_word(drops, from + 1.0);
-        float broad = ae3d_shaders_pane_word(size.x, size.y) * (0.5 / 65535.0);
-        float reach = ae3d_shaders_pane_word(size.z, size.w) * (0.5 / 65535.0);
-        vec2 rel = p - vec2((ae3d_shaders_pane_word(place.x, place.y) * (1.25 / 65535.0) - 0.125) * pane.x, ae3d_shaders_pane_word(place.z, place.w) * (1.25 / 65535.0) - 0.125);
-        if (broad <= 0.0 || dot(rel, rel) > reach * reach * 2.09) {
-            continue;
-        }
-        vec4 way = ae3d_shaders_pane_drop_word(drops, from + 2.0);
-        float heading = ae3d_shaders_pane_word(way.x, way.y) * (6.2831853 / 65536.0);
-        float wx = cos(heading);
-        float wy = sin(heading);
-        float along = (rel.x * wx + rel.y * wy) / reach;
-        float beside = (rel.y * wx - rel.x * wy) / (broad * (1.0 + 0.35 * along * (1.0 - broad / reach)));
-        float round2 = max(along * along + beside * beside, 0.000001);
-        float lobes = (fract(way.w * 37.0) * 2.0 - 1.0) * along * beside * 2.0 / round2 + (fract(way.w * 91.0) * 2.0 - 1.0) * along * (along * along - 3.0 * beside * beside) / (round2 * sqrt(round2));
-        float told = floor(way.z * 255.0 + 0.5);
-        bool running = told > 127.5;
-        float stays = running ? (told - 128.0) / 127.0 : 1.0;
-        float uneven = 1.0 + 0.26 * lobes * stays;
-        float r2 = round2 * uneven;
-        if (r2 < 1.0 && (1.0 - r2) * broad * stays > top) {
-            top = (1.0 - r2) * broad * stays;
-            out_ = vec2(along * wx - beside * wy, along * wy + beside * wx) * sqrt(uneven);
-            radius = broad;
-            share = stays;
-            float leans = running ? 1.0 : told / 127.0;
-            steep = 0.87 + 0.1 * leans * along;
-        }
-    }
+    DropHere here = ae3d_shaders_pane_drop_over(drops, uv, pane.x);
+    vec2 out_ = here.off;
+    float radius = here.radius;
+    float steep = here.steep;
+    float share = here.share;
     vec4 mark = texture(marks, uv);
     vec3 light = vec3(0.0, 0.0, 0.0);
     float kept = 1.0;

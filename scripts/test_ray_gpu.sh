@@ -52,7 +52,7 @@ if ((jobs > 1)); then
     cat build/ray-gate/natives-build.log
     if build_has_warnings <build/ray-gate/natives-build.log; then exit 1; fi
 fi
-suites=(test_gi test_ray_shadows test_ray_occlusion test_ray_reflections test_morph test_environment test_sky_light test_particles_drawn test_scene_look test_pick test_pick_crowd test_quality test_backend_parity test_anisotropy test_tile_breakup test_reflection_probes test_vk_stages test_world_text test_overlay test_gpu_fxaa test_camera_path test_camera_roll test_device_crowd test_cluster_cut test_vk_prepass test_contact_history test_vk_fence_wait test_screen_stage test_depth_precision test_fog_height test_volumetric_fog test_clouds test_wind test_lit_hooks_drawn test_colour_grade test_hdr test_ssr)
+suites=(test_gi test_ray_shadows test_ray_occlusion test_ray_reflections test_morph test_environment test_sky_light test_particles_drawn test_scene_look test_pick test_pick_crowd test_quality test_backend_parity test_anisotropy test_tile_breakup test_reflection_probes test_vk_stages test_world_text test_overlay test_gpu_fxaa test_camera_path test_camera_roll test_device_crowd test_cluster_cut test_cluster_prepass test_vk_prepass test_contact_history test_vk_fence_wait test_screen_stage test_depth_precision test_fog_height test_volumetric_fog test_clouds test_wind test_lit_hooks_drawn test_colour_grade test_hdr test_ssr)
 pids=()
 next=0
 drain_builds() {
