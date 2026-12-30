@@ -117,6 +117,8 @@ struct WorldState {
     vec4 cloud_drift;
     vec4 dry[12];
     int dry_count;
+    float rain_rate;
+    float rain_clock;
 };
 struct Skin {
     int base;
@@ -177,6 +179,7 @@ struct DrawMaterial {
     float reflection_limit;
     float grazing_loss;
     vec2 sheet;
+    float sheet_faces;
 };
 uniform Draw draw;
 uniform DrawMaterial material;
@@ -434,6 +437,26 @@ float ae3d_shaders_lit_splash_left(vec3 p, int tile) {
     return mix(mix(e00, e10, sx), mix(e01, e11, sx), sy) * r3.w - dot(r2.xyz, p) - r2.w;
 }
 
+float ae3d_shaders_lit_splash_step(float a, float b) {
+    return abs(a) < abs(b) ? a : b;
+}
+
+vec3 ae3d_shaders_lit_splash_faces(vec3 p, int tile) {
+    int k = (tile - 1) * 4;
+    vec4 r0 = overhead.rows[k];
+    vec4 r1 = overhead.rows[k + 1];
+    vec4 r3 = overhead.rows[k + 3];
+    int last = int(r3.z) - 1;
+    int x = clamp(int((dot(r0.xyz, p) + r0.w)), 0, last);
+    int y = clamp(int((dot(r1.xyz, p) + r1.w)), 0, last);
+    int x0 = int(r3.x);
+    int y0 = int(r3.y);
+    float own = texelFetch(shelter_map, ivec2((x0 + x), (y0 + y)), 0).x;
+    float along = ae3d_shaders_lit_splash_step(texelFetch(shelter_map, ivec2((x0 + min(x + 1, last)), (y0 + y)), 0).x - own, own - texelFetch(shelter_map, ivec2((x0 + clamp(x - 1, 0, last)), (y0 + y)), 0).x);
+    float over = ae3d_shaders_lit_splash_step(texelFetch(shelter_map, ivec2((x0 + x), (y0 + min(y + 1, last))), 0).x - own, own - texelFetch(shelter_map, ivec2((x0 + x), (y0 + clamp(y - 1, 0, last))), 0).x);
+    return normalize((r0.xyz * along + r1.xyz * over) * r3.w - overhead.rows[k + 2].xyz);
+}
+
 uint ae3d_shaders_lit_splash_turn(int which) {
     return uint(which) * uint(-1640531527);
 }
@@ -477,17 +500,23 @@ StreakPlace ae3d_shaders_lit_splash_place(int which, vec3 point, float across, f
     if (kept.y <= kept.x) {
         return nowhere;
     }
+    vec3 faces = ae3d_shaders_lit_splash_faces(over, tile);
+    float breaks = smoothstep(0.3, 0.7, -dot(faces, way));
+    if (breaks <= 0.0 || ae3d_shaders_lit_splash_is_ring(which) && faces.y < 0.97) {
+        return nowhere;
+    }
     float age = clamp(1.0 - (point.y - draw.drift_low.y) / draw.drift_size.y, 0.0, 1.0);
     vec3 to_eye = eye.position - land;
     float off = max(length(to_eye), 0.0001);
     vec3 forward = to_eye / off;
-    vec3 side = cross(vec3(0.0, 1.0, 0.0), forward);
-    vec3 right = dot(side, side) > 0.000001 ? normalize(side) : vec3(1.0, 0.0, 0.0);
-    vec3 up = normalize(mix(vec3(0.0, 1.0, 0.0), cross(forward, right), forward.y * forward.y));
+    vec3 side = cross(faces, forward);
+    vec3 right = dot(side, side) > 0.000001 ? normalize(side) : normalize(cross(faces, vec3(0.0, 0.0, 1.0)));
+    float above = dot(faces, forward);
+    vec3 up = normalize(mix(faces, cross(forward, right), above * above));
     float grown = max(off * ae3d_shaders_lit_point_least() / max(across, 0.0001), 1.0);
     float reach = min(draw.drift_size.x, draw.drift_size.z) * 0.5;
     float inside = clamp((reach - length(land - draw.drift_low.xyz - draw.drift_size.xyz * 0.5)) / (reach * 0.3), 0.0, 1.0);
-    float many = inside / (grown * grown);
+    float many = inside * breaks / (grown * grown);
     float place = float((ae3d_shaders_lit_splash_turn(which) >> 8u)) / 16777216.0;
     float drawn = clamp((many * 1.15 - place) / max(many * 0.15, 0.000001), 0.0, 1.0);
     float own = 0.35 - 0.32 * log(1.0 - 0.96 * fract(place * 64.0));
@@ -496,8 +525,8 @@ StreakPlace ae3d_shaders_lit_splash_place(int which, vec3 point, float across, f
     float high0 = tall * grown * own * (0.75 + 0.5 * fract(place * 4096.0)) * (0.2 + 3.2 * age * (1.0 - age));
     float wide = ring ? across * grown * own * (0.2 + 1.8 * age) : wide0;
     float high = ring ? wide : high0;
-    vec3 stands = ring ? cross(right, vec3(0.0, 1.0, 0.0)) : up;
-    vec3 foot = ring ? vec3(0.0, 0.005 + 0.001 * off, 0.0) : up * (high0 * 0.5);
+    vec3 stands = ring ? cross(right, faces) : up;
+    vec3 foot = ring ? faces * (0.005 + 0.001 * off) : up * (high0 * 0.5);
     vec3 past = draw.streak.xyz - forward * dot(draw.streak.xyz, forward);
     float gone = length(past);
     vec3 dir = gone > 0.0001 ? past / gone : vec3(0.0);
@@ -826,6 +855,7 @@ void main() {
     }
     vec3 flip_next = vec3(0.0, 0.0, -1.0);
     vec2 tex_coord = inTexCoord;
+    vec4 splat = inSplat;
     if (draw.instanced != 0 && draw.points != 0) {
         vec4 point = ae3d_shaders_lit_drift_place(instanceModel[0]);
         particle_alpha = instanceExtras.x;
@@ -873,6 +903,7 @@ void main() {
             float sy = length(draw.model[1].xyz) * point.w;
             float sz = length(draw.model[2].xyz) * point.w;
             model_matrix = mat4(vec4(right * sx, 0.0), vec4(up * sy, 0.0), vec4(forward * sz, 0.0), vec4(point.xyz + up * (sy * draw.lift), 1.0));
+            splat = vec4(point.xyz + up * (sy * draw.lift), 0.5 * sy);
         }
         if (lands < 0.5 && draw.billboard != 3) {
             model_matrix = mat4(vec4(0.0), vec4(0.0), vec4(0.0), vec4(point.xyz, 1.0));
@@ -987,6 +1018,6 @@ void main() {
     MaskUV = mask_uv;
     ParticleAlpha = particle_alpha;
     FlipNext = flip_next;
-    Splat = inSplat;
+    Splat = splat;
     HookData = handed;
 }

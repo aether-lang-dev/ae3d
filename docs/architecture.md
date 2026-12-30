@@ -70,7 +70,7 @@ starts in that frame, before its first update, and is no part of this. A window 
 meanwhile goes at once: the driver finishes the pipelines it is making, no
 other is begun, the scripts not started yet are not started, and `engine.run`
 returns.
-`AE3D_START_TIMES=1` prints where a start's time went. `tests/test_start.ae`,
+`AE3D_START_TIMES=1` prints where a start's time went, and each other scene's. `tests/test_start.ae`,
 `tests/test_loading.ae`.
 
 ## Another scene
