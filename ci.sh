@@ -1,5 +1,22 @@
 #!/usr/bin/env bash
 # A throwaway, not for merging: what moved placed over the pool, its suites, and what the recording costs with and without.
+# The Windows leg builds the bench and the test for a machine with a card.
+case "$(uname -s) ${AE3D_CI_TIER:-}" in
+    MINGW*" platform"|MSYS*" platform"|UCRT*" platform")
+        out="${AE3D_PARITY_DUMP_FAILED:-parity-diag}"; mkdir -p "$out"; out=$(cd "$out" && pwd)
+        kept() { # DIR FILE NAME
+            ./build.sh "$2" "$3" > "$out/build_$1_$3.txt" 2>&1; echo "== $1 $3 build exit $? at $SECONDS s, warnings $(grep -c 'warning\[' "$out/build_$1_$3.txt")"
+            grep -nE "error" -A6 "$out/build_$1_$3.txt" | head -40
+            mkdir -p "$out/$1"; cp build/"$3".exe build/*.dll "$out/$1/"
+        }
+        kept new benchmarks/bench_record.ae record
+        kept new tests/test_passes_apart.ae apart
+        git fetch -q --depth 1 origin 0e4fef7d4b73891dbb87e0ecdd8c506544ef59de
+        git rm -rq --cached src > /dev/null; git checkout -f FETCH_HEAD -- src
+        kept old benchmarks/bench_record.ae record
+        ls -la "$out"/new "$out"/old
+        exit 1 ;;
+esac
 [ "$(uname -s) ${AE3D_CI_SHARD:-}" = "Linux 0/6" ] || { echo "nothing to do on this runner"; exit 0; }
 export AE3D_HIDDEN=1 AE3D_AUDIO=0
 out="${AE3D_PARITY_DUMP_FAILED:-parity-diag}"; mkdir -p "$out"; out=$(cd "$out" && pwd)
