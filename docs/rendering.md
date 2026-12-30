@@ -224,6 +224,9 @@ The feature list in full, with the reasoning behind each. The [README](../README
   `water.simulation_roughness(w)` says what the two come to. The lamps' paths
   of light take the same. The drawn waves do not follow this wind: they are
   the water's own settings. Both are saved in scene files.
+
+  ![A calm lake's glint, and one in 5 m/s of wind](images/water-glint-wind.webp)
+
 - **Water lit as the ground beside it is (#1190-#1194, Vulkan).** The sea's
   pixel shader reads the frame's camera and world sets as every lit surface
   does, with nothing copied: the sun's (or the moon's) cascades and the key
@@ -2711,6 +2714,8 @@ what blends is not in the depth they read. The disc is not held to `max_radius`,
 which is there for those passes' cost. A view has no depth of field, and its
 streaks are sharp; OpenGL's are too.
 
+![A storm before and after #2123 and #2101: standing, at 234 km/h, and through 5 degrees](images/rain-through-a-lens.webp)
+
 Nothing is drawn nearer the eye than `nearest` metres: a streak is gone there
 and whole at twice it. For a place that is dry inside, a car's cabin, a tent
 or a porch, `core.dry_box_set(k, centre, turn, half)` holds up to four turned
@@ -2848,6 +2853,8 @@ A texel is the edge's error: under the weather's rain, 150 m across, 0.3 m at
 512. Snow in a wind is asked for along 45 degrees at the flattest, as it is
 carried in under an eave; dust goes round everything and asks nothing. The dry
 boxes keep on as they did.
+
+![One picture many times over, and seven of many sizes with rings](images/splashes-apart.webp)
 
 **Splashes.** `core.model_set_splashes(m, life)` draws the points of a drift that
 asks for shelter where what falls comes down: each is a place on the surface the
