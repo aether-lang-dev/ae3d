@@ -957,7 +957,11 @@ the most (a sixth of the reach where that is more), and that deep where one of
 its sides is not in sight. So a suspension arm near the lens is an arm and not
 a wall (#2149): the ground between three bars 2 to 4 cm thick, a metre from the
 eye, keeps 0.89 of the sky's light, where rays leave it 0.92 and the pass, with
-things as deep as the reach is wide, left it 0.39. The slice is another at each pixel and counts by how much of
+things as deep as the reach is wide, left it 0.39. Looked straight down on, a
+thing shows its top alone and mostly stands on what is under it, so it is taken
+to be deeper than wide, up to ten times and the more the wider it is: the foot
+of a barrier a metre high seen from an aerial has 0.76 of the light, where rays
+leave 0.59. The slice is another at each pixel and counts by how much of
 the normal lies in it, and the scene's shader reads the map through a 3 by
 3 tent that keeps to the surface; under the temporal pass or the vendor's
 upscaler it is another at each frame too. What it cannot find is what the

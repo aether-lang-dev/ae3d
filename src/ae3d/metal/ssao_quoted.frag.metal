@@ -72,6 +72,10 @@ static float4 ae3d_shaders_ssao_seen_from(texture2d<float> depth, sampler ae_smp
     return float4(q - p, (view_projection * float4(q, 1.0)).w);
 }
 
+static float ae3d_shaders_ssao_depth_taken(float wide, float over, float radius) {
+    return min(wide * (1.0 + over * min(wide * 10.0, 10.0 - 1.0)), mix(max(0.5, radius / 6.0), radius * 2.0, over));
+}
+
 static float ae3d_shaders_ssao_swept(float3 d, float3 laid, float3 along, float side) {
     float high = dot(d, laid);
     float far = dot(d, along);
@@ -145,7 +149,7 @@ fragment ae_ssao_frag_out ae_ssao_fragment(
     float3 along = cross(laid, axis);
     uint filled = uint(0);
     float fine = radius / max(pixels * depth_of, 0.000001);
-    float deepest = max(0.5, radius / 6.0);
+    float over = smoothstep(0.7, 1.0, dot(n, toward));
     float side = 1.0;
     while (side > -2.0) {
         float ends = 1000000.0;
@@ -181,7 +185,7 @@ fragment ae_ssao_frag_out ae_ssao_fragment(
                 continue;
             }
             float reach = radius * (1.0 - 0.25 * fract(seed * 13.0 + f * 7.0));
-            float deep = min((outer - starts) * fine * w, deepest);
+            float deep = ae3d_shaders_ssao_depth_taken((outer - starts) * fine * w, over, radius);
             float nearer = dot(delta, toward);
             float apart = dot(delta, delta) - nearer * nearer;
             if (apart >= reach * reach) {
