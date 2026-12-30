@@ -2289,7 +2289,8 @@ over a second.
 
 *`benchmarks/bench_rain_rings.ae`, 16 lamps over a wet road in the rain, both
 filtered: by the lobe's own rays alone (left) and with one more sent at a lamp
-(right). 0.22 ms dearer at 1920x1080 on an RTX 4070 Ti.*
+(right). At 1920x1080 on an RTX 4070 Ti it is 0.18 ms dearer with 16 lamps and
+0.23 ms with 64: a pixel looks at 8 of the list a frame and at others in the next.*
 
 ![A thin post in a wet road, four times as bright: one ray a pixel, and filtered](images/glossy-post.webp)
 
@@ -2298,7 +2299,7 @@ every frame with one ray a pixel (left), a soft streak filtered (right).*
 
 `tests/test_glossy_reflections.ae` holds the edge's width against the mean of
 256 frames of bare rays, a still frame's grain and a moving camera's, and that
-post: what it does to a pixel of the road changes by 0.62 levels of 255 from a
+post: what it does to a pixel of the road changes by 0.65 levels of 255 from a
 frame to the next, and by 2.56 with one ray down the middle.
 
 #### A wet road beside measured ones (#2133)
@@ -2310,18 +2311,18 @@ and 2 to 4 m before it (`tests/test_wet_road.ae`; the road black, the sky even):
 |---|---|---|---|---|
 | **From a driver's eye** | | | | |
 | Roads as measured | 0.84 | 0.69 | 0.51 | 0.31 |
-| Ours, as rough as those, the mean of 64 frames of rays | 0.86 | 0.67 | 0.44 | 0.25 |
-| the same, filtered | 0.73 | 0.63 | 0.44 | 0.23 |
+| Ours, as rough as those, the mean of 64 frames of rays | 0.84 | 0.67 | 0.45 | 0.26 |
+| the same, filtered | 0.75 | 0.66 | 0.41 | 0.23 |
 | the same, filtered, before #2133 | 0.39 | 0.36 | 0.22 | 0.12 |
-| Ours, uneven stones under water, filtered | 0.78 | 0.67 | 0.44 | 0.23 |
+| Ours, uneven stones under water, filtered | 0.79 | 0.66 | 0.44 | 0.23 |
 | the same before, its bumps a centimetre apart | 0.83 | 0.96 | 0.96 | 0.89 |
 | Any of them, one ray down the middle | 1.00 | 1.00 | 0.99 | 1.00 |
 | **Looked down on** | | | | |
 | Roads as measured | 0.63 | 0.37 | 0.18 | 0.06 |
-| Ours, as rough as those, the mean of 64 frames of rays | 0.57 | 0.33 | 0.16 | 0.05 |
-| the same, filtered | 0.53 | 0.30 | 0.14 | 0.04 |
+| Ours, as rough as those, the mean of 64 frames of rays | 0.56 | 0.33 | 0.16 | 0.05 |
+| the same, filtered | 0.52 | 0.30 | 0.14 | 0.04 |
 | the same, filtered, before #2133 | 0.37 | 0.21 | 0.10 | 0.03 |
-| Ours, uneven stones under water, filtered | 0.57 | 0.30 | 0.14 | 0.04 |
+| Ours, uneven stones under water, filtered | 0.56 | 0.30 | 0.15 | 0.05 |
 | the same before, its bumps a centimetre apart | 0.91 | 0.61 | 0.31 | 0.08 |
 
 - The roads are those of K. Sorensen,
