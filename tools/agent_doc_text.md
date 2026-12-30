@@ -79,7 +79,9 @@ An axis is given as its driver would, before the calibration: a pedal is often
 1 let go and -1 pressed. `input.get` answers both, each axis's `raw` and
 `value`. A device's key is what the bindings name it by
 ([joysticks.md](joysticks.md)): give the key of the player's wheel, plugged in
-or only remembered, to drive what is bound to it.
+or only remembered, to drive what is bound to it. If that wheel is plugged in,
+the made one stands in for it: the player's own is not read until `unplug` or
+`clear`, so the two cannot steer at once.
 
 `snapshot` answers when the file is on disk, not when the request was accepted.
 
