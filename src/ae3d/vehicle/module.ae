@@ -66,8 +66,10 @@
 //   it (set_ignition_cut, for a game with a law of its own, a launch's or a
 //   shift's). A speed limiter (set_speed_limiter, a pit lane's) holds a
 //   road speed by it: none missing LIMITER_BAND under that speed, in
-//   proportion between, all at it. It cuts and never brakes: downhill, or
-//   coming in faster, the car slows as its drag and its engine slow it.
+//   proportion between, all at it, told by the speed the car comes to once
+//   its driven wheels and engine roll with it (rolled_speed). It cuts and
+//   never brakes: downhill, or coming in faster, the car slows as its drag
+//   and its engine slow it.
 //
 // The wheels' spin and the drivetrain are one small system of rotating
 // bodies -- the engine, the wheels -- coupled by the clutch, the gearbox
@@ -128,7 +130,7 @@ exports (
     Vehicle, VehicleSpec, Corner, Aero, Drivetrain, WheelReading,
     spec_new, spec_free, spec_corner, spec_formula, formula_mass, formula_inertia, spec_gt, gt_mass, gt_inertia, set_corner, set_tyre_ride, set_wheel_cast, set_torque_curve, set_gears,
     vehicle_new, vehicle_free, step, step_own, press_ground,
-    set_ignition_cut, ignition_cut, set_speed_limiter, speed_limiter, engine_cut, LIMITER_BAND,
+    set_ignition_cut, ignition_cut, set_speed_limiter, speed_limiter, rolled_speed, engine_cut, LIMITER_BAND,
     set_throttle, set_brake, set_steer, set_clutch, set_gear, set_wing, set_surface_grip, set_surface_drag,
     set_surface_smoke, set_surface_marks, surface_grip, surface_drag, surface_smoke, surface_marks,
     speed, rpm, gear, gear_count, downforce, drag, wheel, wheel_load, wheel_spin, wheel_tyre, wheel_local, wheel_push, wheel_push_at, wheel_side_push, wheel_side_push_at,
@@ -183,9 +185,8 @@ const STATE_FLOATS = 88             // the car's own state (save, restore): 10, 
 const CUT_FLOATS = 3                // the ignition cut: the game's, the speed limiter's speed and its cut now
 
 // The speed limiter's band (m/s): it cuts nothing this far under its speed
-// and everything at it. A car gaining a m/s^2 at full power closes on its
-// speed with a time constant of LIMITER_BAND / a, 33 ms at 15 m/s^2, so
-// it comes up to it and not past it at any step shorter than that.
+// and everything at it. Where a step at full pull gains more, the band is
+// that gain (limiter_cut), or the car would step over it.
 const LIMITER_BAND = 0.5
 
 // Damage (#1260).
@@ -1052,14 +1053,74 @@ ignition_cut(v: *Vehicle) -> float { return v.ignition }
 set_speed_limiter(v: *Vehicle, speed: float) {
     v.limit = speed
     if v.limit < 0.0 { v.limit = 0.0 }
-    v.limit_cut = limiter_cut(v)
+    v.limit_cut = limiter_cut(v, 0.0)
 }
 speed_limiter(v: *Vehicle) -> float { return v.limit }
 
-// What the speed limiter cuts at the car's speed now (LIMITER_BAND).
-limiter_cut(v: *Vehicle) -> float {
+// The road speed (m/s forward) the car comes to once its driven wheels and
+// its engine roll with it, with nothing more pushing it: its speed, where
+// they do or lag it. Wheels held at a 12% slip at 33 m/s turn 4 m/s faster
+// than the road, and with the engine behind them in first they are as good as
+// 121 kg to a formula car's 600: cut whole there, it went on gaining 0.2 m/s
+// (#2191).
+rolled_speed(v: *Vehicle) -> float {
+    now = speed(v)
+    kept, moved = rolling_mass(v)
+    if moved <= 0.0 { return now }
+    rolled = kept / moved
+    if rolled > now { return rolled }
+    return now
+}
+
+// The car's momentum forward (N s) with its driven wheels' and its engine's
+// spin told at the road, and the mass (kg) they come to together. No mass
+// for a chassis with none of its own.
+rolling_mass(v: *Vehicle) -> (float, float) {
+    mass = dynamics.body_get_mass(v.body)
+    if mass <= 0.0 { return 0.0, 0.0 }
+    d = &v.spec.drive
+    kept = mass * speed(v)
+    moved = mass
+    left = 2
+    if d.driven == DRIVE_FRONT { left = 0 }
+    k = left
+    while k < left + 2 {
+        r = wheel_radius(v, k)
+        turned = spec_corner(v.spec, k).inertia / r
+        kept = kept + turned * wheel_of(v, k).spin
+        moved = moved + turned / r
+        k = k + 1
+    }
+    if v.clutch > 0.0 {
+        arm = overall_ratio(v) / driven_radius(v)
+        kept = kept + d.inertia * arm * v.engine_spin
+        moved = moved + d.inertia * arm * arm
+    }
+    return kept, moved
+}
+
+// The driven wheels' mean rolling radius.
+driven_radius(v: *Vehicle) -> float {
+    left = 2
+    if v.spec.drive.driven == DRIVE_FRONT { left = 0 }
+    return 0.5 * (wheel_radius(v, left) + wheel_radius(v, left + 1))
+}
+
+// What the speed limiter cuts for a step of `dt`. Told by rolled_speed, which
+// only what the engine makes raises, and by as much whether the tyres slip or
+// not: with a band no narrower than a step's gain at full pull, a step ends at
+// the limiter's speed at the most, whatever its length.
+limiter_cut(v: *Vehicle, dt: float) -> float {
     if v.limit <= 0.0 { return 0.0 }
-    return clamp((speed(v) - v.limit) / LIMITER_BAND + 1.0, 0.0, 1.0)
+    band = LIMITER_BAND
+    _kept, moved = rolling_mass(v)
+    if moved > 0.0 {
+        r = v.engine_spin * RPM
+        pull = curve_at(&v.spec.drive, r) * health_share(v, r) * overall_ratio(v) / driven_radius(v)
+        gain = pull / moved * dt
+        if gain > band { band = gain }
+    }
+    return clamp((rolled_speed(v) - v.limit) / band + 1.0, 0.0, 1.0)
 }
 
 // The share of the engine's firings that miss now, the game's cut or the
@@ -1677,7 +1738,7 @@ step_own(v: *Vehicle, dt: float) {
     air_speed = math.dot(math.sub(velocity, v.air_velocity), ahead)
 
     // The speed limiter's cut for the step, at the speed it begins with.
-    v.limit_cut = limiter_cut(v)
+    v.limit_cut = limiter_cut(v, dt)
 
     // The struts: where each wheel meets the ground, and the load.
     lengths = (v.lengths as float[])[0..WHEELS]
