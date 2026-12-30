@@ -8,3 +8,13 @@ the body and a limp times its steps at 20 poses a second or more.
 so a far tier is 15 poses a second and not 30 at twice the cost. The back laid
 on a cover's wall follows at the same pace at any step
 (`engine.fixed_seconds` is new). (#2200)
+
+### A runner's skirt and hair hang behind
+
+A spring chain was pulled to where its goal ends a step from where its tail
+began it, so the way the figure itself went in the step (67 mm at 4 m/s) pulled
+every chain forward: in a model of one skirt joint at 60 steps a second, 36 mm
+ahead of a steady runner, where the air holds it 29 mm behind. Both are read at
+one moment now, and steps longer than a 60th of a second are taken in parts, so
+30 poses a second swing a chain as 60 do. Hair, skirts and straps move
+differently on every moving figure. (#2200)
