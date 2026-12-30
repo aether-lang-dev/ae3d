@@ -1636,9 +1636,17 @@ from the motion vectors the scene pass already writes for the temporal pass.
 - **`samples`** is the taps each pixel takes along it (8 by default, 1 to
   64).
 
+- **`engine.set_motion_blur_camera(e, share)`** (or
+  `AE3D_MOTION_BLUR_CAMERA`, #2130) is how much of the camera's own motion
+  streaks, 1 (all of it) by default. At 0 a still thing is sharp in any pan,
+  turn or zoom, and a moving one streaks by its way through the world: for a
+  view that pans to be read, a map or a yard seen from above. Between, that
+  share of it. What rides with the camera (a hand, a cockpit) moves through the
+  world too, so leave it at 1 for a first-person view.
+
 They are on the scene's **Rendering** component beside depth of field:
-`motion blur`, `motion blur shutter`, `motion blur max`, `motion blur samples`
-and `motion blur time`; the scene file and a view carry them as depth of
+`motion blur`, `motion blur shutter`, `motion blur max`, `motion blur samples`,
+`motion blur time` and `motion blur camera`; the scene file and a view carry them as depth of
 field's are carried.
 
 A wheel at racing speed turns more than half its spokes' spacing in a frame,
@@ -1658,10 +1666,15 @@ as well, it blurs by its travel alone.
 
 It runs after the temporal pass (or DLSS) and before a program's own pass and
 the composite, in the scene's light, so a bright streak is bright and the
-tone curve is applied once. Five quoted passes (`ae3d.shaders.motionblur`,
+tone curve is applied once. Its quoted passes (`ae3d.shaders.motionblur`,
 with the MSL), the reconstruction filter of McGuire et al. (I3D 2012) in its
 tile form (Guertin et al., HPG 2014) with Jimenez's weights (SIGGRAPH 2014):
 
+- **`mb_own`**: only where the camera's share is under 1, the motion vectors
+  with the rest of the camera's motion taken off. What a still point there
+  would have moved comes from the depth and the two frames' cameras. The
+  passes after it read these vectors in place of the scene's, so the tiles and
+  the gather agree.
 - **`mb_tile_rows`**, **`mb_tiles`**: for each tile of 20 pixels, its longest
   streak and its shortest, along each row of the tile and then down its
   rows. One pass a tile ran a fragment a tile, too few to keep the GPU busy,
