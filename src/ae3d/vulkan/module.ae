@@ -54,6 +54,7 @@ import ae3d.vkpipes
 import ae3d.vkorder
 import ae3d.vklanes
 import ae3d.jobs
+import aephysics.native
 import ae3d.vkframe
 import ae3d.shaders.upscaletime
 import ae3d.vkcompute
@@ -3209,19 +3210,31 @@ soft_drawn(m: *Model) -> bool {
 }
 
 wants_scene_depth(r: *VKRenderer) -> bool {
-    count = list.size(r.models)
-    i = 0
-    while i < count {
-        m = list.get_raw(r.models, i) as *Model
-        if m != null && m.visible && core.shader_valid(&m.shader) && m.shader.kind == core.SHADER_WATER {
-            return true
+    g_depth_wanted = 0
+    jobs.parallel_for(depth_wanted_over, list.size(r.models), LOOK_LEAST, r as ptr)
+    return g_depth_wanted != 0
+}
+var g_depth_wanted = 0             // atomic: a model that wants it was found
+
+fn depth_wanted_over(start: int, end: int, _worker: int, context: ptr) {
+    r = context as *VKRenderer
+    if native.atomic_load((&g_depth_wanted) as ptr) != 0 { return }
+    i = start
+    while i < end {
+        if reads_scene_depth(list.get_raw(r.models, i) as *Model) {
+            native.atomic_store((&g_depth_wanted) as ptr, 1)
+            return
         }
-        if m != null && m.visible && soft_drawn(m) { return true }
-        // Seen through what hides it (#1117): the overlay reads the depth.
-        if core.model_marked(m) && m.xray.w > 0.0 { return true }
         i = i + 1
     }
-    return false
+}
+
+fn reads_scene_depth(m: *Model) -> bool {
+    if m == null { return false }
+    if m.visible && core.shader_valid(&m.shader) && m.shader.kind == core.SHADER_WATER { return true }
+    if m.visible && soft_drawn(m) { return true }
+    // Seen through what hides it (#1117): the overlay reads the depth.
+    return core.model_marked(m) && m.xray.w > 0.0
 }
 
 // Whether a water surface -- the one shader that reads the scene's depth
@@ -3323,15 +3336,7 @@ render_shadow_pass(r: *VKRenderer, light: *Light, cam: *Camera) {
                 _t = casts_tile(k, 0, (k % 2) * tile, (k / 2) * tile, tile, space)
                 k = k + 1
             }
-            kind = 0
-            while kind < SHADOW_KINDS {
-                k = 0
-                while k < cascades.COUNT {
-                    casts_add(r, kind, k, LAYER_ALL)
-                    k = k + 1
-                }
-                kind = kind + 1
-            }
+            casts_all(r, LAYER_ALL, true)
             casts_drawn(r)
             // The lit pass's vertex stage reads the nearest cascade's matrix.
             r.shadow_space = cascades.matrix(c, 0)
@@ -3703,6 +3708,7 @@ struct Met {
     tiles: long                    // a bit a tile (met_bit)
     kind: int                      // its pipeline's (shadow_kind)
     moves: bool                    // moves_in
+    plain: bool                    // any thread may draw it, and nothing is to be made for it
 }
 var g_met: ptr = null              // Met[g_met_room]
 var g_met_room = 0
@@ -3788,6 +3794,7 @@ fn met_over(start: int, end: int, _worker: int, context: ptr) {
         m = it.model as *Model
         it.kind = shadow_kind(m)
         it.moves = moves_in(g_met_set, m)
+        it.plain = weight_of_plain(m) > 0
         it.tiles = 0
         if it.kind != SHADOW_CROWD { it.tiles = met_tiles(r, m) }
         i = i + 1
@@ -3937,6 +3944,119 @@ fn casts_add(r: *VKRenderer, kind: int, tile: int, layer: int) {
         }
         i = i + 1
     }
+}
+
+// Every tile of the pass and every kind of caster (all but the crowds without
+// `crowds`), each kind into each tile in turn, as casts_add would give them one
+// after the other. There a moving scene's thousand casters were gone through for
+// each of forty faces, most of which hold a dozen of them; here they are gone
+// through twice, to count what each tile takes and to put it there.
+const CAST_BITS = 64
+var g_cast_places: ptr = null      // int[SHADOW_KINDS * CAST_BITS]: where a kind's next in a tile goes
+var g_cast_of_bit: ptr = null      // int[CAST_BITS]: the tile a bit of Met's tiles is, below 0 for none
+fn casts_all(r: *VKRenderer, layer: int, crowds: bool) {
+    tiles = g_cast_tile_count
+    if tiles == 0 || tiles > CAST_BITS { return }
+    if g_cast_places == null {
+        g_cast_places = calloc(SHADOW_KINDS * CAST_BITS, 4)
+        g_cast_of_bit = calloc(CAST_BITS, 4)
+    }
+    places = (g_cast_places as int[])[0..SHADOW_KINDS * CAST_BITS]
+    of_bit = (g_cast_of_bit as int[])[0..CAST_BITS]
+    for i in 0..places.len { places[i] = 0 }
+    for i in 0..of_bit.len { of_bit[i] = 0 - 1 }
+    long wanted = 0
+    for k in 0..tiles {
+        t = cast_tile_at(k)
+        bit = t.a
+        if g_cast_mode == 1 { bit = t.a * lampshadows.FACES + t.b }
+        of_bit[bit] = k
+        wanted = wanted | ((1 as long) << bit)
+    }
+    singles = list.size(caster_singles(r, g_cast_set))
+    batches = caster_batches(r, g_cast_set)
+    merged = caster_batch_count(r, g_cast_set)
+    for i in 0..singles {
+        it = met_at(i)
+        if it.kind == SHADOW_CROWD && !crowds { continue }
+        if (it.tiles & wanted) != 0 && in_layer(it, layer) { casts_placed(null, false, it.tiles & wanted, it.kind, 0) }
+    }
+    for i in 0..merged {
+        batch = list.get_raw(batches, i) as *VKBatch
+        reached = batch_met(batch, i, layer) & wanted
+        if batch.count > 1 && batch.handle == 0 { reached = 0 }
+        if reached != 0 { casts_placed(null, true, reached, SHADOW_PLAIN, 0) }
+    }
+    next = g_cast_count
+    for i in 0..places.len {
+        n = places[i]
+        places[i] = next
+        next = next + n
+    }
+    while g_cast_room < next {
+        g_casts = doubled(g_casts, g_cast_room, sizeof(Cast))
+        g_cast_room = g_cast_room * 2 + 64
+    }
+    g_cast_count = next
+    wide = passes_wide()
+    for i in 0..singles {
+        it = met_at(i)
+        if it.kind == SHADOW_CROWD && !crowds { continue }
+        if (it.tiles & wanted) == 0 || !in_layer(it, layer) { continue }
+        weight = 1
+        if !it.plain || !wide { weight = caster_weight(r, it.model as *Model) }
+        casts_placed(it.model, false, it.tiles & wanted, it.kind, weight)
+    }
+    for i in 0..merged {
+        batch = list.get_raw(batches, i) as *VKBatch
+        reached = batch_met(batch, i, layer) & wanted
+        if reached == 0 { continue }
+        first = batch.first as *Model
+        if batch.count == 1 {
+            casts_placed(first as ptr, false, reached, SHADOW_PLAIN, caster_weight(r, first))
+        } else if batch.handle != 0 {
+            weight = 1
+            if !material_ready(r, first.material) { weight = 0 - 1 }
+            casts_placed(batch as ptr, true, reached, SHADOW_PLAIN, weight)
+        }
+    }
+}
+
+// One caster into each of the tiles of `reached`: counted there where `weight` is
+// 0, put in its place otherwise.
+fn casts_placed(thing: @keep ptr, merged: bool, reached: long, kind: int, weight: int) {
+    places = (g_cast_places as int[])[0..SHADOW_KINDS * CAST_BITS]
+    of_bit = (g_cast_of_bit as int[])[0..CAST_BITS]
+    left = reached
+    bit = 0
+    while left != 0 && bit < CAST_BITS {
+        if (left & 1) != 0 {
+            at = kind * CAST_BITS + of_bit[bit]
+            if weight != 0 {
+                c = cast_at(places[at])
+                c.thing = thing
+                c.merged = merged
+                c.tile = of_bit[bit]
+                c.weight = weight
+            }
+            places[at] = places[at] + 1
+        }
+        left = left >> 1
+        bit = bit + 1
+    }
+}
+
+fn in_layer(it: *Met, layer: int) -> bool { return layer == LAYER_ALL || (layer == LAYER_MOVING) == it.moves }
+
+// The tiles any member of batch `i` reaches; none where it is of the other
+// layer: its members move or stand together (shadow_batch_for).
+fn batch_met(batch: *VKBatch, i: int, layer: int) -> long {
+    long reached = 0
+    if batch.count == 0 { return reached }
+    member = (g_met_first as int[])[0..g_met_batch_room][i]
+    if !in_layer(met_at(member), layer) { return reached }
+    for j in member..member + batch.count { reached = reached | met_at(j).tiles }
+    return reached
 }
 
 // What a caster weighs, below zero for one the frame's own thread must draw.
@@ -4157,15 +4277,7 @@ draw_lamp_faces(r: *VKRenderer) {
         }
         tile = tile + 1
     }
-    kind = 0
-    while kind < SHADOW_KINDS {
-        k = 0
-        while k < moving_faces && (kind != SHADOW_CROWD || !vkrays.shadows_now()) {
-            casts_add(r, kind, k, LAYER_MOVING)
-            k = k + 1
-        }
-        kind = kind + 1
-    }
+    casts_all(r, LAYER_MOVING, !vkrays.shadows_now())
     casts_drawn(r)
     vkframe.shadow_end()
 }
@@ -4283,15 +4395,7 @@ draw_shelter(r: *VKRenderer, cam: *Camera) {
             }
             k = k + 1
         }
-        kind = 0
-        while kind < SHADOW_KINDS {
-            k = 0
-            while k < moving {
-                casts_add(r, kind, k, LAYER_MOVING)
-                k = k + 1
-            }
-            kind = kind + 1
-        }
+        casts_all(r, LAYER_MOVING, true)
         casts_drawn(r)
         vkframe.shadow_end()
         vkframe.shelter_done()
