@@ -214,6 +214,10 @@ vec3 ae3d_shaders_skydome_sky_discs(vec3 dir, int kind, vec3 sky_sun, vec3 cloud
     return add * (1.0 - clamp(overcast, 0.0, 1.0));
 }
 
+vec4 ae3d_shaders_skydome_of_most(vec2 v, float cover) {
+    return vec4(vec3(v.x, v.y, 0.0), cover > 0.5 ? 1.0 : 0.0);
+}
+
 vec2 ae3d_shaders_skydome_velocity(vec4 now, vec4 prev, vec2 nudge) {
     if (now.w <= 0.0 || prev.w <= 0.0) {
         return vec2(0.0);
@@ -227,7 +231,7 @@ in vec3 tex_coords;
 in vec4 clip_now;
 in vec4 clip_prev;
 layout(location = 0) out vec4 out_colour;
-layout(location = 1) out vec2 out_velocity;
+layout(location = 1) out vec4 out_velocity;
 
 void main() {
     vec3 dir = normalize(tex_coords);
@@ -250,5 +254,5 @@ void main() {
         clouds = texture(cloud_buffer, gl_FragCoord.xy / screen_size);
     }
     out_colour = vec4(radiance * (1.0 - clouds.w) + clouds.rgb, 1.0);
-    out_velocity = ae3d_shaders_skydome_velocity(clip_now, clip_prev, vec2(0.0));
+    out_velocity = ae3d_shaders_skydome_of_most(ae3d_shaders_skydome_velocity(clip_now, clip_prev, vec2(0.0)), 1.0);
 }
