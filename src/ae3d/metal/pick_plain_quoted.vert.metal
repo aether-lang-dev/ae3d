@@ -320,7 +320,9 @@ struct DrawMaterial {
     float grazing_loss;
     float2 sheet;
     float sheet_faces;
-    char ae_pad3[12];
+    float wet_roughness;
+    float water_depth;
+    char ae_pad3[4];
 };
 static_assert(sizeof(DrawMaterial) == 336, "DrawMaterial: std140");
 static_assert(__builtin_offsetof(DrawMaterial, diffuse) == 0, "DrawMaterial.diffuse: std140");
@@ -373,6 +375,8 @@ static_assert(__builtin_offsetof(DrawMaterial, reflection_limit) == 304, "DrawMa
 static_assert(__builtin_offsetof(DrawMaterial, grazing_loss) == 308, "DrawMaterial.grazing_loss: std140");
 static_assert(__builtin_offsetof(DrawMaterial, sheet) == 312, "DrawMaterial.sheet: std140");
 static_assert(__builtin_offsetof(DrawMaterial, sheet_faces) == 320, "DrawMaterial.sheet_faces: std140");
+static_assert(__builtin_offsetof(DrawMaterial, wet_roughness) == 324, "DrawMaterial.wet_roughness: std140");
+static_assert(__builtin_offsetof(DrawMaterial, water_depth) == 328, "DrawMaterial.water_depth: std140");
 
 struct DrawBlock {
     Draw draw;
