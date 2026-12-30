@@ -869,6 +869,37 @@ This uses the existing sky draw at far depth and the uploaded map's mip
 chain. Disabling it or clearing the map restores the original sky and
 clouds. By default a map only supplies lighting.
 
+### Two maps mixed by a share (#2151, Vulkan)
+
+A room lit by two sets of lamps is baked twice, once with all of them lit and
+once with a few. As lamps go out its light goes from the one to the other:
+
+```ae
+engine.set_environment(e, "room_all.hdr", 1.0)
+engine.set_environment_second(e, "room_few.hdr", 1.0)   // read here, once
+...
+engine.set_environment_mix(e, share)                    // 0 the first, 1 the second
+```
+
+Light adds up, so `(1 - share) A + share B` is what the two sets give together
+and no approximation. The same serves the hours of a day each baked as a map, or
+a door that opens on a lit yard. The diffuse light, the reflections, what a
+mirror's ray that leaves the scene sees and the backdrop all take the same share;
+a share of 0 is the first map's picture.
+
+The share may be set every frame. It reads no file: the frame it changes in
+remakes the capture and its filters, as a change of intensity does, and one that
+stands costs nothing. The global illumination's probes learn a moving share every
+eighth of the way and once more when it stands, since learning it whole takes all
+their rays in one frame. The first map's yaw turns both; each has its own
+intensity. A second map that does not load leaves the one before and
+`engine.environment_error()` says why; an empty path lets it go. On any program:
+`AE3D_ENV=a.hdr AE3D_ENV2=b.hdr AE3D_ENV_MIX=0.5`.
+
+Surfaces baked with the same two sets of lamps are the program's own: two
+textures mixed by the same share, in light and not in display values, stay in
+step with it.
+
 ### Cast shadows from a panorama
 
 For a panorama with one dominant sun, opt in with
@@ -2570,6 +2601,20 @@ engine.set_hot_source(e, slot, foot, top, 0.12, 1.0, clock)
   less than `start` metres (20) moves at all. The ripple belongs to the
   directions it is seen in, not to the screen, so it stays put as the camera
   turns, and it rises and goes with the wind.
+  How wide the ripple is belongs to the lens: what crosses the air less than its
+  opening apart sways as one. Give it, and one picture has small ripples far off
+  and large ones nearer:
+
+  ```ae
+  engine.set_hot_ground(e, 0.0, 0.5, 0.35, 20.0, 0.1, 5.0)   // seen through a 0.1 m lens, eddies up to 5 m
+  ```
+
+  The share two points' wander has in common then follows the law the wander's
+  size comes from (Kolmogorov's spectrum, the tilt over a round opening) within
+  0.05: with eddies up to 50 openings it is 0.75 half an opening apart, 0.48 at
+  one, 0.25 at two and nothing at ten. Cells under two pixels, a wide lens's far
+  ground, bend nothing. Without an opening the ripple is about 14 pixels wide at
+  every distance.
 - **The mirage.** Under `sqrt(2 (n - 1) dT / T)` of grazing, 7 thousandths of a
   radian at 30 degrees, the hot layer bends a ray back up: the far road shows
   the sky and what stands beyond it upside down, as if wet. It mirrors the
@@ -2784,6 +2829,59 @@ the least of five runs taken in turns:
 
 `tests/test_mirror.ae` holds where things stand in the glass, flat, bulging and
 turned, and how often and how large it is drawn.
+
+### A television signal (#2103, Vulkan)
+
+`ae3d.television` shows the frame as an analogue television signal of the 1950s
+to the 1990s carried it: for a game set in those years, a monitor in a room, a
+camera on a wall. It is not a filter over a clean frame. The frame is read into
+fields, the fields into lines, and the lines go through what a signal went
+through.
+
+```aether
+import ae3d.television
+
+tv = television.new(television.LINES_625)    // or LINES_525
+tv.link = 0.3                                // a poor radio link, 0 whole to 1 gone
+engine.set_television(e, tv)                 // a view's: engine.view_set_television
+...
+engine.set_television(e, null)
+television.free(tv)
+```
+
+What it does, in the order it is done:
+
+| Step | What | Fields of the `Television` |
+|---|---|---|
+| camera | two fields a frame, each of the moment it is due at (50 or 59.94 a second), its lines two rows of the raster high; a gain, a knee and a clip at white; a light over white leaves a smear down its column | `gain`, `knee`, `knee_slope`, `smear`, `noise` |
+| signal | brightness held to 5 MHz (4.2 for 525 lines) along a line and colour to 1.3, edges sharpened, and in a composite signal the colour on its carrier among the fine detail | `composite`, `bandwidth`, `colour_bandwidth`, `sharpness`, `line_sharpness` |
+| link | noise, sparks, torn lines, then the colour and whole fields, all from one number that comes and goes about what is asked | `link`, `held` |
+| set | the colour taken off the carrier: fine stripes turn to colour, edges of colour crawl with dots | `colour` |
+| tube | both fields' lines, the older's fading; the picture 4:3 with the sides black, or the frame's own for a game to draw on | `persistence`, `spot`, `aspect`, `sides` |
+
+The systems' numbers are those of Recommendation ITU-R BT.470-6 (tables 1 and
+2): the line and its blanking, the bandwidths, the carrier and its cycles from
+line to line, the two colour signals. A line has a sample every quarter of a
+cycle of the carrier (922 and 754 across the picture). One thing is short of the
+standard: 525 lines' narrower colour signal is 4.3 dB down at 0.6 MHz where it
+asks for 6. The rest is a look, chosen by eye: the noise, the smear, the knee,
+the sharpening and how a link fails.
+
+A frame that comes slower than the fields do draws both of that moment: at 30
+frames a second there is no half frame of motion between the two fields.
+
+**The interface.** What the hud has drawn when `hud.through_signal(o)` is called
+goes through the signal, as a station's own graphics did; what it draws after
+stays sharp over the picture, as a player's menu should. Pictures shown with
+`engine.texture_show` stay over it unless `tv.pictures` is set.
+
+A `Television` is of one picture, the window's or one view's, and runs on real
+seconds: a camera goes on while a game is paused. Off, it is no pass, no
+pipeline and no image. On, it takes 0.08 ms of an RTX 4070 Ti for the 4:3
+picture of a 1920 by 1080 screen.
+
+`tests/test_television.ae` measures it on test charts. `AE3D_TELEVISION=625
+AE3D_LINK=30 ./build/race_track` is one to look at.
 
 ### Tone mapping
 

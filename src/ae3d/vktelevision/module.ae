@@ -1,0 +1,218 @@
+// ae3d.vktelevision: the images a television signal is drawn in on Vulkan
+// (#2103), one set to each Television in use, and what its passes are told.
+// ae3d.vkframe draws the passes.
+//
+// Half floats of a field's size, but for the frame as it was shown, which is
+// the frame's. At 1920 by 1080 and 625 lines a set is 16 MB. Made by the
+// first frame that asks, and given back when the Television is taken off.
+
+import contrib.vulkan.vk
+import ae3d.gpu
+import ae3d.gpu (GpuShader)
+import ae3d.vkhost
+import ae3d.vkdevice
+import ae3d.vkdesc
+import ae3d.vktargets
+import ae3d.vktexture
+import ae3d.television
+import ae3d.television (Television, TvField)
+import ae3d.shaders.television as tube
+import ae3d.shaders.television (Taps)
+
+exports (
+    TvImages, images_for, drop, device_gone, texture, framebuffer, serial, tell_smear, tell_camera, tell_coded, tell_decoded, tell_shown,
+    FRAME, SMEAR, FIELD, CODED, EVEN, ODD, SMEAR_COLUMNS
+)
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+// The frame as it was shown; the smear's row; a field as the camera reads it
+// and as the signal carries it; and the set's two.
+const FRAME = 0
+const SMEAR = 1
+const FIELD = 2
+const CODED = 3
+const EVEN = 4
+const ODD = 5
+const IMAGES = 6
+
+const SMEAR_COLUMNS = 230
+
+struct TvImages {
+    of: ptr             // *Television
+    width: int          // the frame's
+    height: int
+    samples: int
+    lines: int
+    serial: int         // of its frame image, each its own
+    textures: ptr       // int[IMAGES], vktexture's handles
+    framebuffers: ptr   // VkFramebuffer[IMAGES]
+    next: ptr           // *TvImages
+}
+
+var g_first: ptr = null
+var g_serials = 0
+
+texture(t: *TvImages, k: int) -> int { return (t.textures as int[])[0..IMAGES][k] }
+framebuffer(t: *TvImages, k: int) -> ptr { return (t.framebuffers as ptr[])[0..IMAGES][k] }
+serial(t: *TvImages) -> int { return t.serial }
+
+fn let_go(t: *TvImages) {
+    textures = (t.textures as int[])[0..IMAGES]
+    framebuffers = (t.framebuffers as ptr[])[0..IMAGES]
+    k = 0
+    while k < IMAGES {
+        if framebuffers[k] != null { vk.vkDestroyFramebuffer(vkhost.device(), framebuffers[k], null) }
+        if textures[k] != 0 { vkdesc.texture_destroy(textures[k]) }
+        framebuffers[k] = null
+        textures[k] = 0
+        k = k + 1
+    }
+    t.width = 0
+}
+
+fn freed(t: *TvImages) {
+    let_go(t)
+    free(t.textures)
+    free(t.framebuffers)
+    free(t as ptr)
+}
+
+// The images of `tv` for a frame `w` by `h`, and whether they were just made
+// and hold nothing. Null where the device would not make one.
+images_for(tv: *Television, w: int, h: int) -> (*TvImages, bool) {
+    t = g_first as *TvImages
+    while t != null && t.of != (tv as ptr) { t = t.next as *TvImages }
+    if t == null {
+        t = calloc(1, sizeof(TvImages)) as *TvImages
+        t.of = tv as ptr
+        t.textures = calloc(IMAGES, 4)
+        t.framebuffers = calloc(IMAGES, 8)
+        t.next = g_first
+        g_first = t as ptr
+    }
+    if t.width == w && t.height == h && t.samples == tv.samples && t.lines == tv.lines { return t, false }
+    if t.width != 0 { vkdevice.wait_idle(vkhost.device()) }
+    let_go(t)
+    k = 0
+    while k < IMAGES {
+        iw = tv.samples
+        ih = tv.lines / 2
+        if k == SMEAR {
+            iw = SMEAR_COLUMNS
+            ih = 1
+        }
+        made = 0
+        fb = null as ptr
+        if k == FRAME {
+            made, fb = vktargets.display_target(w, h, "television")
+        } else {
+            made, fb = vktargets.half_float_target(iw, ih, "television")
+        }
+        if made == 0 {
+            let_go(t)
+            return null, false
+        }
+        (t.textures as int[])[0..IMAGES][k] = made
+        (t.framebuffers as ptr[])[0..IMAGES][k] = fb
+        k = k + 1
+    }
+    t.width = w
+    t.height = h
+    t.samples = tv.samples
+    t.lines = tv.lines
+    g_serials = g_serials + 1
+    t.serial = g_serials
+    return t, true
+}
+
+// The images of `tv` given back. The device must be idle.
+drop(tv: ptr) {
+    before = null as *TvImages
+    t = g_first as *TvImages
+    while t != null && t.of != tv {
+        before = t
+        t = t.next as *TvImages
+    }
+    if t == null { return }
+    if before == null { g_first = t.next } else { before.next = t.next }
+    freed(t)
+}
+
+// All of them, as the device goes.
+device_gone() {
+    while g_first != null {
+        t = g_first as *TvImages
+        g_first = t.next
+        freed(t)
+    }
+}
+
+// --- what the passes are told -------------------------------------------------------------------------------------
+
+fn tell_rect(s: *GpuShader, tv: *Television, w: int, h: int) {
+    x, y, wide, tall = television.picture_rect(tv, w, h)
+    _r = gpu.set_vec4(s, "rect", x, y, wide, tall)
+}
+fn tell_size(s: *GpuShader, tv: *Television) {
+    samples = tv.samples as float
+    lines = (tv.lines / 2) as float
+    _s = gpu.set_vec4(s, "size", samples, lines, 1.0 / samples, 1.0 / lines)
+}
+fn tell_carrier(s: *GpuShader, f: TvField) {
+    turns = 0.0
+    if f.turns { turns = 1.0 }
+    _c = gpu.set_vec4(s, "carrier", f.phase, f.step, f.sign, turns)
+}
+fn one_where(on: bool) -> float {
+    if on { return 1.0 }
+    return 0.0
+}
+
+tell_smear(s: *GpuShader, tv: *Television, w: int, h: int, white: float) {
+    tell_rect(s, tv, w, h)
+    _w = gpu.set_float(s, "white", white)
+}
+tell_camera(s: *GpuShader, tv: *Television, f: TvField, w: int, h: int) {
+    tell_rect(s, tv, w, h)
+    tell_size(s, tv)
+    _f = gpu.set_vec2(s, "field", one_where(f.second), tv.lines as float)
+    _c = gpu.set_vec4(s, "curve", tv.gain, tv.knee, tv.knee_slope, tv.smear)
+    a, b, c, d = television.colour_matrix(tv)
+    _m = gpu.set_vec4(s, "colour", a, b, c, d)
+}
+tell_coded(s: *GpuShader, tv: *Television, f: TvField) {
+    tell_size(s, tv)
+    tell_carrier(s, f)
+    television.fill_coded(tv, (tube.taps_of(s) as ptr) + offsetof(Taps, w))
+    drawn_from = (f.number % 4093) as float
+    _s = gpu.set_vec4(s, "signal", one_where(tv.composite), tv.line_sharpness, 1.05, drawn_from)
+    _n = gpu.set_vec4(s, "noise", tv.noise, f.noise, f.sparks, one_where(f.lost))
+}
+tell_decoded(s: *GpuShader, tv: *Television, f: TvField) {
+    tell_size(s, tv)
+    tell_carrier(s, f)
+    television.fill_decoded(tv, (tube.taps_of(s) as ptr) + offsetof(Taps, w))
+    _d = gpu.set_vec4(s, "set", one_where(tv.composite), one_where(f.turns), tv.colour * f.colour, (f.number % 4093) as float)
+    _t = gpu.set_vec4(s, "tear", f.torn, f.reach, 7.0, 0.0)
+    a, b, c, d = television.colour_back(tv)
+    _b = gpu.set_vec4(s, "back", a, b, c, d)
+}
+tell_shown(s: *GpuShader, tv: *Television, w: int, h: int, newest_second: bool) {
+    tell_rect(s, tv, w, h)
+    tell_size(s, tv)
+    // A spot is no narrower than a pixel of the frame, in lines, or the lines
+    // beat with the pixels.
+    _x, _y, _w, tall = television.picture_rect(tv, w, h)
+    pixel = (tv.lines as float) / (tall * (h as float)) * 0.2887
+    spot = sqrt(tv.spot * tv.spot + pixel * pixel)
+    if spot > 0.9 { spot = 0.9 }
+    even = 1.0
+    odd = 1.0
+    if newest_second { even = tv.persistence } else { odd = tv.persistence }
+    _t = gpu.set_vec4(s, "tube", tv.lines as float, spot, even, odd)
+    _s = gpu.set_float(s, "sides", one_where(tv.sides))
+}
+
+extern sqrt(x: float) -> float
