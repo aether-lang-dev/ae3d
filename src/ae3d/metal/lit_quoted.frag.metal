@@ -272,7 +272,9 @@ struct WorldState {
     float4 cloud_drift;
     float4 dry[12];
     int dry_count;
-    char ae_pad2[12];
+    float rain_rate;
+    float rain_clock;
+    char ae_pad2[4];
 };
 static_assert(sizeof(WorldState) == 1664, "WorldState: std140");
 static_assert(__builtin_offsetof(WorldState, lights) == 0, "WorldState.lights: std140");
@@ -298,6 +300,8 @@ static_assert(__builtin_offsetof(WorldState, cloud_shadow) == 1424, "WorldState.
 static_assert(__builtin_offsetof(WorldState, cloud_drift) == 1440, "WorldState.cloud_drift: std140");
 static_assert(__builtin_offsetof(WorldState, dry) == 1456, "WorldState.dry: std140");
 static_assert(__builtin_offsetof(WorldState, dry_count) == 1648, "WorldState.dry_count: std140");
+static_assert(__builtin_offsetof(WorldState, rain_rate) == 1652, "WorldState.rain_rate: std140");
+static_assert(__builtin_offsetof(WorldState, rain_clock) == 1656, "WorldState.rain_clock: std140");
 
 struct ShadowCascades {
     int on;
@@ -1900,6 +1904,81 @@ static float3 ae3d_shaders_lit_wet_through(float3 a) {
     return float3(0.5145 * a.x / (1.0 - 0.475 * a.x), 0.5145 * a.y / (1.0 - 0.475 * a.y), 0.5145 * a.z / (1.0 - 0.475 * a.z));
 }
 
+static float2 ae3d_shaders_lit_dry_kept(float3 b, float3 FragPos, constant WorldState& world) {
+    float2 kept = float2(0.0, 1.0);
+    int i = 0;
+    while (i < 4) {
+        if (i >= world.dry_count) {
+            break;
+        }
+        float4 r0 = world.dry[i * 3];
+        float4 r1 = world.dry[i * 3 + 1];
+        float4 r2 = world.dry[i * 3 + 2];
+        float3 ax = r1.xyz;
+        float3 ay = r2.xyz;
+        float3 az = cross(ax, ay);
+        float3 from = FragPos - r0.xyz;
+        float3 way = b - FragPos;
+        float3 o = float3(dot(from, ax), dot(from, ay), dot(from, az));
+        float3 d0 = float3(dot(way, ax), dot(way, ay), dot(way, az));
+        float3 d = float3(abs(d0.x) < 0.000001 ? 0.000001 : d0.x, abs(d0.y) < 0.000001 ? 0.000001 : d0.y, abs(d0.z) < 0.000001 ? 0.000001 : d0.z);
+        float3 h = float3(r0.w, r1.w, r2.w);
+        float3 t0 = (float3(0.0) - h - o) / d;
+        float3 t1 = (h - o) / d;
+        float3 lo = min(t0, t1);
+        float3 hi = max(t0, t1);
+        float enters = max(max(lo.x, lo.y), lo.z);
+        float leaves = min(min(hi.x, hi.y), hi.z);
+        if (enters < leaves && enters < kept.y && leaves > kept.x) {
+            if (enters - kept.x >= kept.y - leaves) {
+                kept = float2(kept.x, enters);
+            } else {
+                kept = float2(leaves, kept.y);
+            }
+        }
+        i = i + 1;
+    }
+    return kept;
+}
+
+static bool ae3d_shaders_lit_in_the_open(float3 FragPos, constant WorldState& world) {
+    float2 kept = ae3d_shaders_lit_dry_kept(FragPos + float3(0.0, 0.02, 0.0), FragPos, world);
+    return kept.y > kept.x;
+}
+
+static float3 ae3d_shaders_lit_rain_rings(float2 p, float2 dx, float2 dy, constant WorldState& world) {
+    float much = 10927.0;
+    float a = much * dot(dx, dx);
+    float b = much * dot(dy, dy);
+    float2 slope = float2(0.0);
+    if (min(a, b) < 4.0) {
+        int i = 0;
+        while (i < 4) {
+            float2 at = p * 4.0 + float2(0.37, 0.61) * float(i);
+            float2 cell = floor(at);
+            float t = world.rain_clock * 2.0 + ae3d_shaders_lit_cloud_hash(float3(cell.x, cell.y, float(i)));
+            float turn = floor(t);
+            float age = (t - turn) * 0.5;
+            float drop = ae3d_shaders_lit_cloud_hash(float3(cell.x + 131.0 * turn, cell.y, float((i + 4))));
+            if (drop * 25.0 < world.rain_rate && age < 0.34) {
+                float2 off = (at - cell - float2(0.3) - float2(fract(drop * 97.0), fract(drop * 7919.0)) * 0.4) * 0.25;
+                float far = max(length(off), 0.0005);
+                float2 away = off / far;
+                float x = (far - 0.22 * age) / 0.017;
+                if (abs(x) < 1.6) {
+                    float seen_x = dot(dx, away);
+                    float seen_y = dot(dy, away);
+                    float left = 1.0 - age / 0.34;
+                    slope = slope + away * (0.35 * left * left * exp(-1.5 * x * x - much * (seen_x * seen_x + seen_y * seen_y)) * sin(6.2831853 * x));
+                }
+            }
+            i = i + 1;
+        }
+    }
+    float shown = exp(-2.0 * min(a, b)) / sqrt(1.0 + 6.2831853 * abs(a - b));
+    return float3(slope.x, slope.y, 0.000376 * world.rain_rate / 25.0 * (1.0 - shown));
+}
+
 static float3 ae3d_shaders_lit_sent_on(float3 f0, float ndotv, float rough, constant Surface& shading, texture2d<float> brdf_lut, sampler ae_smp_brdf_lut) {
     if (shading.multiple_scattering == 0) {
         return float3(1.0);
@@ -2808,12 +2887,24 @@ fragment ae_lit_frag_out ae_lit_fragment(
     }
     float wet_mirror = 0.0;
     float3 albedo = albedo6;
+    float2 rain_dx = float2(0.0);
+    float2 rain_dy = float2(0.0);
+    if (world.rain_rate > 0.0) {
+        rain_dx = dfdx(FragPos).xz;
+        rain_dy = dfdy(FragPos).xz;
+    }
     if (wet > 0.001) {
         float soak = wet * material.porosity * (1.0 - metal_);
         float film = wet * (1.0 - material.porosity);
         albedo = albedo6 * (1.0 - soak - 0.35 * film) + ae3d_shaders_lit_wet_through(albedo6) * soak;
         float soaked = adjusted0 * mix(1.0, 0.6, soak);
         adjusted = max(mix(soaked, 0.05, film), 0.08);
+        if (world.rain_rate > 0.0 && film > 0.05 && ae3d_shaders_lit_in_the_open(FragPos, world)) {
+            float3 rings = ae3d_shaders_lit_rain_rings(FragPos.xz, rain_dx, rain_dy, world) * film;
+            norm = normalize(norm - float3(rings.x, 0.0, rings.y));
+            ndotv = clamp(dot(norm, view_dir), 0.001, 1.0);
+            adjusted = sqrt(sqrt(adjusted * adjusted * adjusted * adjusted + 2.0 * rings.z * film));
+        }
         wet_mirror = film * 0.7;
     } else {
         wet_mirror = 0.0;

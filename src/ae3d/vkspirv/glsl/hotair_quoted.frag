@@ -15,6 +15,7 @@ layout(std140, set = 0, binding = 0) uniform Params {
     float mirage;
     vec4 look;
     vec4 grain;
+    vec4 eddies;
     vec2 texel;
     mat4 view_projection;
     HotAir air;
@@ -52,6 +53,36 @@ float ae3d_shaders_composite_haze_noise(vec2 p) {
     return mix(mix(ae3d_shaders_composite_haze_hash(i), ae3d_shaders_composite_haze_hash(i + vec2(1.0, 0.0)), f.x), mix(ae3d_shaders_composite_haze_hash(i + vec2(0.0, 1.0)), ae3d_shaders_composite_haze_hash(i + vec2(1.0, 1.0)), f.x), f.y);
 }
 
+vec2 ae3d_shaders_hotair_eddy_ripple(vec2 at, float reach, float lens, float largest, float pixel, vec2 gone) {
+    float least = lens * 0.8;
+    float level = log2(reach / least);
+    float top = floor(level);
+    float cells = exp2(top + 1.0);
+    float rise = level - top;
+    float octave = top;
+    vec2 sum = vec2(0.0, 0.0);
+    float weight = 0.0;
+    int j = 0;
+    while (j < 12) {
+        float size = reach / cells;
+        float far = size / (largest * 0.175);
+        if (far > 2.6 && j > 0) {
+            break;
+        }
+        float share = rise * exp(log2(size / lens) * -0.2079 - far * far);
+        vec2 q = (at + vec2(gone.x + gone.y * 0.35 * cos(octave * 2.4), gone.y)) * cells + vec2(octave * 37.17);
+        float seen = clamp(1.0 / (cells * pixel) - 1.0, 0.0, 1.0);
+        vec2 n = vec2(ae3d_shaders_composite_haze_noise(q), ae3d_shaders_composite_haze_noise(q + vec2(17.3, 5.9))) - vec2(0.5);
+        sum = sum + n * (sqrt(share) * seen);
+        weight = weight + share;
+        cells = cells * 0.5;
+        rise = 1.0;
+        octave = octave - 1.0;
+        j = j + 1;
+    }
+    return sum / sqrt(max(weight, 0.000001));
+}
+
 vec2 ae3d_shaders_hotair_air_ripple(vec2 q, float finer) {
     vec2 coarse = vec2(ae3d_shaders_composite_haze_noise(q), ae3d_shaders_composite_haze_noise(q + vec2(17.3, 5.9)));
     vec2 p = q * 2.0 + vec2(41.7, 23.1);
@@ -81,11 +112,16 @@ void main() {
         float start = view_pos.y - layer.x;
         float end = start + dir.y * reach;
         float hot = ae3d_shaders_hotair_layer_length(start, end, reach, layer.y);
-        vec2 at = vec2((uv.x * 2.0 - 1.0) * look.x + look.z, (1.0 - uv.y * 2.0) * look.y + look.w) * grain.x;
+        vec2 angle = vec2((uv.x * 2.0 - 1.0) * look.x + look.z, (1.0 - uv.y * 2.0) * look.y + look.w);
+        vec2 at = angle * grain.x;
         float graze = 0.0 - dir.y;
         vec2 ripple = vec2(0.0, 0.0);
         if (hot > layer.w || graze > 0.0 && graze < mirage * 1.3) {
-            ripple = ae3d_shaders_hotair_air_ripple(vec2(at.x * 0.5 - grain.w, at.y - grain.z), grain.y);
+            if (eddies.x > 0.0) {
+                ripple = ae3d_shaders_hotair_eddy_ripple(angle, max(reach, 1.0), eddies.x, eddies.y, 2.0 * look.y * texel.y, vec2(0.0 - eddies.z, 0.0 - eddies.w));
+            } else {
+                ripple = ae3d_shaders_hotair_air_ripple(vec2(at.x * 0.5 - grain.w, at.y - grain.z), grain.y);
+            }
         }
         float wander = layer.z * sqrt(max(hot - layer.w, 0.0) * 0.01) * 4.5;
         offset = vec2(ripple.x * wander / (2.0 * look.x), ripple.y * wander / (2.0 * look.y));

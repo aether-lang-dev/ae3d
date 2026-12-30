@@ -201,7 +201,10 @@ no compute and keeps the cells.
   is `lod_pixels` wide, brought in while the frames before placed past the
   budget (counted from each frame slot's own copy once its fence has
   passed, so a count is never half-written) and held still within 15% under
-  it: a still camera's thinning does not move.
+  it: a still camera's thinning does not move. It follows the lens (one k times as long
+  sees as many blades from a square root of k as far off), and after
+  `engine.camera_cut` the budget takes its whole step from the new view's
+  first counts, settled in eight frames; else it moves 2 % a frame.
 - **Seen from above.** A thinned blade the eye looks down on grows, its
   width and length alike, and lies over, until the blades cover the ground
   twice over (at random, e^-2 of it, an eighth, shows between them): a
