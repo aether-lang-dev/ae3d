@@ -55,8 +55,8 @@ interleaved with the first.
 | `light.list` |  | Every light: kind, position, direction, colour and intensity. |
 | `model.set` | `index, [position], [rotation], [scale], [diffuse], [metallic], [roughness], [reflectivity], [alpha], [visible], [casts_shadow], [name]` | Change a model. Only the fields present are written; answers with the model as it now is. |
 | `camera.set` | `[position], [look_at], [fov], [near], [far]` | Move or reframe the camera. |
-| `input.set` | `[key], [mouse], [button], [axis], [value], [down], [cursor], [scroll], [clear]` | Press or release a key, mouse button or pad button, hold a pad axis at a value, put the cursor at [x, y] in window coordinates (held until clear), turn the wheel by scroll notches (read for one frame), or clear every injection: what the engine's input reads next frame beside the real devices. |
-| `input.get` |  | Every bound action with its state this frame: down, pressed, released, value. |
+| `input.set` | `[key], [mouse], [button], [axis], [value], [down], [cursor], [scroll], [joystick], [clear]` | Press or release a key, mouse button or pad button, hold a pad axis at a value, put the cursor at [x, y] in window coordinates (held until clear), turn the wheel by scroll notches (read for one frame), move a joystick, or clear every injection: what the engine's input reads next frame beside the real devices. joystick is {key, [name], [axes], [buttons], [hats], [axis], [value], [button], [down], [unplug]}, or a list of them for several axes and devices at once: axes and buttons say how many a device that is not there is to have, and it is plugged in; axis and value hold one axis as the driver gives it, -1 to 1, before its calibration; button and down hold a button, a hat's four ways after the others. A real device of that key is not read until unplug or clear. A joystick that cannot be moved so is refused, and nothing in the request is done but clear. |
+| `input.get` |  | Every bound action with its state this frame: down, pressed, released, value; and every joystick: its key, name, whether it is made (plugged in by input.set) and whether it is read as a gamepad, how many buttons and hats it has, the buttons held down, and each axis raw, as the driver gives it, and value, by its calibration. |
 | `light.set` | `[index], [position], [direction], [color], [intensity]` | Change a light. |
 | `script.list` |  | Every script the program opened (ae3d.script): its name, the library it runs from, how many objects carry it, and why its last build or reload failed, when it did. |
 | `script.reload` | `name, [source]` | The script opened again from its library and swapped under every object carrying it, each keeping its fields by name (a renamed field takes its default) and starting again on the next frame. With source, the source built first (scripts/build_script.sh, or AE3D_SCRIPT_BUILD) into the library the script runs from; a build that fails is refused with the compiler's output, and the running script is left as it was. |
@@ -134,6 +134,21 @@ These two requests press T for five updates and release it on the sixth.
 
 The input object accepts the same fields as `input.set`. Held buttons stay
 down until released or cleared.
+
+A game driven by a wheel and pedals is tried on the bindings and the
+calibration a player uses, with no wheel in hand. The first request plugs one
+in, the second turns it and presses a pedal and steps with both, the third
+gives everything back:
+
+    {"id":3,"op":"input.set","joystick":{"key":"wheel","name":"A wheel","axes":3,"buttons":12}}
+    {"id":4,"op":"frame.step","count":30,"input":{"joystick":[{"key":"wheel","axis":0,"value":-0.4},{"key":"wheel","axis":2,"value":-1}]}}
+    {"id":5,"op":"input.set","clear":true}
+
+An axis is given as its driver would, before the calibration: a pedal is often
+1 let go and -1 pressed. `input.get` answers both, each axis's `raw` and
+`value`. A device's key is what the bindings name it by
+([joysticks.md](joysticks.md)): give the key of the player's wheel, plugged in
+or only remembered, to drive what is bound to it.
 
 `snapshot` answers when the file is on disk, not when the request was accepted.
 

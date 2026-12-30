@@ -172,7 +172,8 @@ the settings.
 `set_axis` and `set_button` and read at the next poll: a test, a replay, an
 agent. It stands in for the real one of its key until `unplug` or
 `input.inject_clear`. `input.set_gamepad_enabled(in, false)` mutes the real
-joysticks with the pad.
+joysticks with the pad. Over the agent channel it is the `joystick` field of
+`input.set` ([agent.md](agent.md), #2029).
 
 A made one is a gamepad where its GUID has a mapping: every XInput GUID
 (`78696e707574...`) has one, any other the line given to `map_gamepad`. It is

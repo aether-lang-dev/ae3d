@@ -66,6 +66,21 @@ These two requests press T for five updates and release it on the sixth.
 The input object accepts the same fields as `input.set`. Held buttons stay
 down until released or cleared.
 
+A game driven by a wheel and pedals is tried on the bindings and the
+calibration a player uses, with no wheel in hand. The first request plugs one
+in, the second turns it and presses a pedal and steps with both, the third
+gives everything back:
+
+    {"id":3,"op":"input.set","joystick":{"key":"wheel","name":"A wheel","axes":3,"buttons":12}}
+    {"id":4,"op":"frame.step","count":30,"input":{"joystick":[{"key":"wheel","axis":0,"value":-0.4},{"key":"wheel","axis":2,"value":-1}]}}
+    {"id":5,"op":"input.set","clear":true}
+
+An axis is given as its driver would, before the calibration: a pedal is often
+1 let go and -1 pressed. `input.get` answers both, each axis's `raw` and
+`value`. A device's key is what the bindings name it by
+([joysticks.md](joysticks.md)): give the key of the player's wheel, plugged in
+or only remembered, to drive what is bound to it.
+
 `snapshot` answers when the file is on disk, not when the request was accepted.
 
 ## Running to a moment, and watching the way there
