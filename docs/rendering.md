@@ -2627,7 +2627,8 @@ stays sharp over the picture, as a player's menu should. Pictures shown with
 
 A `Television` is of one picture, the window's or one view's, and runs on real
 seconds: a camera goes on while a game is paused. Off, it is no pass, no
-pipeline and no image.
+pipeline and no image. On, it takes 0.08 ms of an RTX 4070 Ti for the 4:3
+picture of a 1920 by 1080 screen.
 
 `tests/test_television.ae` measures it on test charts. `AE3D_TELEVISION=625
 AE3D_LINK=30 ./build/race_track` is one to look at.
