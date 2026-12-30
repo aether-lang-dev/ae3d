@@ -3697,7 +3697,10 @@ alone, so a puff in a headlight's beam has a bright side and glows against the
 lamp; what other smoke stops of a lamp is in no grid. Flakes and drops, which keep
 their edges (`core.model_set_soft` below 0), are lit as before.
 `tests/test_smoke_energy.ae` adds it up and holds it to photons counted through
-banks 0.1 to 8 deep.
+banks 0.1 to 8 deep, and `tests/test_smoke_drawn.ae` holds what is drawn to them, a
+ball and a bank of 1,400 puffs. A wide flat bank with the sun high over
+it is the one shape left too dark, by up to a half (#2188): nothing leaves such a
+bank by its sides, and the smoke is not asked how wide it is.
 
 What stands before a place is one read of a grid. Each frame the particles are
 shared out among three grids of 64 cells a side, one in another before the eye, of
