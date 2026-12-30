@@ -1415,6 +1415,18 @@ down. The thing's own collider is let through with `character_pass_object`.
 `tests/test_carried_load.ae` walks a box at a wall, turns one beside a wall and
 takes one through a door.
 
+So is the length of a figure that lies:
+`character_set_lying(controller, ahead, behind)` adds a capsule along the
+ground, as wide as its own and that many metres before and behind the feet, the
+way the object faces. Its ends go with the ground under them, up a slope it
+could walk, and over nothing higher than its step. 0 and 0: it stands.
+`character_lying_room(controller, ahead, behind, height, step)` asks whether
+there is room for that before it lies down, as `character_room` asks before it
+stands up, and `character_ground_along(controller, offset)` says how high over
+its feet the ground is that far off, for a figure put down there.
+[`ae3d.stance`](motion/character.md) uses all three, and
+`tests/test_prone_room.ae` holds them.
+
 The mover is Box3D's, driven the way its documentation lays out (`reference/box3d/docs/character.md` in aephysics):
 - cast the capsule along what is left of the move and move as far as the world allows;
 - gather the planes it then touches and solve them for no move at all, only out of any overlap;
