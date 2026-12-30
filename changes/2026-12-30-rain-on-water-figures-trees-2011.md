@@ -12,4 +12,3 @@
 - `skin.skeleton_box(s)` fits a box about the flesh of each bone and
   `skin.skeleton_box_of(s, i)` returns it, for anything that has a use for a
   coarse body.
-- Crowds posed from a bank still let the rain through.
