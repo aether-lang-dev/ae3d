@@ -930,6 +930,11 @@ elif PATH="$shaders_path" ./build/generate_shaders --check >/tmp/ae3d_shaders.lo
 else
     fail "generated Vulkan shaders are out of date; run build/generate_shaders"
     sed "s/^/        /" /tmp/ae3d_shaders.log | head -12
+    # The right files, for whoever cannot make them (scripts/fresh_shaders.sh):
+    # CI keeps this directory with the job.
+    if [ -n "${AE3D_PARITY_DUMP_FAILED:-}" ]; then
+        PATH="$shaders_path" ./scripts/fresh_shaders.sh "$AE3D_PARITY_DUMP_FAILED" 2>&1 | sed "s/^/        /"
+    fi
 fi
 
 # The same trees' MSL (src/ae3d/metal), which the generator checks is
