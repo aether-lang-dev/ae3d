@@ -2913,9 +2913,14 @@ an hour, each a packet of the slowest waves there are on water: 1.7 cm long, at
 0.22 m/s. A pixel shows what the mean of the waves under it is, and the
 rest of their slope is roughness, so nothing sparkles and a road's mirror is
 broken up all the way, past where a ring is a pixel wide. None in the dry boxes,
-and none under a roof only where the ground there is not wet. Vulkan.
+and none under a roof only where the ground there is not wet. Vulkan. Past some
+8 m a ring is under a pixel and only the roughness is left. The sun and the
+lamps' own light spread by it everywhere; a lamp seen in a traced mirror does
+where the mirror is drawn as rough as its surface (`engine.set_glossy_reflections`).
 `tests/test_rain_rings.ae` holds the slope shown and the roughness left to one
 whole at any distance and slant.
+
+![Lamps in standing water, still and in rain of 25 mm an hour](images/rain-rings.png)
 
 `engine.shelter_stats(e)` counts the tiles, how often one was placed, its still
 layer drawn and copied, and what moves drawn over it. `tests/test_shelter.ae`
