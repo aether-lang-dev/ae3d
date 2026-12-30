@@ -1,0 +1,405 @@
+// A material's own mip bias (#2207, core.material_set_mip_bias): a fine
+// repeating pattern under an upscaler that works over time, which reads every
+// texture a level finer than the pixels it draws have room for.
+//
+//   - two materials that differ in it alone are two surfaces, a copy keeps it,
+//     and a scene file does;
+//   - a chain link fence, blended, its diamonds 3 to 8 pixels wide on the
+//     screen, seen by a camera that pans: with one level more it has no more
+//     slow stripe than the levels its pixels hold leave it by calculation, at
+//     0.67 and at 0.5 of the frame's size, and less than half of what it has
+//     without. What is slow is what is left of its cover in waves longer than 8
+//     pixels, rms, by its mean cover;
+//   - a scene that sets nothing, and one whose bias is taken back, are the
+//     same picture to the byte.
+//
+// The fence's cover is read off the picture pixel by pixel, between pictures
+// of the same sheet at nine even covers: the light and the tone curve are in
+// both.
+import std.mem
+import ae3d.core
+import ae3d.picture
+import ae3d.scene
+import ae3d.vulkan
+import ae3d.loader
+
+extern calloc(count: int, size: int) -> ptr
+extern malloc(bytes: int) -> ptr
+extern free(p: ptr)
+extern memcpy(dst: ptr, src: ptr, bytes: int) -> ptr
+extern sqrt(x: float) -> float
+extern exit(code: int)
+
+const WIDTH = 320
+const HEIGHT = 240
+// The tile: 3 diamonds a side, 256 texels each, of a mesh of 50 mm in wire of
+// 3 mm, its wires at 45 degrees.
+const TILE = 768
+const DIAMONDS = 3
+const MESH = 0.05
+const WIRE = 0.003
+const ROOT_TWO = 1.4142135623730951
+// Half the camera's angle up and down, its tangent (45 degrees whole).
+const HALF_VIEW = 0.41421356237309503
+const COVERS = 9
+// The square of pixels the waves are measured in, and the longest that is not
+// slow, in waves a window: 8 pixels.
+const WINDOW = 128
+const SLOW = 16
+// 3.6 m/s at 60 frames a second, which is no whole number of diamonds.
+const STEP = 0.06
+const SETTLE = 16
+const PAN = 16
+const MEASURED = 4
+const BILINEAR = 0
+const OVER_TIME = 2
+
+const SIZES: int[] = [3, 4, 5, 6, 8]
+// What the levels the pixels hold (log2 of the render scale) leave of slow
+// waves in one frame, in percent of the mean cover: calculated for the tile
+// above, its levels halved by a box and read between, on #2207.
+const HELD_67: int[] = [1, 1, 8, 5, 4]
+const HELD_50: int[] = [4, 2, 14, 15, 9]
+
+var failures = 0
+
+check(name: string, ok: bool) {
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        println("  FAIL ${name}")
+        failures = failures + 1
+    }
+}
+
+// The wire's cover on the whole.
+wire_cover() -> float {
+    open = 1.0 - WIRE / MESH
+    return 1.0 - open * open
+}
+
+// How wide a diamond is, corner to corner, metres.
+diamond() -> float { return MESH * ROOT_TWO }
+
+// White wire, the rest clear.
+fence_tile() -> ptr {
+    rgba = calloc(TILE * TILE, 4)
+    b = (rgba as uint8[])[0..TILE * TILE * 4]
+    across = TILE / DIAMONDS
+    // Along a row, one wire's width of it is this many texels, about each line
+    // of x + y or x - y a whole number of diamonds.
+    half = across * WIRE / MESH * 0.5
+    y = 0
+    while y < TILE {
+        x = 0
+        while x < TILE {
+            i = (y * TILE + x) * 4
+            a = ((x + y) % across) as float
+            c = ((x - y + TILE) % across) as float
+            if a > across * 0.5 { a = across - a }
+            if c > across * 0.5 { c = across - c }
+            b[i] = 255 as uint8
+            b[i + 1] = 255 as uint8
+            b[i + 2] = 255 as uint8
+            b[i + 3] = 0 as uint8
+            if a < half || c < half { b[i + 3] = 255 as uint8 }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    return picture.wrap(rgba, TILE, TILE)
+}
+
+// A sheet 12 m by 8 facing the camera, the tile over and over on it.
+sheet() -> *Model {
+    m = core.model_new()
+    toward = core.vec3(0.0, 0.0, 1.0)
+    u = 6.0 / (diamond() * DIAMONDS)
+    v = 4.0 / (diamond() * DIAMONDS)
+    core.mesh_reserve(m.mesh, 4, 6)
+    core.mesh_push_vertex(m.mesh, core.vec3(-6.0, -4.0, 0.0), 0.0 - u, 0.0 - v, toward)
+    core.mesh_push_vertex(m.mesh, core.vec3(6.0, -4.0, 0.0), u, 0.0 - v, toward)
+    core.mesh_push_vertex(m.mesh, core.vec3(6.0, 4.0, 0.0), u, v, toward)
+    core.mesh_push_vertex(m.mesh, core.vec3(-6.0, 4.0, 0.0), 0.0 - u, v, toward)
+    core.mesh_push_triangle(m.mesh, 0, 1, 2)
+    core.mesh_push_triangle(m.mesh, 0, 2, 3)
+    core.model_update_matrix(m)
+    core.model_recalculate_bounds(m)
+    core.model_matte(m, 0.9, 0.9, 0.9)
+    core.model_set_double_sided(m, true)
+    core.model_set_casts_shadow(m, false)
+    core.model_set_blend(m, core.BLEND_ALPHA)
+    return m
+}
+
+struct View {
+    renderer: *VKRenderer
+    pass: *Backend
+    cam: *Camera
+    light: *Light
+    fence: *Model
+    even: ptr           // byte[COVERS * WIDTH * HEIGHT]: the green of the sheet at each cover
+}
+
+worn(s: *View, path: string) {
+    core.material_set_texture_path(s.fence.material, path)
+}
+
+place(s: *View, x: float, distance: float) {
+    core.camera_set_position(s.cam, core.vec3(x, 0.0, distance))
+    core.camera_look_at(s.cam, core.vec3(x, 0.0, 0.0))
+}
+
+frames(s: *View, count: int) {
+    for k in 0..count { core.backend_render(s.pass, s.cam, s.light) }
+}
+
+ask(s: *View, mode: int, scale: float) {
+    vulkan.renderer_set_upscaler(s.renderer, mode, 0.0)
+    core.backend_set_render_scale(s.pass, scale)
+    vulkan.renderer_camera_cut(s.renderer)
+}
+
+// The sheet at each even cover, as each pixel shows it.
+covers_seen(s: *View) {
+    s.even = malloc(COVERS * WIDTH * HEIGHT)
+    ask(s, BILINEAR, 1.0)
+    place(s, 0.0, 3.0)
+    for k in 0..COVERS {
+        path = "even ${k}.png"
+        core.offer_preloaded_image(path, picture.solid(4, 4, 255, 255, 255, k * 255 / (COVERS - 1)))
+        worn(s, path)
+        frames(s, 3)
+        core.drop_preloaded_image(path)
+        seen = core.backend_frame_pixels(s.pass)
+        for i in 0..WIDTH * HEIGHT { mem.set_byte(s.even, k * WIDTH * HEIGHT + i, mem.get_byte(seen, i * 4 + 1)) }
+    }
+}
+
+// The cover pixel `i` shows by its green.
+cover_at(s: *View, i: int, green: int) -> float {
+    low = mem.get_byte(s.even, i)
+    for k in 1..COVERS {
+        high = mem.get_byte(s.even, k * WIDTH * HEIGHT + i)
+        if green <= high || k == COVERS - 1 {
+            if high == low { return ((k - 1) as float) / (COVERS - 1) }
+            return ((k - 1) + ((green - low) as float) / (high - low)) / (COVERS - 1)
+        }
+        low = high
+    }
+    return 0.0
+}
+
+// A picture's mean cover in the window, and the power of its slow waves: the
+// window's own transform under a raised cosine, its mean taken out first.
+slow_waves(s: *View, pixels: ptr) -> (float, float) {
+    values = calloc(WINDOW * WINDOW, 8) as float[]
+    lift = calloc(WINDOW, 8) as float[]
+    for k in 0..WINDOW { lift[k] = 0.5 - 0.5 * core.cos_of(2.0 * core.pi() * (k + 0.5) / WINDOW) }
+    sum = 0.0
+    weight = 0.0
+    square = 0.0
+    for y in 0..WINDOW {
+        for x in 0..WINDOW {
+            i = ((HEIGHT - WINDOW) / 2 + y) * WIDTH + (WIDTH - WINDOW) / 2 + x
+            c = cover_at(s, i, mem.get_byte(pixels, i * 4 + 1))
+            w = lift[x] * lift[y]
+            values[y * WINDOW + x] = c
+            sum = sum + c * w
+            weight = weight + w
+            square = square + w * w
+        }
+    }
+    mean = sum / weight
+    // Along the rows, then down what each row gave for a wave.
+    re = calloc(WINDOW, 8) as float[]
+    im = calloc(WINDOW, 8) as float[]
+    power = 0.0
+    for kx in 0..SLOW + 1 {
+        for y in 0..WINDOW {
+            a = 0.0
+            b = 0.0
+            for x in 0..WINDOW {
+                turn = 2.0 * core.pi() * ((kx * x) % WINDOW) / WINDOW
+                d = (values[y * WINDOW + x] - mean) * lift[x] * lift[y]
+                a = a + d * core.cos_of(turn)
+                b = b - d * core.sin_of(turn)
+            }
+            re[y] = a
+            im[y] = b
+        }
+        for ky in 0 - SLOW..SLOW + 1 {
+            if kx * kx + ky * ky >= SLOW * SLOW || kx == 0 && ky == 0 { continue }
+            a = 0.0
+            b = 0.0
+            for y in 0..WINDOW {
+                turn = 2.0 * core.pi() * (((ky + WINDOW) * y) % WINDOW) / WINDOW
+                a = a + re[y] * core.cos_of(turn) + im[y] * core.sin_of(turn)
+                b = b + im[y] * core.cos_of(turn) - re[y] * core.sin_of(turn)
+            }
+            // The waves of the other sign of kx are these again.
+            twice = 2.0
+            if kx == 0 { twice = 1.0 }
+            power = power + twice * (a * a + b * b)
+        }
+    }
+    free(values as ptr)
+    free(lift as ptr)
+    free(re as ptr)
+    free(im as ptr)
+    return mean, power / (square * WINDOW * WINDOW)
+}
+
+// The slow stripe of the fence, `pixels` to a diamond, over the last frames of
+// a pan: rms by the mean cover, in percent. And that mean.
+stripes(s: *View, pixels: int, scale: float, bias: float) -> (float, float) {
+    core.model_set_mip_bias(s.fence, bias)
+    ask(s, OVER_TIME, scale)
+    distance = HEIGHT * diamond() / (2.0 * HALF_VIEW * pixels)
+    place(s, 0.0 - STEP * PAN, distance)
+    frames(s, SETTLE)
+    mean = 0.0
+    power = 0.0
+    for i in 1..PAN + 1 {
+        place(s, 0.0 - STEP * (PAN - i), distance)
+        frames(s, 1)
+        if i > PAN - MEASURED {
+            one, waves = slow_waves(s, core.backend_frame_pixels(s.pass))
+            mean = mean + one / MEASURED
+            power = power + waves / MEASURED
+        }
+    }
+    return sqrt(power) / mean * 100.0, mean
+}
+
+at_scale(s: *View, scale: float, held: int[]) {
+    without = 0.0
+    with_one = 0.0
+    for k in 0..SIZES.len {
+        finer, shown = stripes(s, SIZES[k], scale, 0.0)
+        level, _m = stripes(s, SIZES[k], scale, 1.0)
+        println("  ${SIZES[k]} pixels a diamond at ${scale}: ${finer} percent of slow stripe, with one level more ${level} (cover ${shown})")
+        // The figure held against is a whole percent.
+        check("${SIZES[k]} pixels a diamond at ${scale}, one level more leaves what its pixels hold: ${level} percent, at most ${held[k]} by calculation",
+              level < held[k] + 0.5)
+        without = without + finer
+        with_one = with_one + level
+    }
+    check("at ${scale} that is less than half of what it was, over the five (${with_one} and ${without})", with_one < without * 0.5)
+}
+
+kept(s: *View) -> ptr {
+    copy = malloc(WIDTH * HEIGHT * 4)
+    memcpy(copy, core.backend_frame_pixels(s.pass), WIDTH * HEIGHT * 4)
+    return copy
+}
+
+differing(a: ptr, b: ptr) -> int {
+    n = 0
+    for i in 0..WIDTH * HEIGHT * 4 {
+        if mem.get_byte(a, i) != mem.get_byte(b, i) { n = n + 1 }
+    }
+    return n
+}
+
+still(s: *View) -> ptr {
+    ask(s, OVER_TIME, 0.5)
+    place(s, 0.0, 4.0)
+    frames(s, SETTLE)
+    return kept(s)
+}
+
+// What needs no device.
+told() {
+    a = core.material_new("wire")
+    b = core.material_clone(a)
+    check("a material has none unless it is given one", a.mip_bias == 0.0 && core.material_equals(a, b))
+    core.material_set_mip_bias(a, 1.0)
+    check("two that differ in it alone are two surfaces", !core.material_equals(a, b))
+    c = core.material_clone(a)
+    check("a copy keeps it", c.mip_bias == 1.0 && core.material_equals(a, c))
+    from_file = scene.material_from_json(scene.material_json(a))
+    plain = scene.material_from_json(scene.material_json(b))
+    check("and a scene file does", from_file.mip_bias == 1.0 && plain.mip_bias == 0.0)
+    core.material_set_mip_bias(a, 9.0)
+    core.material_set_mip_bias(b, -9.0)
+    check("four levels either way are the most", a.mip_bias == 4.0 && b.mip_bias == 0.0 - 4.0)
+    core.material_free(a)
+    core.material_free(b)
+    core.material_free(c)
+    core.material_free(from_file)
+    core.material_free(plain)
+}
+
+main() {
+    println("mip_bias: a material's own (#2207)")
+    told()
+    drawn()
+    if failures == 0 {
+        println("mip_bias: all checks passed")
+    } else {
+        println("mip_bias: ${failures} failure(s)")
+        exit(1)
+    }
+}
+
+drawn() {
+    if !vulkan.available() {
+        println("  SKIP the drawn part: no Vulkan driver (${vulkan.last_error()})")
+        return
+    }
+    vulkan.set_samples(1)
+    r = vulkan.renderer_new()
+    pass = vulkan.backend(r)
+    if !core.backend_init(&pass, null, WIDTH, HEIGHT) {
+        println("  SKIP the drawn part: Vulkan would not start (${vulkan.last_error()})")
+        vulkan.renderer_free(r)
+        return
+    }
+    core.backend_set_clear_color(&pass, 0.1, 0.1, 0.1)
+    // The light probes gather over the frames too: a frame drawn again is the
+    // same one only without them.
+    vulkan.renderer_set_gi(r, core.GI_SKY)
+    wall = loader.cube(1.0)
+    core.model_set_scale(wall, 60.0, 40.0, 1.0)
+    core.model_set_position(wall, 0.0, 0.0, -10.0)
+    core.model_matte(wall, 0.1, 0.1, 0.1)
+    core.backend_add_model(&pass, wall)
+    s = heap.new(View)
+    s.renderer = r
+    s.pass = &pass
+    s.cam = core.camera_new(WIDTH, HEIGHT)
+    s.light = core.light_sun(core.vec3(0.2, 0.3, 1.0))
+    s.fence = sheet()
+    core.backend_add_model(&pass, s.fence)
+    covers_seen(s)
+
+    core.offer_preloaded_image("chain link.png", fence_tile())
+    worn(s, "chain link.png")
+    before = still(s)
+    core.drop_preloaded_image("chain link.png")
+
+    at_scale(s, 0.67, HELD_67)
+    at_scale(s, 0.5, HELD_50)
+
+    core.model_set_mip_bias(s.fence, 1.0)
+    level = still(s)
+    core.model_set_mip_bias(s.fence, 0.0)
+    after = still(s)
+    check("a level more is another picture (${differing(before, level)} bytes)", differing(before, level) > 0)
+    check("and with it taken back the frame is the one before it, to the byte (${differing(before, after)})", differing(before, after) == 0)
+    free(before)
+    free(level)
+    free(after)
+    free(s.even)
+
+    core.backend_remove_model(&pass, s.fence)
+    core.backend_remove_model(&pass, wall)
+    core.model_free(s.fence)
+    core.model_free(wall)
+    core.camera_free(s.cam)
+    core.light_free(s.light)
+    free(s)
+    core.backend_cleanup(&pass)
+    vulkan.renderer_free(r)
+}
