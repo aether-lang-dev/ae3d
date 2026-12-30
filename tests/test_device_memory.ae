@@ -1,0 +1,590 @@
+// The device's memory in blocks (#2198): each buffer and image has a piece of
+// one (ae3d.vkmemory, laid out by ae3d.ranges), where each had a device
+// allocation of its own and fifty meshes that came into view in one frame
+// asked the driver for memory over a hundred times.
+//
+// With no device: a space given out in random sizes and alignments and taken
+// back in random order, against a map of who has each sixteen bytes.
+//
+// With one (a software driver does), or that part is skipped:
+//   - buffers of random sizes laid, written, let go of and laid again: each
+//     keeps what was written to it, on one thread and over the job pool's;
+//   - the threads that record one frame let go of buffers and, out of memory,
+//     free those that wait, all at once: each goes once and none is lost;
+//   - what is over half a block has an allocation of its own, which goes with it;
+//   - a buffer and an image are never in one allocation;
+//   - fifty meshes added in one frame ask the driver for memory twice at most:
+//     the calls of vkAllocateMemory are counted, their time is only told;
+//   - they are drawn, and look as they do each in a frame of its own;
+//   - with the meshes gone their pieces are, and the empty blocks go back
+//     after the time they are kept for;
+//   - with the renderer gone nothing is held.
+
+import std.mem
+import ae3d.core
+import ae3d.jobs
+import ae3d.loader
+import ae3d.ranges
+import ae3d.ranges (Range, Space)
+import ae3d.vkdevice
+import ae3d.vkhost
+import ae3d.vklanes
+import ae3d.vkmemory
+import ae3d.vulkan
+import contrib.vulkan.vk
+
+extern exit(code: int)
+extern calloc(count: int, size: int) -> ptr
+extern malloc(size: long) -> ptr
+extern free(p: ptr)
+extern memcpy(dst: ptr, src: ptr, n: long) -> ptr
+extern memset(p: ptr, value: int, n: long) -> ptr
+
+const WIDTH = 320
+const HEIGHT = 240
+const BYTES = 307200               // WIDTH * HEIGHT * 4
+const MESHES = 50
+
+var g_checks = 0
+var g_failures = 0
+
+check(name: string, ok: bool) {
+    g_checks = g_checks + 1
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        g_failures = g_failures + 1
+        println("  FAIL ${name}")
+    }
+}
+
+// The same numbers in every run (Park and Miller's minimal generator).
+var g_seed: long = 1
+draw(below: int) -> int {
+    g_seed = g_seed * (48271 as long) % (2147483647 as long)
+    return (g_seed % (below as long)) as int
+}
+
+// --- the ranges, with no device ----------------------------------------------------------------------------------
+
+const SPACE = 1048576
+const CELLS = 65536                // SPACE / ranges.UNIT
+const HELD = 512
+const STEPS = 60000
+
+// The longest run of bytes nobody has.
+longest_free(owner: ptr) -> int {
+    cells = (owner as int[])[0..CELLS]
+    best = 0
+    run = 0
+    i = 0
+    while i < CELLS {
+        run = run + 1
+        if cells[i] != 0 { run = 0 }
+        if run > best { best = run }
+        i = i + 1
+    }
+    return best * ranges.UNIT
+}
+
+// Sizes from a few bytes to a sixteenth of the space, most of them small, and
+// alignments from none to 4096.
+random_size() -> int {
+    kind = draw(10)
+    if kind < 6 { return 1 + draw(2000) }
+    if kind < 9 { return 1 + draw(16000) }
+    return 1 + draw(65536)
+}
+
+given_and_taken(seed: int) {
+    g_seed = seed as long
+    s = ranges.space_new(SPACE as long)
+    owner = calloc(CELLS, 4)
+    held = calloc(HELD, 8)
+    sizes = calloc(HELD, 4)
+    cells = (owner as int[])[0..CELLS]
+    overlaps = 0
+    crooked = 0
+    unsound = 0
+    refused = 0
+    wrongly = 0
+    took = 0
+    most = 0 as long
+    n = 0
+    while n < STEPS {
+        // Nearly full for one half of the run, a few at a time in the other.
+        slots = HELD
+        if n > STEPS / 2 { slots = 24 }
+        k = draw(slots)
+        r = (held as ptr[])[0..HELD][k]
+        if r != null {
+            range = r as *Range
+            first = (range.at / (ranges.UNIT as long)) as int
+            count = ((sizes as int[])[0..HELD][k] + ranges.UNIT - 1) / ranges.UNIT
+            i = 0
+            while i < count {
+                if cells[first + i] != k + 1 { overlaps = overlaps + 1 }
+                cells[first + i] = 0
+                i = i + 1
+            }
+            ranges.give(s, range)
+            (held as ptr[])[0..HELD][k] = null
+        } else {
+            size = random_size()
+            step = 1 << draw(13)
+            range = ranges.take(s, size as long, step as long)
+            if range == null {
+                refused = refused + 1
+                // One of a list's sizes longer than it needs is always found.
+                least = step
+                if least < ranges.UNIT { least = ranges.UNIT }
+                if refused % 50 == 1 && longest_free(owner) > (size + ranges.UNIT + least) / 4 * 5 { wrongly = wrongly + 1 }
+            } else {
+                took = took + 1
+                if range.at % (step as long) != 0 || range.at + (size as long) > (SPACE as long) { crooked = crooked + 1 }
+                first = (range.at / (ranges.UNIT as long)) as int
+                count = (size + ranges.UNIT - 1) / ranges.UNIT
+                i = 0
+                while i < count {
+                    if cells[first + i] != 0 { overlaps = overlaps + 1 }
+                    cells[first + i] = k + 1
+                    i = i + 1
+                }
+                (held as ptr[])[0..HELD][k] = range as ptr
+                (sizes as int[])[0..HELD][k] = size
+            }
+        }
+        if s.used > most { most = s.used }
+        if n % 200 == 0 && !ranges.sound(s) { unsound = unsound + 1 }
+        n = n + 1
+    }
+    // In two passes, so that the last of them close gaps on both sides.
+    pass = 0
+    while pass < 2 {
+        k = pass
+        while k < HELD {
+            r = (held as ptr[])[0..HELD][k]
+            if r != null { ranges.give(s, r as *Range) }
+            k = k + 2
+        }
+        pass = pass + 1
+    }
+    println(" seed ${seed}: ${took} ranges, ${refused} refused, ${most * 100 / SPACE} % of the space at most")
+    check("no two ranges share a byte (${overlaps})", overlaps == 0)
+    check("each begins where it was asked to and ends inside (${crooked})", crooked == 0)
+    check("the space adds up all along (${unsound})", unsound == 0 && ranges.sound(s))
+    check("what there was room for was given it (${wrongly} wrongly refused)", wrongly == 0 && refused > 0)
+    whole = ranges.take(s, SPACE as long, 4096 as long)
+    check("all given back, it is one piece again", whole != null && whole.at == 0 && s.count == 1)
+    check("and has no room for more", ranges.take(s, 1 as long, 1 as long) == null)
+    ranges.give(s, whole)
+    check("a space is empty when nothing is in it", ranges.empty(s) && s.used == 0)
+    free(sizes)
+    free(held)
+    free(owner)
+    ranges.space_free(s)
+}
+
+edges() {
+    println(" the edges")
+    check("a space of nothing is none", ranges.space_new(15 as long) == null)
+    s = ranges.space_new(4096 as long)
+    check("nothing asked is nothing given", ranges.take(s, 0 as long, 16 as long) == null && ranges.take(null, 16 as long, 16 as long) == null)
+    a = ranges.take(s, 100 as long, 1 as long)
+    b = ranges.take(s, 100 as long, 1024 as long)
+    c = ranges.take(s, 100 as long, 1 as long)
+    check("the gap an alignment leaves is used", a.at == 0 && b.at == 1024 && c.at > 0 && c.at < 1024)
+    ranges.give(s, b)
+    ranges.give(s, a)
+    ranges.give(s, c)
+    check("whichever goes last", ranges.sound(s) && ranges.empty(s))
+    ranges.space_free(s)
+    // Past four gigabytes, where an int ends.
+    big = (1048576 as long) * (8192 as long)
+    huge = ranges.space_new(big)
+    half = ranges.take(huge, big / 2 + 1, 65536 as long)
+    other = ranges.take(huge, big / 4, 65536 as long)
+    check("a space of eight gigabytes is one", half != null && other != null && other.at >= big / 2 && ranges.sound(huge))
+    ranges.space_free(huge)
+}
+
+// --- buffers on the device ---------------------------------------------------------------------------------------
+
+const BUFFERS = 400
+
+struct Laying {
+    buffers: ptr                   // *HostBuffer[BUFFERS]
+    sizes: ptr                     // int[BUFFERS]
+}
+
+// Buffer `i`'s bytes: its own number, turned with the round.
+mark(i: int, round: int) -> int { return (i * 7 + round * 31 + 1) % 251 }
+
+lay_block(begin: int, end: int, worker: int, context: ptr) {
+    job = context as *Laying
+    i = begin
+    while i < end {
+        size = (job.sizes as int[])[0..BUFFERS][i]
+        b = vkhost.mapped_buffer(size, vk.BUFFER_USAGE_STORAGE_BUFFER_BIT)
+        (job.buffers as ptr[])[0..BUFFERS][i] = b as ptr
+        if b != null { memset(b.mapped, mark(i, 0), size as long) }
+        i = i + 1
+    }
+}
+
+free_block(begin: int, end: int, worker: int, context: ptr) {
+    job = context as *Laying
+    i = begin
+    while i < end {
+        vkhost.host_buffer_free((job.buffers as ptr[])[0..BUFFERS][i] as *HostBuffer)
+        (job.buffers as ptr[])[0..BUFFERS][i] = null
+        i = i + 1
+    }
+}
+
+// How many of the buffers there do not hold their own bytes from end to end.
+spoiled(job: *Laying, rounds: ptr) -> int {
+    bad = 0
+    i = 0
+    while i < BUFFERS {
+        p = (job.buffers as ptr[])[0..BUFFERS][i]
+        if p != null {
+            b = p as *HostBuffer
+            want = mark(i, (rounds as int[])[0..BUFFERS][i])
+            bytes = (b.mapped as byte[])[0..b.bytes]
+            wrong = false
+            k = 0
+            while k < b.bytes {
+                if (bytes[k] as int) != want { wrong = true }
+                k = k + 1
+            }
+            if wrong { bad = bad + 1 }
+        } else { bad = bad + 1 }
+        i = i + 1
+    }
+    return bad
+}
+
+buffers_keep_their_bytes() {
+    println(" buffers laid, written, let go of and laid again")
+    job = Laying { buffers: calloc(BUFFERS, 8), sizes: calloc(BUFFERS, 4) }
+    rounds = calloc(BUFFERS, 4)
+    g_seed = 77 as long
+    i = 0
+    while i < BUFFERS {
+        (job.sizes as int[])[0..BUFFERS][i] = 1 + draw(30000)
+        i = i + 1
+    }
+    pieces = vkhost.pieces()
+    asked = vkhost.allocations()
+    lay_block(0, BUFFERS, 0, (&job) as ptr)
+    check("${BUFFERS} buffers in ${vkhost.allocations() - asked} allocations at most one", vkhost.allocations() - asked <= 1)
+    check("each a piece", vkhost.pieces() - pieces == BUFFERS)
+    bad = spoiled(&job, rounds)
+    round = 1
+    while round <= 6 {
+        i = 0
+        while i < BUFFERS {
+            if draw(2) == 0 {
+                vkhost.host_buffer_free((job.buffers as ptr[])[0..BUFFERS][i] as *HostBuffer)
+                size = 1 + draw(30000)
+                b = vkhost.mapped_buffer(size, vk.BUFFER_USAGE_STORAGE_BUFFER_BIT)
+                (job.buffers as ptr[])[0..BUFFERS][i] = b as ptr
+                (rounds as int[])[0..BUFFERS][i] = round
+                if b != null { memset(b.mapped, mark(i, round), size as long) }
+            }
+            i = i + 1
+        }
+        bad = bad + spoiled(&job, rounds)
+        round = round + 1
+    }
+    check("each holds what was written to it, six rounds of half of them anew (${bad} do not)", bad == 0)
+    check("with no more allocations", vkhost.allocations() - asked <= 1)
+    free_block(0, BUFFERS, 0, (&job) as ptr)
+    check("and all given back", vkhost.pieces() == pieces)
+
+    memset(rounds, 0, (BUFFERS * 4) as long)
+    jobs.start(4)
+    turns = 0
+    bad = 0
+    while turns < 20 {
+        jobs.parallel_for(lay_block, BUFFERS, 8, (&job) as ptr)
+        if turns % 5 == 0 { bad = bad + spoiled(&job, rounds) }
+        jobs.parallel_for(free_block, BUFFERS, 8, (&job) as ptr)
+        turns = turns + 1
+    }
+    println("  by ${jobs.threads()} threads")
+    check("laid by several threads at once they keep them too (${bad} do not)", bad == 0)
+    check("and none is lost (${vkhost.pieces() - pieces})", vkhost.pieces() == pieces)
+    jobs.stop()
+    free(rounds)
+    free(job.sizes)
+    free(job.buffers)
+}
+
+const LETTERS = 16                 // the pieces of a frame that let go of buffers
+const LETS = 200                   // and how many each does
+const WAITING = 400
+
+let_go(k: int, context: ptr) {
+    i = 0
+    while i < LETS {
+        b = vkhost.device_buffer(64, vk.BUFFER_USAGE_STORAGE_BUFFER_BIT)
+        vkhost.buffer_retire(b.buffer, b.memory, null)
+        // A kind of memory there is none of: what waits is freed to make room,
+        // and it is asked for again.
+        if i % 16 == k { _none = vkhost.buffer_of(64, vk.BUFFER_USAGE_STORAGE_BUFFER_BIT, 1 << 30) }
+        i = i + 1
+    }
+}
+
+let_go_by_lanes() {
+    println(" buffers let go of by the threads that record a frame")
+    vkhost.flush_wait()
+    vkdevice.wait_idle(vkhost.device())
+    vkhost.retired_free()
+    pieces = vkhost.pieces()
+    i = 0
+    while i < WAITING {
+        b = vkhost.device_buffer(64, vk.BUFFER_USAGE_STORAGE_BUFFER_BIT)
+        vkhost.buffer_retire(b.buffer, b.memory, null)
+        i = i + 1
+    }
+    // The next frame has begun and the device is done with this one: these can
+    // go, and what the next lets go of has to wait.
+    now = vkhost.frames_begun()
+    done = vkhost.frames_done()
+    vkhost.frame_begun(now + 1, now - 1)
+    vkhost.set_frames_done(now)
+    waiting = vkhost.retired()
+    vkhost.flush()
+    jobs.start(4)
+    vklanes.record(let_go, LETTERS, null)
+    jobs.stop()
+    kept = vkhost.retired()
+    check("${waiting} of a frame that is done go, and the ${LETTERS * LETS} of this one wait (${kept} do)", waiting == WAITING && kept == LETTERS * LETS)
+    check("each with its piece", vkhost.pieces() - pieces == LETTERS * LETS)
+    vkhost.set_frames_done(done)
+    vkdevice.wait_idle(vkhost.device())
+    vkhost.retired_free()
+    check("and none is lost (${vkhost.pieces() - pieces})", vkhost.pieces() == pieces && vkhost.retired() == 0)
+}
+
+large_and_apart() {
+    println(" what has an allocation of its own")
+    held = vkhost.allocations_held()
+    bytes = vkhost.held_bytes()
+    big = vkhost.device_buffer(vkmemory.BLOCK_DEVICE / 2 + 65536, vk.BUFFER_USAGE_STORAGE_BUFFER_BIT)
+    check("a buffer over half a block has its own", big.buffer != null && vkhost.allocations_held() == held + 1 &&
+          vkmemory.offset(big.memory) == 0 && vkhost.held_bytes() >= bytes + ((vkmemory.BLOCK_DEVICE / 2) as long))
+    vkhost.device_buffer_free(big)
+    check("and it is gone with it", vkhost.allocations_held() == held && vkhost.held_bytes() == bytes)
+    usage = vk.IMAGE_USAGE_SAMPLED_BIT | vk.IMAGE_USAGE_TRANSFER_DST_BIT
+    told = vkhost.image(64, 64, 1, vk.FORMAT_R8G8B8A8_UNORM, vk.SAMPLE_COUNT_1_BIT, usage, vk.IMAGE_ASPECT_COLOR_BIT, true)
+    check("so has an image another library is told of", told.image != null && vkhost.allocations_held() == held + 1 && vkmemory.offset(told.memory) == 0)
+    vkhost.image_free(told)
+    small = vkhost.image(64, 64, 1, vk.FORMAT_R8G8B8A8_UNORM, vk.SAMPLE_COUNT_1_BIT, usage, vk.IMAGE_ASPECT_COLOR_BIT)
+    other = vkhost.image(64, 64, 1, vk.FORMAT_R8G8B8A8_UNORM, vk.SAMPLE_COUNT_1_BIT, usage, vk.IMAGE_ASPECT_COLOR_BIT)
+    beside = vkhost.device_buffer(4096, vk.BUFFER_USAGE_STORAGE_BUFFER_BIT)
+    check("two small images share one", small.image != null && vkhost.device_memory(small.memory) == vkhost.device_memory(other.memory) &&
+          vkmemory.offset(small.memory) != vkmemory.offset(other.memory))
+    check("and never with a buffer", vkhost.device_memory(small.memory) != vkhost.device_memory(beside.memory))
+    vkhost.device_buffer_free(beside)
+    vkhost.image_free(small)
+    vkhost.image_free(other)
+    check("held under what the device allows (${vkhost.allocations_held()} of ${vkmemory.limit()})", vkhost.allocations_held() < vkmemory.limit())
+}
+
+// --- fifty meshes in a frame -------------------------------------------------------------------------------------
+
+picture(backend: *Backend, cam: *Camera, light: *Light) -> ptr {
+    i = 0
+    while i < 3 {
+        core.backend_render(backend, cam, light)
+        i = i + 1
+    }
+    out = malloc(BYTES as long)
+    memcpy(out, core.backend_frame_pixels(backend), BYTES as long)
+    return out
+}
+
+differ(a: ptr, b: ptr) -> int {
+    n = 0
+    i = 0
+    while i < BYTES {
+        if mem.get_byte(a, i) != mem.get_byte(b, i) || mem.get_byte(a, i + 1) != mem.get_byte(b, i + 1) ||
+           mem.get_byte(a, i + 2) != mem.get_byte(b, i + 2) { n = n + 1 }
+        i = i + 4
+    }
+    return n
+}
+
+// A sphere no other is the like of: a mesh of its own, 24 to 48 rings of it.
+ball(k: int) -> *Model {
+    m = loader.sphere(1.0 + (k as float) * 0.01, 24 + k % 25, 32)
+    core.model_set_position(m, ((k % 10) as float) * 2.6 - 11.7, ((k / 10) as float) * 2.6 - 5.2, 0.0 - 24.0)
+    core.model_matte(m, 0.3 + ((k % 3) as float) * 0.3, 0.8, 0.2 + ((k % 5) as float) * 0.15)
+    return m
+}
+
+fifty(backend: *Backend, cam: *Camera, light: *Light) {
+    println(" ${MESHES} meshes in one frame")
+    first = ball(MESHES)
+    core.backend_add_model(backend, first)
+    k = 0
+    while k < 8 {
+        core.backend_render(backend, cam, light)
+        k = k + 1
+    }
+    balls = calloc(MESHES, 8)
+    k = 0
+    while k < MESHES {
+        (balls as ptr[])[0..MESHES][k] = ball(k) as ptr
+        k = k + 1
+    }
+    pieces = vkhost.pieces()
+    asked = vkhost.allocations()
+    laid = vkhost.placements()
+    spent = vkmemory.spent_ns()
+    k = 0
+    while k < MESHES {
+        core.backend_add_model(backend, (balls as ptr[])[0..MESHES][k] as *Model)
+        k = k + 1
+    }
+    core.backend_render(backend, cam, light)
+    asked = vkhost.allocations() - asked
+    laid = vkhost.placements() - laid
+    spent = vkmemory.spent_ns() - spent
+    // Every vkAllocateMemory there is goes through vkmemory.ask, which counts it.
+    // The time is told and not held to: on a driver in software, or a machine
+    // with other work, it is that work's.
+    println("  ${laid} buffers and images, ${asked} calls of vkAllocateMemory, ${(spent as float) / 1000000.0} ms in them and in laying")
+    check("each brought buffers of its own (${laid})", laid >= MESHES * 2)
+    check("the driver is asked for memory twice at most (${asked})", asked <= 2)
+    together = picture(backend, cam, light)
+    k = 0
+    while k < MESHES {
+        core.backend_remove_model(backend, (balls as ptr[])[0..MESHES][k] as *Model)
+        k = k + 1
+    }
+    bare = picture(backend, cam, light)
+    k = 0
+    while k < MESHES {
+        core.backend_add_model(backend, (balls as ptr[])[0..MESHES][k] as *Model)
+        core.backend_render(backend, cam, light)
+        k = k + 1
+    }
+    apart = picture(backend, cam, light)
+    check("they are drawn (${differ(together, bare)} pixels)", differ(together, bare) > 5000)
+    check("and as they are when each comes in a frame of its own (${differ(together, apart)} pixels apart)", differ(together, apart) == 0)
+    k = 0
+    while k < MESHES {
+        m = (balls as ptr[])[0..MESHES][k] as *Model
+        core.backend_remove_model(backend, m)
+        k = k + 1
+    }
+    k = 0
+    while k < 60 {
+        core.backend_render(backend, cam, light)
+        k = k + 1
+    }
+    check("with the meshes gone no more pieces are held than before (${vkhost.pieces() - pieces})", vkhost.pieces() <= pieces)
+    k = 0
+    while k < MESHES {
+        core.model_free((balls as ptr[])[0..MESHES][k] as *Model)
+        k = k + 1
+    }
+    core.backend_remove_model(backend, first)
+    core.model_free(first)
+    free(balls)
+    free(together)
+    free(bare)
+    free(apart)
+}
+
+empty_blocks_go(backend: *Backend, cam: *Camera, light: *Light) {
+    println(" an empty block")
+    // Whatever is empty by now goes first.
+    core.backend_render(backend, cam, light)
+    _n = vkmemory.trim()
+    held = vkhost.allocations_held()
+    // More than the blocks that are there have room for.
+    room = ((vkhost.held_bytes() - vkhost.used_bytes()) / (1048576 as long)) as int + 1
+    many = calloc(room, sizeof(DeviceBuffer))
+    k = 0
+    while k < room {
+        ((many + k * sizeof(DeviceBuffer)) as *DeviceBuffer)[0] = vkhost.device_buffer(1048576, vk.BUFFER_USAGE_STORAGE_BUFFER_BIT)
+        k = k + 1
+    }
+    grown = vkhost.allocations_held()
+    check("${room} buffers of a megabyte take another block (${grown - held})", grown > held)
+    k = 0
+    while k < room {
+        vkhost.device_buffer_free(((many + k * sizeof(DeviceBuffer)) as *DeviceBuffer)[0])
+        k = k + 1
+    }
+    free(many)
+    vkmemory.set_patience((1000 as long) * (1000000000 as long))
+    k = 0
+    while k < 10 {
+        core.backend_render(backend, cam, light)
+        k = k + 1
+    }
+    check("let go of, it is kept a while", vkhost.allocations_held() == grown)
+    vkmemory.set_patience(0 as long)
+    core.backend_render(backend, cam, light)
+    check("then given back, one a frame", vkhost.allocations_held() == grown - 1)
+    k = 0
+    while k < 10 {
+        core.backend_render(backend, cam, light)
+        k = k + 1
+    }
+    check("until what is held is what there was", vkhost.allocations_held() <= held)
+    vkmemory.set_patience(vkmemory.EMPTY_NS)
+}
+
+on_the_device() {
+    if !vulkan.available() {
+        println("  SKIP no Vulkan driver (${vulkan.last_error()})")
+        return
+    }
+    renderer = vulkan.renderer_new()
+    backend = vulkan.backend(renderer)
+    if !core.backend_init(&backend, null, WIDTH, HEIGHT) {
+        println("  SKIP Vulkan would not start (${vulkan.last_error()})")
+        vulkan.renderer_free(renderer)
+        return
+    }
+    core.backend_set_clear_color(&backend, 0.1, 0.1, 0.1)
+    cam = core.camera_new(WIDTH, HEIGHT)
+    light = core.light_sun(core.vec3(0.6, 1.0, 0.4))
+    println(" ${vulkan.device_name()}: ${vkhost.allocations_held()} allocations, ${vkhost.held_bytes() / 1048576} MB, for ${vkhost.pieces()} buffers and images of ${vkhost.used_bytes() / 1048576} MB")
+    core.backend_render(&backend, cam, light)
+    buffers_keep_their_bytes()
+    let_go_by_lanes()
+    large_and_apart()
+    fifty(&backend, cam, light)
+    empty_blocks_go(&backend, cam, light)
+    core.backend_cleanup(&backend)
+    check("with the renderer gone no buffer or image was forgotten (${vkhost.left_behind()})", vkhost.left_behind() == 0)
+    check("and no memory is held (${vkhost.allocations_held()} allocations, ${vkhost.held_bytes()} bytes)",
+          vkhost.allocations_held() == 0 && vkhost.held_bytes() == 0 && vkhost.pieces() == 0 && vkhost.used_bytes() == 0)
+    core.light_free(light)
+    core.camera_free(cam)
+    vulkan.renderer_free(renderer)
+}
+
+main() {
+    println("device_memory: buffers and images laid in blocks")
+    edges()
+    given_and_taken(1)
+    given_and_taken(2026)
+    given_and_taken(90210)
+    on_the_device()
+    if g_failures == 0 {
+        println("device_memory: all checks passed (${g_checks})")
+    } else {
+        println("device_memory: ${g_failures} of ${g_checks} checks FAILED")
+        exit(1)
+    }
+}

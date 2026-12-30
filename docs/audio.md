@@ -387,10 +387,10 @@ revolution: a four stroke V10 heard from one bank. A car plays the voice
 through a stream source (`audio.source_stream`), made as the game's time
 goes: each physics step makes its own length of the voice, its revs going
 from the last step's to this one's, so a slow frame's voice follows the revs
-through it rather than holding its first step's (#1325). It is kept queued
-50 ms ahead at the least, and 1.5 times the longest frame of late plus 20 ms
-(`audio.frame_seconds`), so the mixer never runs dry before the next frame
-feeds it. Its load crossfades an on-load and an off-load voice at equal power over 80 ms
+through it rather than holding its first step's (#1325). How much it makes is
+`audio.stream_owed`'s to say, below. `car.voice_late(c)` is how long after its
+throttle the engine is heard, and `car.voice_silence(c)` the seconds of
+silence a player heard in it, its queue run dry in a long frame. Its load crossfades an on-load and an off-load voice at equal power over 80 ms
 (`sound_load` says where it is). Reading the track from a recording is the
 game's tool; the engine knows no game.
 
@@ -690,6 +690,26 @@ Made at the step, Paddock's 24 cars' voices cost a frame 2.96 ms of its
 
 The mix's samples sum to exactly the same both ways.
 
+### How far ahead a stream is fed (#2189)
+
+What a game makes as its steps go waits in a queue until the mixer plays it, and
+that wait is how late it is heard. `audio.stream_owed(s, owed, dt, chunk)` says how
+many frames a step should make, for a car's voice, a synth's patch and any stream
+of a game's own:
+
+- what is played in the step, at the pitch the source plays at, its Doppler shift
+  with it, so a car going away does not fill its queue nor one coming empty it;
+- more while the queue is under its cushion: 50 ms, or 1.5 times the longest frame
+  of late plus 20 ms (`audio.frame_seconds`);
+- fewer while it stands over it, up to half less than is played, so the queue one
+  long frame filled is let down again in a second or two. The wave stays whole: no
+  part of it is left out.
+
+`audio.stream_late(s)` is the wait, in seconds. On frames of a 60th a car is heard
+34 ms after its throttle, and 34 ms again 5 s after a frame of 200 ms. While that
+frame lasts the queue still runs dry: 144 ms of silence, which `car.voice_silence(c)`
+counts.
+
 ### Levels
 
 A recording's level is its own, so the car brings a recorded engine (its
@@ -811,12 +831,15 @@ for the speed the first loop was made at.
 
 A dry road is a ground too (#1563), material 0 where none was given. Its
 sound does not move up with the speed as a gravel's does: TRRL's LR 601
-measured one spectrum at every speed, level by third octaves to 800 Hz and
-falling 30 dB a decade over that. `car.road_wave(frames)` is that spectrum,
-most of a rolling car's sound under 100 Hz; `car.road_level(speed, mass,
-engine_db, rough)` is how loud it is against an engine heard at `engine_db`
+measured one spectrum at every speed. `car.road_wave(frames)` is a car's on a
+smooth road as IMAGINE measured it (deliverable D11, 2006, figure 24, light
+vehicles at 70 km/h; #2174): most at 1 kHz, 14 dB under that at 250 Hz and at
+4 kHz. `car.road_wave(frames, true)` is a rough road's, LR 601's: level by third octaves
+to 800 Hz and falling 30 dB a decade over that, so more of a rumble.
+`car.road_level(speed, mass, engine_db, rough)` is how loud it is against an engine heard at `engine_db`
 (unweighted, 7.5 m away, full load), from the same report's 15 + 30 log10
-(km/h) + 7 log10 (t) dB(A), 4 more on a coarse surface. Give the loop with
+(km/h) + 7 log10 (t) dB(A), 4 more on a coarse surface. Tell both the same of
+the road. Give the loop with
 its own law and not pitched:
 
 ```aether
@@ -880,12 +903,20 @@ counts them (`car.engine_events`); given a sound (`car.sound_event(c,
 car.SHIFT, source)`) it plays it from its start:
 - **SHIFT:** the gear changed.
 - **LIMITER:** the revs reached the limiter with the throttle open, once
-  until they fall back off it.
+  until they fall back off it; or an ignition cut came in with it open
+  (`vehicle.set_speed_limiter`, `vehicle.set_ignition_cut`), once until it
+  lets go.
 - **BACKFIRE:** the throttle open past 0.7 snapped under 0.15 in one step at
   60% of the limiter's revs or more.
 
 While a gear changes and while the limiter cuts the fuel, the recorded
-engine is heard off load, as a real one is. `tests/test_car` drives a
+engine is heard off load, as a real one is. Under an ignition cut it is
+heard to miss: whole engine cycles (two turns of the crank) fire or do not,
+spread as evenly as the cut allows, so a cut of a third is every third one.
+Which cylinders a real limiter cuts, and in what order, is its maker's: this
+order is a choice. A voice a game makes itself reads the share with
+`car.chunk_cut`, beside the pedal in `car.chunk_throttle`.
+`tests/test_car` drives a
 formula car flat out in first to its 13800 rpm limiter, changes up and
 snaps the throttle shut: one limiter cut, one shift, one backfire, and no
 event before its cause.

@@ -1,0 +1,3 @@
+### CI hands back the generated shaders it finds out of date
+
+A shader's generated files (its GLSL, SPIR-V and Metal text, the lit shaders with hooks in, and the texts the suites hold them against) are checked in, and CI fails when they are not what the sources make. It now also makes the right ones: `scripts/fresh_shaders.sh` writes them and leaves them as one patch, `shaders.patch`, in the job's `parity-diag` artifact. A shader change can be pushed from a machine that cannot run the generators and finished with `git apply shaders.patch`. The run still fails, and its other suites run on the right shaders.

@@ -127,9 +127,16 @@ grass.grass_field_free(e, f)
   only the texels it covers and asks again only the cells it touched: a
   65 m by 300 m band laid as 300 quads a metre apart takes 1.6 ms, and as
   300 capsules 65 m wide 19 ms, against 36 ms when every clear rebuilt its
-  bounding box (#1451). A texel is cleared while any layer takes it;
-  a blade is gone where its root's clearing is more than half and shorter
-  toward a clearing's edge. A change uploads the map again in the frame it is
+  bounding box (#1451). Those times are from before each clear
+  also laid the points round a texel (below), and are to be taken again.
+  Ground is cleared while any layer takes it. The map holds for each texel
+  the share of 64 points round it that the clearings cover, so the lawn ends
+  where the shape does and not at the nearest texel (#2203): within 5 cm at
+  two texels a metre, whichever way the line runs, and with no seam where
+  shapes are laid side by side. Clear to the line itself, with no half texel
+  added. A path, circle or rectangle narrower than a texel takes whole texels.
+  A blade is gone where its root's clearing, read between texels, is half or
+  more, and shorter toward a clearing's edge. A change uploads the map again in the frame it is
   made (a few hundred kilobytes for a 200 m field at two texels a metre).
   `grass_field_cleared_at`, `_density_at` and `_height_at` read the map back.
 - **Colour.** The field's material colour times its texture spread over the
@@ -140,7 +147,24 @@ grass.grass_field_free(e, f)
   by default. The sun on a blade's far side comes out on the near one, 0.67 of
   what it would reflect, as measured in grass (Sellers, 1985), so a field looked
   at toward the sun glows where it was black;
-  `grass_field_set_translucency(f, share)` sets another, 0 for none.
+  `grass_field_set_translucency(f, share)` sets another, 0 for none. Toward a
+  sun 40 degrees up the darkest tenth of a lawn's blades stands at 92 of 255 in
+  green against a median of 115, where without it it was 48 against 75; from the
+  sun's side, 128 against 151, the lawn stays as it was:
+
+  ![A lawn looked at toward the sun, without and with the light through its blades](images/grass-toward-sun.webp)
+- **In the rain** (#2196). Where the scene is wet (`engine.set_wetness`, the
+  weather's) the blades darken by the rule of any surface that takes water in and
+  by one porosity with the ground they grow on, 1 as made: wet through, a dark
+  green keeps about half its light. A blade is as wet as level ground, whatever
+  it stands on: bare ground on a slope is less so, by the square of its normal's
+  height, so on a slope of 30 degrees the ground is three quarters wet and its
+  grass all of it, and the grass is the darker there. `grass_field_set_porosity(f, 0.7)` keeps three tenths of the
+  water on the blades' upper sides, where the sky and the lights shine in it as
+  they do in a wet road's film: lawns glisten toward a low sun. They are then
+  lighter than ground of porosity 1. A third number says how rough that water is
+  (0.4, a look and no measurement). Dry, nothing of it is worked out
+  (`tests/test_grass_wet.ae`).
 - **Levels of detail.** Cells of 2 m, 4 m and 8 m, each of 128 blades: four
   times fewer a square metre at each step out, each four times wider, so the
   clumps far off cover the ground the blades near do. A cell is drawn at the
@@ -171,10 +195,11 @@ grass.grass_field_free(e, f)
   response)` scales it (1 as made, 0 not at all).
 - **Shading.** A blade is lit by what a blade needs and no more: its tint
   over the ground's colour, every light wrapped round it and let through it
-  where it stands against the light (no specular), the key light's shadow
+  where it stands against the light, the key light's shadow
   and the clouds', the sky's light, the lamps of its cell and the air
   (`draw.meadow` in ae3d.shaders.lit, the same branch in the ray-traced
-  shader). Blades are thin, and a thin triangle shades every pixel of each
+  shader), and the water on it where a field is told to keep some. Blades are
+  thin, and a thin triangle shades every pixel of each
   2x2 quad it touches: lit through the scene's whole surface model, 64,000
   blades cost 2.6 ms where they cost 1.0 ms now.
 - **Saved.** A field's models are not written to a scene file: the program

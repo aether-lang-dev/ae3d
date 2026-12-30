@@ -74,7 +74,16 @@ if ! is_pinned; then
     case "$asset" in
         # glslangValidator is a link to bin/glslang in the Linux archive.
         *.tar.gz) tar -xzf "$work/$asset" -C "$dir" bin/glslang bin/glslangValidator ;;
-        *.zip)    unzip -q -o "$work/$asset" "bin/$program" -d "$dir" ;;
+        # An MSYS2 without the unzip package (CI's) unpacks it with bsdtar, or
+        # with the tar every Windows has.
+        *.zip)
+            if command -v unzip >/dev/null 2>&1; then
+                unzip -q -o "$work/$asset" "bin/$program" -d "$dir"
+            elif command -v bsdtar >/dev/null 2>&1; then
+                bsdtar -xf "$work/$asset" -C "$dir" "bin/$program"
+            else
+                "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$(cygpath -w "$work/$asset")" -C "$(cygpath -w "$dir")" "bin/$program"
+            fi ;;
     esac
     if ! is_pinned; then
         echo "glslang.sh: $binary is not Khronos' $VERSION (sha256 $(sha256 "$binary"))" >&2

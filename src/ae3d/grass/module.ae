@@ -29,9 +29,10 @@
 // into the ground, gone by `fade_end`; their tint goes to the ground's.
 //
 // Clearings (paths, building pads, water) are eight layers a game lays and
-// lifts as it plays: a texel is cleared while any layer takes it, and each
-// layer can be lifted whole (grass_field_lift). A blade is gone where its
-// root's clearing is more than half, and shorter toward the clearing's edge.
+// lifts as it plays: ground is cleared while any layer takes it, and each
+// layer can be lifted whole (grass_field_lift). A texel holds the share of it
+// that is cleared: a blade is gone where its root's, read between texels, is
+// half or more, and shorter toward the clearing's edge.
 //
 // Only the nearest level casts shadows (a blade's shadow is under a pixel
 // further off); all three receive them.
@@ -67,7 +68,7 @@ exports (
     grass_field_heights_from, grass_field_set_height_fn, grass_field_set_heights, grass_field_set_density,
     grass_field_paint_density, grass_field_clear_rect, grass_field_clear_circle, grass_field_clear_line, grass_field_clear_polygon, grass_field_lift,
     grass_field_set_lean, grass_field_lean_line, grass_field_set_pushable, grass_field_clear_lean, grass_field_lean_at,
-    grass_field_set_blades, grass_field_set_colours, grass_field_set_translucency, LEAF_THROUGH, grass_field_set_device, grass_field_device,
+    grass_field_set_blades, grass_field_set_colours, grass_field_set_translucency, LEAF_THROUGH, grass_field_set_porosity, PORES, LEAF_WATER, grass_field_set_device, grass_field_device,
     grass_field_set_blades_per_metre, grass_field_set_clumps, grass_field_set_cover, grass_field_cover, grass_field_most, grass_field_set_ground, grass_field_set_fade, grass_field_set_lod_pixels, grass_field_set_budget, grass_field_lod_drawn,
     grass_field_update, grass_field_cells, grass_field_blades, grass_field_height_at, grass_field_cleared_at,
     grass_field_density_at, LODS, BLADES, CELL, NEAR_ROWS, FAR_ROWS, CLEAR_PATHS, CLEAR_BUILDINGS, CLEAR_WATER, CLEAR_LAYERS
@@ -95,6 +96,18 @@ const CLEAR_PATHS = 0
 const CLEAR_BUILDINGS = 1
 const CLEAR_WATER = 2
 const CLEAR_LAYERS = 8
+
+// A clearing's edge is where its shape's is, and not at the nearest texel's:
+// the map's byte for it is the share of the points round a texel that it
+// takes, POINTS rows of POINTS over a square of POINTS_OVER texels, and the
+// shaders read the map between texels and take a blade at a half. Points and
+// not an area or a distance, so that shapes laid side by side or one over the
+// other take between them what one shape of both would. Over one texel's
+// square a straight edge came out up to 0.10 texel off, over 1.25 up to 0.08.
+const POINTS = 8
+const POINTS_OVER = 1.25
+// A texel's bit in row_open, past its eight rows': it has points in row_points.
+const ROW_POINTS = 256
 // The rows of the device's blade templates (#1237): a near blade's curve
 // is seven segments (fifteen vertices), a far one's three (seven).
 const NEAR_ROWS = 7
@@ -113,6 +126,12 @@ const COVER = 2.0
 // against 0.105 in visible light (Sellers, "Canopy reflectance, photosynthesis
 // and transpiration", 1985).
 const LEAF_THROUGH = 0.67
+// How much of the rain a field takes in, as the ground under it (#2196;
+// core.model_set_porosity): all, so that the two darken alike.
+const PORES = 1.0
+// How rough the water is that lies on a blade where a field takes in less: drops
+// and ribs, no level pool. A look, no measurement.
+const LEAF_WATER = 0.4
 // A point's floats in an instance stream (ae3d.geometry's POINT_FLOATS).
 const POINT_FLOATS = 12
 
@@ -125,7 +144,12 @@ struct GrassField {
     tz: int
     heights: ptr                 // float[tx * tz]: the ground, metres
     density: ptr                 // byte[tx * tz]: 0..255
-    clear: ptr                   // byte[tx * tz]: the clearing layers taking it, a bit each
+    clear: ptr                   // byte[tx * tz]: the clearing layers over its centre, a bit each
+    whole: ptr                   // byte[tx * tz]: the layers over all of the points round it, a bit each
+    partly: ptr                  // byte[tx * tz]: the layers over some of them, a bit each (`edges` says which)
+    edges: *EdgePoints
+    row_open: ptr                // int[tx + 1] and byte[tx * POINTS]: a clear's row being laid, else all 0
+    row_points: ptr
     map: *MeadowMap
     occupied: ptr                // byte[cells]: the finest cells that have grass
     cells_x: int
@@ -192,6 +216,11 @@ grass_field_create(x0: float, z0: float, size_x: float, size_z: float, texels_pe
     f.heights = calloc(n, 8)
     f.density = calloc(n, 1)
     f.clear = calloc(n, 1)
+    f.whole = calloc(n, 1)
+    f.partly = calloc(n, 1)
+    f.edges = edge_table(1024)
+    f.row_open = calloc(f.tx + 1, 4)
+    f.row_points = calloc(f.tx, POINTS)
     mem.set(f.density, 255, n as long)
     f.map = heap.new(MeadowMap)
     f.map.width = f.tx
@@ -236,6 +265,8 @@ grass_field_create(x0: float, z0: float, size_x: float, size_z: float, texels_pe
         core.model_set_diffuse(m, 0.32, 0.46, 0.16)
         core.model_set_pbr(m, 0.0, 0.85)
         core.model_set_diffuse_transmission(m, LEAF_THROUGH, 1.0, 1.0, 1.0)
+        core.model_set_porosity(m, PORES)
+        core.model_set_wet_roughness(m, LEAF_WATER)
         _i = core.model_enable_instancing(m, 64)
         _p = core.model_enable_point_instancing(m)
         core.model_set_instance_draw_count(m, 0)
@@ -320,6 +351,11 @@ grass_field_destroy(f: *GrassField) {
     free(f.heights)
     free(f.density)
     free(f.clear)
+    free(f.whole)
+    free(f.partly)
+    edge_table_free(f.edges)
+    free(f.row_open)
+    free(f.row_points)
     free(f.occupied)
     free(f.map.pixels)
     if f.map.lean != null { free(f.map.lean) }
@@ -548,7 +584,6 @@ fn rebuild(f: *GrassField, i0: int, j0: int, i1: int, j1: int, heights_moved: bo
     if c > f.tx - 1 { c = f.tx - 1 }
     if d > f.tz - 1 { d = f.tz - 1 }
     density = (f.density as byte[])[0..f.tx * f.tz]
-    clear = (f.clear as byte[])[0..f.tx * f.tz]
     j = b
     while j <= d {
         i = a
@@ -560,9 +595,7 @@ fn rebuild(f: *GrassField, i0: int, j0: int, i1: int, j1: int, heights_moved: bo
             mem.set_byte(f.map.pixels, at * 4, h / 256)
             mem.set_byte(f.map.pixels, at * 4 + 1, h % 256)
             mem.set_byte(f.map.pixels, at * 4 + 2, density[at] as int)
-            taken = 0
-            if clear[at] as int != 0 { taken = 255 }
-            mem.set_byte(f.map.pixels, at * 4 + 3, taken)
+            mem.set_byte(f.map.pixels, at * 4 + 3, taken_at(f, at))
             i = i + 1
         }
         j = j + 1
@@ -590,7 +623,7 @@ fn occupancy_cells(f: *GrassField, cx0: int, cz0: int, cx1: int, cz1: int) {
     if cx1 > f.cells_x - 1 { cx1 = f.cells_x - 1 }
     if cz1 > f.cells_z - 1 { cz1 = f.cells_z - 1 }
     density = (f.density as byte[])[0..f.tx * f.tz]
-    clear = (f.clear as byte[])[0..f.tx * f.tz]
+    pixels = (f.map.pixels as byte[])[0..f.tx * f.tz * 4]
     cz = cz0
     while cz <= cz1 {
         cx = cx0
@@ -611,7 +644,8 @@ fn occupancy_cells(f: *GrassField, cx0: int, cz0: int, cx1: int, cz1: int) {
                 i = i0
                 while i <= i1 {
                     at = j * f.tx + i
-                    if density[at] as int > 0 && clear[at] as int == 0 {
+                    // A blade is taken at a half (128) or more of a clearing.
+                    if density[at] as int > 0 && (pixels[at * 4 + 3] as int) < 128 {
                         grows = 1
                         break
                     }
@@ -880,42 +914,16 @@ lean_changed(f: *GrassField) {
 
 // Clearing layer `layer` (0..7) laid over the rectangle (x0, z0)-(x1, z1).
 grass_field_clear_rect(f: *GrassField, layer: int, x0: float, z0: float, x1: float, z1: float) {
-    if layer < 0 || layer >= CLEAR_LAYERS { return }
-    i0 = texel_x(f, x0)
-    i1 = texel_x(f, x1)
-    j0 = texel_z(f, z0)
-    j1 = texel_z(f, z1)
-    a, b, c, d = clamped(f, i0, j0, i1, j1)
-    j = b
-    while j <= d {
-        i = a
-        while i <= c {
-            x = centre_x(f, i)
-            z = centre_z(f, j)
-            if x >= x0 && x <= x1 && z >= z0 && z <= z1 { lay(f, i, j, layer) }
-            i = i + 1
-        }
-        j = j + 1
-    }
-    rebuild(f, i0, j0, i1, j1, false)
+    if layer < 0 || layer >= CLEAR_LAYERS || x1 < x0 || z1 < z0 { return }
+    shape = ClearShape { kind: SHAPE_RECT, ax: x0, az: z0, dx: x1, dz: z1, length2: 0.0, half: 0.0, corners: null, count: 0, narrow: false }
+    lay_shape(f, layer, &shape, z0, z1)
 }
 
 // Clearing layer `layer` laid within `radius` of (x, z): a pond, a tree's foot.
 grass_field_clear_circle(f: *GrassField, layer: int, x: float, z: float, radius: float) {
     if layer < 0 || layer >= CLEAR_LAYERS || radius < 0.0 { return }
-    shape = ClearShape { kind: 1, ax: x, az: z, dx: 0.0, dz: 0.0, length2: 0.0, half: radius }
-    t = touched_new(f)
-    j = clamp_row(f, texel_z(f, z - radius))
-    j1 = clamp_row(f, texel_z(f, z + radius))
-    while j <= j1 {
-        dz = centre_z(f, j) - z
-        if dz * dz <= radius * radius {
-            w = core.sqrt_of(radius * radius - dz * dz)
-            lay_row(f, t, first_at(f, x - w) - 1, last_at(f, x + w) + 1, j, layer, &shape)
-        }
-        j = j + 1
-    }
-    touched_done(f, t)
+    shape = ClearShape { kind: SHAPE_CIRCLE, ax: x, az: z, dx: 0.0, dz: 0.0, length2: 0.0, half: radius, corners: null, count: 0, narrow: false }
+    lay_shape(f, layer, &shape, z - radius, z + radius)
 }
 
 // Clearing layer `layer` laid along the segment (ax, az)-(bx, bz), `width`
@@ -930,29 +938,14 @@ grass_field_clear_line(f: *GrassField, layer: int, ax: float, az: float, bx: flo
     half = width * 0.5
     dx = bx - ax
     dz = bz - az
-    length2 = dx * dx + dz * dz
     lo_z = az
     hi_z = bz
     if bz < az {
         lo_z = bz
         hi_z = az
     }
-    shape = ClearShape { kind: 0, ax: ax, az: az, dx: dx, dz: dz, length2: length2, half: half }
-    t = touched_new(f)
-    j = clamp_row(f, texel_z(f, lo_z - half))
-    j1 = clamp_row(f, texel_z(f, hi_z + half))
-    while j <= j1 {
-        z = centre_z(f, j)
-        lo, hi = capsule_span(ax, az, bx, bz, half, z)
-        if lo <= hi {
-            // A texel's margin each side, each tested as before: a span's
-            // ends read a texel's centre on the edge either way the
-            // rounding goes.
-            lay_row(f, t, first_at(f, lo) - 1, last_at(f, hi) + 1, j, layer, &shape)
-        }
-        j = j + 1
-    }
-    touched_done(f, t)
+    shape = ClearShape { kind: SHAPE_CAPSULE, ax: ax, az: az, dx: dx, dz: dz, length2: dx * dx + dz * dz, half: half, corners: null, count: 0, narrow: false }
+    lay_shape(f, layer, &shape, lo_z - half, hi_z + half)
 }
 
 // Clearing layer `layer` laid over the polygon `points`, `count` corners
@@ -972,51 +965,43 @@ grass_field_clear_polygon(f: *GrassField, layer: int, points: ptr, count: int) {
         if xy[k * 2 + 1] > hi_z { hi_z = xy[k * 2 + 1] }
         k = k + 1
     }
-    cross = (calloc(count, 8) as float[])[0..count]
-    t = touched_new(f)
-    j = clamp_row(f, texel_z(f, lo_z))
-    j1 = clamp_row(f, texel_z(f, hi_z))
-    while j <= j1 {
-        z = centre_z(f, j)
-        // Where the row's centre line crosses each edge, an edge's lower
-        // end in it and its upper end not, so a corner on the line counts
-        // once.
-        n = 0
-        k = 0
-        while k < xy.len / 2 {
-            m = k + 1
-            if m == count { m = 0 }
-            x1 = xy[k * 2]
-            z1 = xy[k * 2 + 1]
-            x2 = xy[m * 2]
-            z2 = xy[m * 2 + 1]
-            if (z1 <= z) != (z2 <= z) {
-                cross[n] = x1 + (z - z1) * (x2 - x1) / (z2 - z1)
-                n = n + 1
-            }
-            k = k + 1
+    shape = ClearShape { kind: SHAPE_POLYGON, ax: 0.0, az: 0.0, dx: 0.0, dz: 0.0, length2: 0.0, half: 0.0, corners: points, count: count, narrow: false }
+    lay_shape(f, layer, &shape, lo_z, hi_z)
+}
+
+// Where the line at `z` crosses the polygon's edges, in order, into `cross`:
+// how many. An edge's lower end is in it and its upper end not, so a corner
+// on the line counts once.
+fn polygon_spans(points: ptr, count: int, z: float, cross: float[]) -> int {
+    xy = (points as float[])[0..count * 2]
+    n = 0
+    k = 0
+    while k < xy.len / 2 {
+        m = k + 1
+        if m == count { m = 0 }
+        x1 = xy[k * 2]
+        z1 = xy[k * 2 + 1]
+        x2 = xy[m * 2]
+        z2 = xy[m * 2 + 1]
+        if (z1 <= z) != (z2 <= z) {
+            cross[n] = x1 + (z - z1) * (x2 - x1) / (z2 - z1)
+            n = n + 1
         }
-        // In order along the row (a polygon's crossings are few).
-        a = 1
-        while a < n {
-            v = cross[a]
-            b = a - 1
-            while b >= 0 && cross[b] > v {
-                cross[b + 1] = cross[b]
-                b = b - 1
-            }
-            cross[b + 1] = v
-            a = a + 1
-        }
-        p = 0
-        while p + 1 < n {
-            lay_row(f, t, first_at(f, cross[p]), last_at(f, cross[p + 1]), j, layer, null)
-            p = p + 2
-        }
-        j = j + 1
+        k = k + 1
     }
-    free(cross as ptr)
-    touched_done(f, t)
+    // In order along the row (a polygon's crossings are few).
+    a = 1
+    while a < n {
+        v = cross[a]
+        b = a - 1
+        while b >= 0 && cross[b] > v {
+            cross[b + 1] = cross[b]
+            b = b - 1
+        }
+        cross[b + 1] = v
+        a = a + 1
+    }
+    return n
 }
 
 // Where the row at `z` crosses the capsule round (ax, az)-(bx, bz) `half`
@@ -1121,34 +1106,325 @@ fn touched_new(f: *GrassField) -> ptr {
     return t
 }
 
-// Texels i0..i1 of row j taken by layer `layer`, where `shape` (null, every
-// one; else a capsule's or a circle's own test, shape_keeps) keeps it, each
-// map byte written as rebuild writes it (a clearing only ever adds a
-// layer, so a texel laid is taken), and the cells over those laid marked
-// touched.
-fn lay_row(f: *GrassField, t: ptr, i0: int, i1: int, j: int, layer: int, shape: *ClearShape) {
-    a = i0
-    b = i1
+// `shape`, whose rows are within lo_z..hi_z, laid by layer `layer`, row by
+// row over its own spans: which texels' centres it covers, which of the
+// points round each it covers, and the map's bytes from the two (taken_at).
+fn lay_shape(f: *GrassField, layer: int, shape: *ClearShape, lo_z: float, hi_z: float) {
+    room = shape.count
+    if room < 2 { room = 2 }
+    ends = (calloc(room, 8) as float[])[0..room]
+    t = touched_new(f)
+    deep = f.size_z / (f.tz as float)
+    across = f.size_x / (f.tx as float)
+    // Narrower than a texel, no share of one says where it is: it takes the
+    // texels whose centres it covers whole, which over a length of it are as
+    // much ground as it covers, or nearly.
+    wide = shape.half * 2.0
+    if shape.kind == SHAPE_RECT {
+        wide = shape.dx - shape.ax
+        if shape.dz - shape.az < wide { wide = shape.dz - shape.az }
+    }
+    shape.narrow = shape.kind != SHAPE_POLYGON && (wide < across || wide < deep)
+    // A row's points reach past it, never as far as the next row's centre.
+    j = clamp_row(f, texel_z(f, lo_z) - 1)
+    j1 = clamp_row(f, texel_z(f, hi_z) + 1)
+    while j <= j1 {
+        z = centre_z(f, j)
+        lo = f.tx
+        hi = 0 - 1
+        n = spans_at(shape, z, ends)
+        p = 0
+        while p + 1 < n {
+            a, b = lay_row(f, ends[p], ends[p + 1], j, layer, shape)
+            if a < lo { lo = a }
+            if b > hi { hi = b }
+            p = p + 2
+        }
+        s = 0
+        while s < POINTS && !shape.narrow {
+            n = spans_at(shape, z + (((s as float) + 0.5) / (POINTS as float) - 0.5) * POINTS_OVER * deep, ends)
+            p = 0
+            while p + 1 < n {
+                a, b = lay_points(f, s, ends[p], ends[p + 1])
+                if a < lo { lo = a }
+                if b > hi { hi = b }
+                p = p + 2
+            }
+            s = s + 1
+        }
+        if hi >= lo {
+            row_done(f, lo, hi, j, layer)
+            touch(f, t, lo, hi, j)
+        }
+        j = j + 1
+    }
+    free(ends as ptr)
+    touched_done(f, t)
+}
+
+// The texels of row j whose centres `shape` covers between x0 and x1 taken
+// by layer `layer`: the first and the last (first past last, none).
+fn lay_row(f: *GrassField, x0: float, x1: float, j: int, layer: int, shape: *ClearShape) -> (int, int) {
+    a = first_at(f, x0)
+    b = last_at(f, x1)
+    if shape.kind != SHAPE_POLYGON {
+        // A texel's margin each side, each tested by the shape itself: a
+        // span's ends read a texel's centre on the edge either way the
+        // rounding goes.
+        a = a - 1
+        b = b + 1
+    }
     if a < 0 { a = 0 }
     if b > f.tx - 1 { b = f.tx - 1 }
     lo = f.tx
     hi = 0 - 1
     clear = (f.clear as byte[])[0..f.tx * f.tz]
+    whole = (f.whole as byte[])[0..f.tx * f.tz]
     bit = 1 << layer
     at = j * f.tx + a
     z = centre_z(f, j)
     i = a
     while i <= b {
-        if shape == null || shape_keeps(shape, centre_x(f, i), z) {
+        if shape.kind == SHAPE_POLYGON || shape_keeps(shape, centre_x(f, i), z) {
             clear[at] = (clear[at] as int) | bit
-            mem.set_byte(f.map.pixels, at * 4 + 3, 255)
+            if shape.narrow { whole[at] = (whole[at] as int) | bit }
             if i < lo { lo = i }
             hi = i
         }
         at = at + 1
         i = i + 1
     }
-    if hi < lo { return }
+    return lo, hi
+}
+
+// How far across from a texel's centre its row `s` of points has its point
+// `c`, in texels: each row of them a different way along between two (the
+// row's bits turned round), so no edge, however it lies, meets many at once.
+// The points are the same turned half round, so an edge through the centre
+// leaves half of them, or more, on the centre's side.
+fn point_across(s: int, c: int) -> float {
+    turned = (s % 2) * 4 + ((s / 2) % 2) * 2 + s / 4
+    return (((c as float) + ((turned as float) + 0.5) / (POINTS as float)) / (POINTS as float) - 0.5) * POINTS_OVER
+}
+
+// The points of row `s` between x0 and x1 taken, round every texel of the
+// row being laid: a texel with all eight between by its bit of f.row_open,
+// which turns on there and off after the last such texel, and the ones at
+// the ends point by point in f.row_points. The first and last texel with one
+// (first past last, none).
+fn lay_points(f: *GrassField, s: int, x0: float, x1: float) -> (int, int) {
+    across = f.size_x / (f.tx as float)
+    // Where the span's ends are, in texels from the first one's centre.
+    u0 = (x0 - f.x0) / across - 0.5
+    u1 = (x1 - f.x0) / across - 0.5
+    if u0 < 0.0 - 2.0 { u0 = 0.0 - 2.0 }
+    if u1 > (f.tx as float) + 1.0 { u1 = (f.tx as float) + 1.0 }
+    if u1 < u0 { return f.tx, 0 - 1 }
+    first = point_across(s, 0)
+    last = point_across(s, POINTS - 1)
+    lo = 0 - (floor_of(last - u0) as int)
+    hi = floor_of(u1 - first) as int
+    if lo < 0 { lo = 0 }
+    if hi > f.tx - 1 { hi = f.tx - 1 }
+    if hi < lo { return f.tx, 0 - 1 }
+    whole_lo = 0 - (floor_of(first - u0) as int)
+    whole_hi = floor_of(u1 - last) as int
+    if whole_lo < lo { whole_lo = lo }
+    if whole_hi > hi { whole_hi = hi }
+    open = (f.row_open as int[])[0..f.tx + 1]
+    bit = 1 << s
+    if whole_hi >= whole_lo {
+        open[whole_lo] = open[whole_lo] ^ bit
+        open[whole_hi + 1] = open[whole_hi + 1] ^ bit
+    }
+    points = (f.row_points as byte[])[0..f.tx * POINTS]
+    i = lo
+    while i <= hi {
+        if whole_hi >= whole_lo && i == whole_lo { i = whole_hi + 1 }
+        if i > hi { break }
+        taken = 0
+        c = 0
+        while c < POINTS {
+            u = (i as float) + point_across(s, c)
+            if u >= u0 && u <= u1 { taken = taken | (1 << c) }
+            c = c + 1
+        }
+        if taken != 0 {
+            open[i] = open[i] | ROW_POINTS
+            points[i * POINTS + s] = (points[i * POINTS + s] as int) | taken
+        }
+        i = i + 1
+    }
+    return lo, hi
+}
+
+// The points laid over texels lo..hi of row j kept as layer `layer`'s, the
+// row's own left empty for the next, and the map's bytes there.
+fn row_done(f: *GrassField, lo: int, hi: int, j: int, layer: int) {
+    whole = (f.whole as byte[])[0..f.tx * f.tz]
+    partly = (f.partly as byte[])[0..f.tx * f.tz]
+    pixels = (f.map.pixels as byte[])[0..f.tx * f.tz * 4]
+    open = (f.row_open as int[])[0..f.tx + 1]
+    points = (f.row_points as byte[])[0..f.tx * POINTS]
+    bit = 1 << layer
+    rows = 0
+    i = lo
+    while i <= hi {
+        at = j * f.tx + i
+        rows = rows ^ (open[i] & 255)
+        some = (open[i] & ROW_POINTS) != 0
+        open[i] = 0
+        if rows == 255 {
+            whole[at] = (whole[at] as int) | bit
+        } else if rows != 0 || some {
+            partly[at] = (partly[at] as int) | bit
+            kept = edge_points(f, at, layer, true)
+            s = 0
+            while s < POINTS {
+                taken = points[i * POINTS + s] as int
+                if (rows & (1 << s)) != 0 { taken = 255 }
+                kept[s] = (kept[s] as int) | taken
+                s = s + 1
+            }
+        }
+        if some {
+            s = 0
+            while s < POINTS {
+                points[i * POINTS + s] = 0
+                s = s + 1
+            }
+        }
+        pixels[at * 4 + 3] = taken_at(f, at)
+        i = i + 1
+    }
+    // The last whole texel's turning off is one past it.
+    open[hi + 1] = 0
+}
+
+// The map's clearing byte at texel `at`: the share of the points round it
+// that the layers take between them, 128 at half. A texel whose centre is
+// taken and not half its points is under a sliver of a polygon, or at a sharp
+// corner: whole, or the sliver would clear nothing.
+fn taken_at(f: *GrassField, at: int) -> int {
+    if mem.get_byte(f.whole, at) != 0 { return 255 }
+    n = 0
+    layers = mem.get_byte(f.partly, at)
+    if layers != 0 {
+        // Four rows of eight points in each.
+        near_rows = 0 as long
+        far_rows = 0 as long
+        layer = 0
+        while layer < CLEAR_LAYERS {
+            if (layers & (1 << layer)) != 0 {
+                kept = edge_points(f, at, layer, false)
+                near_rows = near_rows | four_rows(kept, 0)
+                far_rows = far_rows | four_rows(kept, 4)
+            }
+            layer = layer + 1
+        }
+        n = ones(near_rows) + ones(far_rows)
+    }
+    all = POINTS * POINTS
+    if n * 2 < all && mem.get_byte(f.clear, at) != 0 { return 255 }
+    return (n * 255 + all / 2) / all
+}
+
+fn four_rows(kept: byte[], s: int) -> long {
+    return (kept[s] as long) + (kept[s + 1] as long) * (256 as long) + (kept[s + 2] as long) * (65536 as long) + (kept[s + 3] as long) * (16777216 as long)
+}
+
+// How many of `bits` are on.
+fn ones(bits: long) -> int {
+    left = bits
+    n = 0
+    while left != (0 as long) {
+        left = left & (left - (1 as long))
+        n = n + 1
+    }
+    return n
+}
+
+// The points round the texels at the clearings' edges: a table of
+// `room` places, each a key (the texel and the layer, 0 for an empty place)
+// and a byte for each row of points, a bit a point.
+struct EdgePoints {
+    room: int                    // a power of two, a third of it empty at least
+    count: int
+    keys: ptr                    // int[room]
+    points: ptr                  // byte[room * POINTS]
+}
+
+fn edge_table(room: int) -> *EdgePoints {
+    e = heap.new(EdgePoints)
+    e.room = room
+    e.count = 0
+    e.keys = calloc(room, 4)
+    e.points = calloc(room, POINTS)
+    return e
+}
+
+fn edge_table_free(e: *EdgePoints) {
+    if e == null { return }
+    free(e.keys)
+    free(e.points)
+    heap.free(e)
+}
+
+// The place of `key`, or the empty one it would take.
+fn edge_place(e: *EdgePoints, key: int) -> int {
+    keys = (e.keys as int[])[0..e.room]
+    k = (((key as long) * (1640531527 as long)) / (65536 as long) % (e.room as long)) as int
+    while keys[k] != 0 && keys[k] != key {
+        k = k + 1
+        if k == keys.len { k = 0 }
+    }
+    return k
+}
+
+// Layer `layer`'s points round texel `at`, a byte a row; with `made`, a
+// place for them where it has none. Without it the layer has some there
+// (f.partly's bit).
+fn edge_points(f: *GrassField, at: int, layer: int, made: bool) -> byte[] {
+    key = at * CLEAR_LAYERS + layer + 1
+    e = f.edges
+    k = edge_place(e, key)
+    if made && (e.keys as int[])[0..e.room][k] == 0 {
+        if (e.count + 1) * 3 > e.room * 2 {
+            f.edges = edge_table_without(e, e.room * 2, 0 - 1)
+            edge_table_free(e)
+            e = f.edges
+            k = edge_place(e, key)
+        }
+        (e.keys as int[])[0..e.room][k] = key
+        e.count = e.count + 1
+    }
+    return (e.points as byte[])[k * POINTS..k * POINTS + POINTS]
+}
+
+// A table of `room` places with all of `e`'s but layer `layer`'s (-1, all).
+fn edge_table_without(e: *EdgePoints, room: int, layer: int) -> *EdgePoints {
+    into = edge_table(room)
+    keys = (e.keys as int[])[0..e.room]
+    k = 0
+    while k < keys.len {
+        key = keys[k]
+        if key != 0 && (key - 1) % CLEAR_LAYERS != layer {
+            to = edge_place(into, key)
+            (into.keys as int[])[0..into.room][to] = key
+            into.count = into.count + 1
+            s = 0
+            while s < POINTS {
+                mem.set_byte(into.points, to * POINTS + s, mem.get_byte(e.points, k * POINTS + s))
+                s = s + 1
+            }
+        }
+        k = k + 1
+    }
+    return into
+}
+
+// The cells over texels lo..hi of row j marked touched.
+fn touch(f: *GrassField, t: ptr, lo: int, hi: int, j: int) {
     ends = (t as int[])[0..f.cells_z * 2]
     cx0 = cell_x(f, lo) - 1
     cx1 = cell_x(f, hi) + 1
@@ -1165,9 +1441,15 @@ fn lay_row(f: *GrassField, t: ptr, i0: int, i1: int, j: int, layer: int, shape: 
     }
 }
 
-// A capsule's (kind 0: the segment (ax, az)-(bx, bz), `half` out) or a
-// circle's (kind 1: round (ax, az), `half` its radius) test of a texel's
-// centre, as the clears made it before they walked spans.
+// What a clear is laid over. SHAPE_CAPSULE: the segment from (ax, az), (dx,
+// dz) long, `half` out. SHAPE_CIRCLE: round (ax, az), `half` its radius.
+// SHAPE_RECT: from (ax, az) to (dx, dz). SHAPE_POLYGON: `corners`, float
+// [count * 2].
+const SHAPE_CAPSULE = 0
+const SHAPE_CIRCLE = 1
+const SHAPE_RECT = 2
+const SHAPE_POLYGON = 3
+
 struct ClearShape {
     kind: int
     ax: float
@@ -1176,12 +1458,45 @@ struct ClearShape {
     dz: float
     length2: float
     half: float
+    corners: ptr
+    count: int
+    narrow: bool                 // less than a texel across (lay_shape)
 }
 
+// Where the line at `z` is in the shape: pairs of x, each span's two ends,
+// into `ends`, and how many there are.
+fn spans_at(s: *ClearShape, z: float, ends: float[]) -> int {
+    if s.kind == SHAPE_POLYGON { return polygon_spans(s.corners, s.count, z, ends) }
+    lo = 0.0
+    hi = 0.0 - 1.0
+    if s.kind == SHAPE_CAPSULE {
+        lo, hi = capsule_span(s.ax, s.az, s.ax + s.dx, s.az + s.dz, s.half, z)
+    } else if s.kind == SHAPE_RECT {
+        if z >= s.az && z <= s.dz {
+            lo = s.ax
+            hi = s.dx
+        }
+    } else {
+        dz = z - s.az
+        if dz * dz <= s.half * s.half {
+            w = core.sqrt_of(s.half * s.half - dz * dz)
+            lo = s.ax - w
+            hi = s.ax + w
+        }
+    }
+    if lo > hi { return 0 }
+    ends[0] = lo
+    ends[1] = hi
+    return 2
+}
+
+// The shape's own test of a texel's centre, but for a polygon's, which is
+// its spans'.
 fn shape_keeps(s: *ClearShape, x: float, z: float) -> bool {
+    if s.kind == SHAPE_RECT { return x >= s.ax && x <= s.dx && z >= s.az && z <= s.dz }
     px = x - s.ax
     pz = z - s.az
-    if s.kind == 1 { return px * px + pz * pz <= s.half * s.half }
+    if s.kind == SHAPE_CIRCLE { return px * px + pz * pz <= s.half * s.half }
     u = 0.0
     if s.length2 > 0.0 { u = (px * s.dx + pz * s.dz) / s.length2 }
     if u < 0.0 { u = 0.0 }
@@ -1220,14 +1535,14 @@ grass_field_lift(f: *GrassField, layer: int) {
     k = 0
     while k < n {
         mem.set_byte(f.clear, k, (mem.get_byte(f.clear, k)) & keep)
+        mem.set_byte(f.whole, k, (mem.get_byte(f.whole, k)) & keep)
+        mem.set_byte(f.partly, k, (mem.get_byte(f.partly, k)) & keep)
         k = k + 1
     }
+    had = f.edges
+    f.edges = edge_table_without(had, had.room, layer)
+    edge_table_free(had)
     rebuild(f, 0, 0, f.tx - 1, f.tz - 1, false)
-}
-
-fn lay(f: *GrassField, i: int, j: int, layer: int) {
-    at = j * f.tx + i
-    mem.set_byte(f.clear, at, mem.get_byte(f.clear, at) | (1 << layer))
 }
 
 // The texels (i0, j0)-(i1, j1) clamped to the map.
@@ -1298,6 +1613,19 @@ grass_field_set_translucency(f: *GrassField, share: float) {
     k = 0
     while k < LODS {
         core.model_set_diffuse_transmission(grass_field_model(f, k), share, 1.0, 1.0, 1.0)
+        k = k + 1
+    }
+}
+
+// How a field takes the rain (engine.set_wetness, the weather's): `porosity` as
+// the ground's it grows on, PORES by default, which darkens the blades as it
+// does the ground. Less leaves the rest as water on the blades' upper sides,
+// `water` rough (LEAF_WATER), which the sky and the lights shine in.
+grass_field_set_porosity(f: *GrassField, porosity: float, water: float = LEAF_WATER) {
+    k = 0
+    while k < LODS {
+        core.model_set_porosity(grass_field_model(f, k), porosity)
+        core.model_set_wet_roughness(grass_field_model(f, k), water)
         k = k + 1
     }
 }

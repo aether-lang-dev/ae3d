@@ -1,0 +1,305 @@
+// ae3d.ranges -- a length given out in ranges and taken back: which bytes
+// of a block of memory are whose. It knows nothing of the memory itself, so
+// it is tested without a device (tests/test_device_memory) and
+// ae3d.vkmemory lays the device's blocks out by it (#2198).
+//
+//   s = ranges.space_new(size)
+//   r = ranges.take(s, 1000, 256)      // *Range, or null: no room for it
+//   r.at                               // where it begins, a multiple of 256
+//   ranges.give(s, r)                  // and it is gone, r with it
+//   ranges.space_free(s)
+//
+// The free ranges are kept in lists by their size, a list for each eighth of
+// a power of two (Masmano et al., "TLSF: a New Dynamic Memory Allocator for
+// Real-Time Systems", 2004): the smallest that will do is found without a
+// walk of the block, and a range given back is one with the free ones beside
+// it at once, so no two free ranges ever touch. What a multiple asked for
+// leaves unused in front of a range is a free range too.
+//
+// One thread's at a time: who shares a space locks it.
+
+exports (Range, Space, space_new, space_free, take, give, empty, sound, UNIT)
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+// Every range begins and ends on a multiple of this.
+const UNIT = 16
+
+// A size's list: `power` for its highest bit, `part` for the three under it.
+const PARTS = 8
+const POWERS = 48
+const LISTS = 384                  // POWERS * PARTS
+
+// How many of a list are looked at whose ranges may be too short: past these
+// the next list up is.
+const LOOKS = 16
+
+struct Range {
+    at: long                       // where it begins
+    size: long                     // and how long it is, in whole UNITs
+    used: bool
+    before: ptr                    // *Range, the one that ends where this begins
+    after: ptr                     // and the one that begins where this ends
+    list_before: ptr               // *Range, its neighbours in its size's list while free
+    list_after: ptr
+}
+
+struct Space {
+    size: long
+    used: long                     // the sum of the ranges given out
+    count: int                     // and how many they are
+    first: ptr                     // *Range at 0
+    lists: ptr                     // *Range[LISTS], the first of each size's free ones
+    filled: ptr                    // int[POWERS], a bit for each of a power's lists that has one
+}
+
+// The highest bit of `size`, from 4 (UNIT) up.
+fn power_of(size: long) -> int {
+    n = 0
+    left = size
+    if left >= (65536 as long) * (65536 as long) {
+        left = left / ((65536 as long) * (65536 as long))
+        n = 32
+    }
+    if left >= (65536 as long) {
+        left = left / (65536 as long)
+        n = n + 16
+    }
+    small = left as int
+    if small >= 256 {
+        small = small / 256
+        n = n + 8
+    }
+    if small >= 16 {
+        small = small / 16
+        n = n + 4
+    }
+    if small >= 4 {
+        small = small / 4
+        n = n + 2
+    }
+    if small >= 2 { n = n + 1 }
+    return n
+}
+
+fn list_of(size: long) -> int {
+    power = power_of(size)
+    part = ((size >> (power - 3)) as int) & (PARTS - 1)
+    return power * PARTS + part
+}
+
+fn linked(s: *Space, r: *Range) {
+    k = list_of(r.size)
+    lists = (s.lists as ptr[])[0..LISTS]
+    head = lists[k]
+    r.list_before = null
+    r.list_after = head
+    if head != null { (head as *Range).list_before = r as ptr }
+    lists[k] = r as ptr
+    filled = (s.filled as int[])[0..POWERS]
+    filled[k / PARTS] = filled[k / PARTS] | (1 << (k % PARTS))
+}
+
+fn unlinked(s: *Space, r: *Range) {
+    k = list_of(r.size)
+    lists = (s.lists as ptr[])[0..LISTS]
+    if r.list_after != null { (r.list_after as *Range).list_before = r.list_before }
+    if r.list_before != null {
+        (r.list_before as *Range).list_after = r.list_after
+    } else {
+        lists[k] = r.list_after
+        if r.list_after == null {
+            filled = (s.filled as int[])[0..POWERS]
+            filled[k / PARTS] = filled[k / PARTS] & (255 - (1 << (k % PARTS)))
+        }
+    }
+    r.list_before = null
+    r.list_after = null
+}
+
+// The first list from `from` up with a range in it, or -1.
+fn next_filled(s: *Space, from: int) -> int {
+    filled = (s.filled as int[])[0..POWERS]
+    power = from / PARTS
+    part = from % PARTS
+    while power < POWERS {
+        bits = filled[power] >> part
+        while bits != 0 {
+            if (bits & 1) != 0 { return power * PARTS + part }
+            bits = bits >> 1
+            part = part + 1
+        }
+        power = power + 1
+        part = 0
+    }
+    return 0 - 1
+}
+
+// A space of `size` bytes, rounded down to whole UNITs, all of it free; null
+// for less than one.
+space_new(size: long) -> *Space {
+    whole = size / (UNIT as long) * (UNIT as long)
+    if whole <= 0 { return null }
+    s = calloc(1, sizeof(Space)) as *Space
+    s.size = whole
+    s.lists = calloc(LISTS, 8)
+    s.filled = calloc(POWERS, 4)
+    r = calloc(1, sizeof(Range)) as *Range
+    r.size = whole
+    s.first = r as ptr
+    linked(s, r)
+    return s
+}
+
+// The space gone, and every range of it, given back or not.
+space_free(s: *Space) {
+    if s == null { return }
+    r = s.first
+    while r != null {
+        after = (r as *Range).after
+        free(r)
+        r = after
+    }
+    free(s.lists)
+    free(s.filled)
+    free(s as ptr)
+}
+
+empty(s: *Space) -> bool { return s.count == 0 }
+
+fn up(at: long, multiple: long) -> long { return (at + multiple - 1) / multiple * multiple }
+
+// `size` bytes of it that begin on a multiple of `multiple`, or null: there
+// is no room for them. The smallest free range that will do is cut; what is
+// left of it in front and behind stays free.
+take(s: *Space, size: long, multiple: long) -> *Range {
+    if s == null || size <= 0 { return null }
+    step = multiple
+    if step < (UNIT as long) { step = UNIT as long }
+    need = up(size, UNIT as long)
+    if need > s.size - s.used { return null }
+    found = null as ptr
+    k = next_filled(s, list_of(need))
+    // Any range as long as this holds it wherever it begins.
+    sure = need + step - (UNIT as long)
+    while k >= 0 && found == null {
+        r = (s.lists as ptr[])[0..LISTS][k]
+        looks = 0
+        while r != null && found == null && looks < LOOKS {
+            it = r as *Range
+            if it.size >= sure || up(it.at, step) + need <= it.at + it.size { found = r }
+            looks = looks + 1
+            r = it.list_after
+        }
+        if found == null { k = next_filled(s, k + 1) }
+    }
+    if found == null { return null }
+    return cut(s, found as *Range, need, step)
+}
+
+// `need` bytes of the free range `found`, from its first multiple of `step`.
+fn cut(s: *Space, found: *Range, need: long, step: long) -> *Range {
+    unlinked(s, found)
+    begin = up(found.at, step)
+    if begin > found.at {
+        front = calloc(1, sizeof(Range)) as *Range
+        front.at = found.at
+        front.size = begin - found.at
+        front.before = found.before
+        front.after = found as ptr
+        if found.before != null { (found.before as *Range).after = front as ptr } else { s.first = front as ptr }
+        found.before = front as ptr
+        found.size = found.size - front.size
+        found.at = begin
+        linked(s, front)
+    }
+    if found.size > need {
+        rest = calloc(1, sizeof(Range)) as *Range
+        rest.at = found.at + need
+        rest.size = found.size - need
+        rest.before = found as ptr
+        rest.after = found.after
+        if found.after != null { (found.after as *Range).before = rest as ptr }
+        found.after = rest as ptr
+        found.size = need
+        linked(s, rest)
+    }
+    found.used = true
+    s.used = s.used + need
+    s.count = s.count + 1
+    return found
+}
+
+// `r`, which take gave, free again and one with the free ranges beside it.
+// The caller's pointer is gone. Nothing for null or for one that is free.
+give(s: *Space, r: *Range) {
+    if s == null || r == null || !r.used { return }
+    r.used = false
+    s.used = s.used - r.size
+    s.count = s.count - 1
+    kept = r
+    if r.before != null && !(r.before as *Range).used {
+        kept = r.before as *Range
+        unlinked(s, kept)
+        joined(kept, r)
+    }
+    if kept.after != null && !(kept.after as *Range).used {
+        next = kept.after as *Range
+        unlinked(s, next)
+        joined(kept, next)
+    }
+    linked(s, kept)
+}
+
+// `next`, the range after `r`, made part of it.
+fn joined(r: *Range, next: *Range) {
+    r.size = r.size + next.size
+    r.after = next.after
+    if next.after != null { (next.after as *Range).before = r as ptr }
+    free(next as ptr)
+}
+
+// Whether the space still adds up, a test's: its ranges follow one another
+// from 0 to its end with no gap, no two free ones touch, the used ones are
+// the sum it says, and each free one is in its size's list, once.
+sound(s: *Space) -> bool {
+    at = 0 as long
+    used = 0 as long
+    count = 0
+    unused = 0
+    before = null as ptr
+    was_free = false
+    r = s.first
+    while r != null {
+        it = r as *Range
+        if it.at != at || it.size <= 0 || it.size % (UNIT as long) != 0 || it.before != before { return false }
+        if it.used {
+            used = used + it.size
+            count = count + 1
+        } else {
+            if was_free { return false }
+            unused = unused + 1
+        }
+        was_free = !it.used
+        at = at + it.size
+        before = r
+        r = it.after
+    }
+    if at != s.size || used != s.used || count != s.count { return false }
+    listed = 0
+    k = 0
+    while k < LISTS {
+        r = (s.lists as ptr[])[0..LISTS][k]
+        has = ((s.filled as int[])[0..POWERS][k / PARTS] & (1 << (k % PARTS))) != 0
+        if has != (r != null) { return false }
+        while r != null {
+            entry = r as *Range
+            if entry.used || list_of(entry.size) != k || listed > unused { return false }
+            listed = listed + 1
+            r = entry.list_after
+        }
+        k = k + 1
+    }
+    return listed == unused
+}

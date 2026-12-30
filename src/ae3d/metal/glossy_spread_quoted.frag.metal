@@ -68,10 +68,11 @@ static float ae3d_shaders_glossy_share_of(texture2d<float> ends, sampler ae_smp_
         if (abs(found.read(uint2(int2(at)), 0).w - z) > loose) {
             continue;
         }
-        sum = sum + away / (away + max(ends.read(uint2(int2(at)), 0).x, 0.0));
-        n = n + 1.0;
+        float one = away / (away + max(ends.read(uint2(int2(at)), 0).x, 0.0));
+        sum = sum + one * one;
+        n = n + one;
     }
-    return sum / max(n, 1.0);
+    return sum / max(n, 0.0001);
 }
 
 static float ae3d_shaders_glossy_lobe_tangent(float rough) {

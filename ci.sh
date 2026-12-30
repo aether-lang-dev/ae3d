@@ -235,9 +235,9 @@ GPU_SUITES="test_gpu_fxaa test_scene2d test_pageshapes test_frame_limits test_fr
     test_ray_occlusion test_ray_occlusion_moving test_ray_shadows test_ray_reflections test_mirror_pictures test_readback_buffers test_start
     test_render test_render_scale test_scene_hold test_scene_look test_shading_isolation
     test_shading_knobs test_shadow_batches test_shadow_cascades test_sky_light
-    test_shadows test_skinned_render test_specular_occlusion test_diffuse_transmission test_porosity test_probes_still test_ssr test_taa test_texture_swap
-    test_trace test_velocity test_vk_fence_wait test_vk_mesh test_written_mesh test_vk_msl test_weather test_shelter_drawn test_splashes
-    test_emissive test_alpha_mask test_wind test_grass test_cloud_shadows test_hidden_size test_hud_hold test_agent_console test_agent_script test_agent_until test_agent_world test_instance_cull test_instance_lod test_far_impostor test_hlod test_stream_drive test_texture_release test_vk_prepass test_contact_history test_vk_rings test_vk_stages test_instance_still test_pose_bank_sets test_posed_levels test_host_framebuffer test_glpass test_vkpass test_neural_drawn test_mtlpass test_vk_host_target test_vk_native_window test_pipeline_cache test_start_uploads test_impostor_copse test_pushers"
+    test_shadows test_skinned_render test_specular_occlusion test_diffuse_transmission test_porosity test_wet_roughness test_probes_still test_ssr test_taa test_texture_swap
+    test_trace test_velocity test_vk_fence_wait test_vk_mesh test_written_mesh test_device_memory test_vk_msl test_weather test_shelter_drawn test_splashes test_smoke_drawn test_pool_waves test_small_clouds
+    test_emissive test_alpha_mask test_wind test_grass test_grass_wet test_cloud_shadows test_hidden_size test_hud_hold test_agent_console test_agent_script test_agent_until test_agent_world test_instance_cull test_instance_lod test_far_impostor test_hlod test_stream_drive test_texture_release test_vk_prepass test_contact_history test_vk_rings test_vk_stages test_instance_still test_pose_bank_sets test_posed_levels test_host_framebuffer test_glpass test_vkpass test_neural_drawn test_mtlpass test_vk_host_target test_vk_native_window test_pipeline_cache test_start_uploads test_impostor_copse test_pushers"
 suite_sources() {   # the suites this tier, and this shard of it, builds and runs
     local turn=0 suite name mine checksum byte i platform gpu once
     # Normalise whitespace once per partition. Spawning three subshells
@@ -333,6 +333,17 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                                 test_gpu_ssao) if [ "$SHARD_COUNT" = 4 ]; then mine=0; fi ;;
                                 test_gpu_sky|test_crumple) mine=1 ;;
                             esac
+                            # The hash gave macos-2 2,368 s of leak runs in
+                            # 67cab766c's run against 1,593 and 1,307 on the
+                            # other two Intel legs, and it took 32 min to
+                            # their 25 and 19. With these moved, about 1,830,
+                            # 1,660 and 1,780.
+                            if [ "$SHARD_COUNT" = 4 ]; then
+                                case "$name" in
+                                    test_velocity_cut|test_gpu_upscale_time|test_warp) mine=3 ;;
+                                    test_walk_round_car) mine=2 ;;
+                                esac
+                            fi
                             if [ "$SHARD_COUNT" = 4 ] && [ "$mine" = 4 ]; then
                                 # Keep deaths apart from balance. macos-3 is
                                 # now Intel. In run 52106996063 stream took
@@ -919,6 +930,11 @@ elif PATH="$shaders_path" ./build/generate_shaders --check >/tmp/ae3d_shaders.lo
 else
     fail "generated Vulkan shaders are out of date; run build/generate_shaders"
     sed "s/^/        /" /tmp/ae3d_shaders.log | head -12
+    # The right files, for whoever cannot make them (scripts/fresh_shaders.sh):
+    # CI keeps this directory with the job.
+    if [ -n "${AE3D_PARITY_DUMP_FAILED:-}" ]; then
+        PATH="$shaders_path" ./scripts/fresh_shaders.sh "$AE3D_PARITY_DUMP_FAILED" 2>&1 | sed "s/^/        /"
+    fi
 fi
 
 # The same trees' MSL (src/ae3d/metal), which the generator checks is

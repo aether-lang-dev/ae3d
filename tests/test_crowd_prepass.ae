@@ -1,0 +1,403 @@
+// A crowd posed from a pose bank in the opaque depth prepass (#2193). It was
+// left out, and each of its pixels lit once for every figure standing behind
+// it: half of what a crowd's levels cost.
+//
+// The same crowd with it in the prepass and out of it, seen near and far, each
+// person turned another way and at a phase of their own, some past the walk's
+// end and before its beginning:
+//   - the picture is the same to the byte, in the shadow maps too, and with
+//     holes cut by its picture's alpha;
+//   - so is the picture the temporal pass and the motion blur make as the
+//     crowd walks and the camera passes, which read how far each pixel moved;
+//   - the prepass takes every draw of it, and none while it is told not to;
+//   - a crowd the device sorts into its tiers (ae3d.vkcrowd) is too, drawn
+//     whole and as its near tier's cluster cut;
+//   - occlusion, by the screen and by ray, is on the crowd what it is on the
+//     same figures standing as plain instances.
+//
+// AE3D_PROBE_PNG, a folder, takes the pictures. Headless; SKIP without Vulkan
+// or without a prepass that takes crowds.
+
+import std.math
+import std.mem
+import std.os
+import ae3d.core
+import ae3d.crowd
+import ae3d.ecs
+import ae3d.gltf
+import ae3d.loader
+import ae3d.picture
+import ae3d.platform
+import ae3d.png
+import ae3d.posing
+import ae3d.rendering
+import ae3d.vkframe
+import ae3d.vulkan
+
+extern exit(code: int)
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+const WIDTH = 480
+const HEIGHT = 270
+const POSES = 24
+const FIGURE = "tests/fixtures/people/ual1_rigify.glb"
+const HOLES = "crowd_prepass#holes"
+
+var g_checks = 0
+var g_failures = 0
+
+check(name: string, ok: bool) {
+    g_checks = g_checks + 1
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        g_failures = g_failures + 1
+        println("  FAIL ${name}")
+    }
+}
+
+// `count` people, five to a row, the rows 1.2 m apart: most stand before
+// somebody.
+crowd(scene: *GltfScene, bank: @keep ptr, count: int) -> *Model {
+    m = core.model_clone(gltf.primitive(scene, 0))
+    core.model_matte(m, 0.7, 0.6, 0.5)
+    core.model_update_matrix(m)
+    _i = core.model_enable_instancing(m, count)
+    if bank != null {
+        core.model_set_pose_bank(m, bank, POSES)
+        _p = core.model_enable_instance_phases(m)
+    }
+    stand(m, count, 0.0, false)
+    core.model_recalculate_bounds(m)
+    return m
+}
+
+// The crowd `seconds` into its walk; `together`, all in the bank's first pose.
+stand(m: *Model, count: int, seconds: float, together: bool) {
+    for i in 0..count {
+        core.model_set_instance_transform(m, i, core.vec3(((i % 5) as float - 2.0) * 0.9 + ((i / 5) % 3) as float * 0.25, 0.0, seconds * 1.4 - ((i / 5) as float) * 1.2),
+                                          core.vec3(1.0, 1.0, 1.0), core.quat_rotate(i as float * 0.7, core.vec3(0.0, 1.0, 0.0)))
+        if m.pose_bank != null {
+            at = 0.0
+            if !together { at = i as float * 0.137 - 0.6 + seconds }
+            core.model_set_instance_phase(m, i, at)
+        }
+    }
+}
+
+kept(backend: *Backend, name: string) -> ptr {
+    copy = calloc(WIDTH * HEIGHT, 4)
+    mem.copy_at(copy, 0 as long, core.backend_frame_pixels(backend), 0 as long, (WIDTH * HEIGHT * 4) as long)
+    folder = core.text(os.getenv("AE3D_PROBE_PNG"))
+    if folder != "" { _w = png.write("${folder}/crowd_prepass_${name}.png", copy, WIDTH, HEIGHT) }
+    return copy
+}
+
+// How many of a picture's bytes are not another's, and the farthest.
+apart(a: ptr, b: ptr) -> (int, int) {
+    differ = 0
+    most = 0
+    for i in 0..WIDTH * HEIGHT * 4 {
+        d = mem.get_byte(a, i) - mem.get_byte(b, i)
+        if d < 0 { d = 0 - d }
+        if d > 0 { differ = differ + 1 }
+        if d > most { most = d }
+    }
+    return differ, most
+}
+
+// The picture of the crowd standing, after a few frames; the draws of the
+// depth prepass in it.
+standing(backend: *Backend, r: *VKRenderer, cam: *Camera, light: *Light, taken: bool, name: string) -> (ptr, int) {
+    vkframe.set_crowd_prepass(taken)
+    for _k in 0..3 { core.backend_render(backend, cam, light) }
+    vkframe.set_crowd_prepass(true)
+    return kept(backend, name), r.depth_counts.draws
+}
+
+// The picture after `frames` steps of its walk, sixty a second, the camera
+// going 3 m a second past it, the history begun with the first.
+walking(backend: *Backend, r: *VKRenderer, cam: *Camera, light: *Light, m: *Model, count: int, frames: int, taken: bool, name: string) -> ptr {
+    vkframe.set_crowd_prepass(taken)
+    from = cam.position
+    core.camera_set_position(cam, core.v3_add(from, core.vec3(0.0 - 0.05 * (frames as float), 0.0, 0.0)))
+    vulkan.renderer_camera_cut(r)
+    for k in 0..frames {
+        stand(m, count, k as float / 60.0, false)
+        platform.set_scene_clock(100.0 + k as float / 60.0)
+        core.camera_set_position(cam, core.v3_add(cam.position, core.vec3(0.05, 0.0, 0.0)))
+        core.backend_render(backend, cam, light)
+    }
+    core.camera_set_position(cam, from)
+    stand(m, count, 0.0, false)
+    vkframe.set_crowd_prepass(true)
+    return kept(backend, name)
+}
+
+same(name: string, a: ptr, b: ptr) {
+    differ, most = apart(a, b)
+    check("${name} (${differ} bytes of ${WIDTH * HEIGHT * 4} differ, ${most} at most)", differ == 0)
+}
+
+// In the prepass and out of it: the pictures, and what the prepass drew.
+both(backend: *Backend, r: *VKRenderer, cam: *Camera, light: *Light, name: string) {
+    in_it, with = standing(backend, r, cam, light, true, "in")
+    out, without = standing(backend, r, cam, light, false, "out")
+    same("${name}: the picture it has out of the prepass", in_it, out)
+    check("${name}: and it is in it (${with} draws, ${without} without it)", with > without)
+    free(in_it)
+    free(out)
+}
+
+// The mean of the pictures' brightness over `frames` frames after as many to
+// settle, where `mask` differs from `empty`: on the figures.
+light_on(backend: *Backend, cam: *Camera, light: *Light, frames: int, mask: ptr, empty: ptr) -> float {
+    for _k in 0..frames { core.backend_render(backend, cam, light) }
+    sum = 0
+    n = 0
+    for _k in 0..frames {
+        core.backend_render(backend, cam, light)
+        pixels = core.backend_frame_pixels(backend)
+        for i in 0..WIDTH * HEIGHT {
+            if mem.get_byte(mask, i * 4 + 1) != mem.get_byte(empty, i * 4 + 1) {
+                sum = sum + mem.get_byte(pixels, i * 4) + mem.get_byte(pixels, i * 4 + 1) + mem.get_byte(pixels, i * 4 + 2)
+                n = n + 1
+            }
+        }
+    }
+    if n == 0 { return 0.0 }
+    return sum as float / (n as float * 3.0)
+}
+
+const SORTED = 24
+
+// A crowd of the device's: a ball of 16,384 triangles on one bone, the rows
+// close behind one another.
+sorted(backend: *Backend, r: *VKRenderer, cam: *Camera, light: *Light) {
+    dc = crowd.device_crowd_new(SORTED)
+    if dc == null {
+        println("    SKIP the device takes no crowd of its own")
+        return
+    }
+    bank = posing.posebank_create(4, 1)
+    ball = loader.sphere(0.5, 128, 64)
+    for i in 0..core.mesh_vertex_count(ball.mesh) { core.mesh_set_skin(ball.mesh, i, 0, 0, 0, 0, 1.0, 0.0, 0.0, 0.0) }
+    core.model_matte(ball, 0.7, 0.8, 0.6)
+    core.model_enable_instancing(ball, 1)
+    core.model_set_pose_bank(ball, bank, 4)
+    core.model_enable_instance_phases(ball)
+    core.model_enable_instance_colors(ball)
+    rendering.apply(ball, rendering.default_config())
+    crowd.device_crowd_bind(dc, ball, 0)
+    core.backend_add_model(backend, ball)
+    pos = ecs.column_new(SORTED, 3)
+    yaw = ecs.column_new(SORTED, 1)
+    phase = ecs.column_new(SORTED, 1)
+    col = ecs.column_new(SORTED, 3)
+    for i in 0..SORTED {
+        ecs.column_set3(pos, i, core.vec3(((i % 4) as float - 1.5) * 0.7 + ((i / 4) % 2) as float * 0.3, 1.0, 0.0 - ((i / 4) as float) * 0.8))
+        ecs.column_set(yaw, i, 0, i as float * 0.7)
+        ecs.column_set(phase, i, 0, 0.0)
+        ecs.column_set3(col, i, core.vec3(0.4 + ((i * 13) % 7) as float * 0.1, 0.8, 1.0 - ((i * 29) % 7) as float * 0.1))
+    }
+    crowd.device_crowd_update(dc, ecs.column_data(pos), ecs.column_data(yaw), ecs.column_data(phase),
+                              ecs.column_data(col), 0, SORTED, 0.0, 4.0, 1000.0, 0.0, 0.0)
+    vulkan.renderer_set_clusters(r, core.CLUSTERS_OFF)
+    for _k in 0..4 { core.backend_render(backend, cam, light) }
+    both(backend, r, cam, light, "the device's crowd, drawn whole")
+    vulkan.renderer_set_clusters(r, core.CLUSTERS_ON)
+    if vulkan.renderer_clusters(r) && vkframe.crowd_pull_pipeline(0) != null {
+        for _k in 0..8 { core.backend_render(backend, cam, light) }
+        both(backend, r, cam, light, "and as its cluster cut")
+    } else { println("    SKIP the device draws no crowd's cluster cut") }
+    core.backend_remove_model(backend, ball)
+    crowd.device_crowd_free(dc)
+    core.model_free(ball)
+    posing.posebank_destroy(bank)
+    ecs.column_free(pos)
+    ecs.column_free(yaw)
+    ecs.column_free(phase)
+    ecs.column_free(col)
+}
+
+near_to(a: float, b: float, within: float) -> bool { return a - b < within && b - a < within }
+
+drawn(backend: *Backend, r: *VKRenderer, scene: *GltfScene, bank: @keep ptr) {
+    count = 40
+    steps = 16
+    settle = 8
+    if vulkan.software() {
+        count = 10
+        settle = 2
+    }
+    core.backend_set_clear_color(backend, 0.5, 0.6, 0.7)
+    core.backend_set_shadows(backend, true)
+    core.set_frustum_culling(true)
+    vulkan.renderer_set_gi(r, core.GI_SKY)
+    vulkan.renderer_set_ssao(r, false, 1.0, 1.0)
+    ground = loader.quad(200.0, 200.0)
+    core.model_matte(ground, 0.6, 0.6, 0.6)
+    core.model_update_matrix(ground)
+    core.model_recalculate_bounds(ground)
+    core.backend_add_model(backend, ground)
+    cam = core.camera_new(WIDTH, HEIGHT)
+    light = core.light_sun(core.vec3(0.5, 0.7, 0.4))
+    near = core.vec3(0.6, 1.6, 2.2)
+    core.camera_set_position(cam, near)
+    core.camera_look_at(cam, core.vec3(0.0, 1.0, 0.0 - 4.0))
+    for _k in 0..3 { core.backend_render(backend, cam, light) }
+    empty = kept(backend, "empty")
+
+    m = crowd(scene, bank, count)
+    core.backend_add_model(backend, m)
+    both(backend, r, cam, light, "near")
+    core.camera_set_position(cam, core.vec3(4.0, 5.0, 26.0))
+    core.camera_look_at(cam, core.vec3(0.0, 1.0, 0.0 - 4.0))
+    both(backend, r, cam, light, "from 30 m")
+    core.camera_set_position(cam, near)
+    core.camera_look_at(cam, core.vec3(0.0, 1.0, 0.0 - 4.0))
+
+    // Holes in every material's surface: a quarter of its texels.
+    texels = calloc(16 * 16, 4)
+    for i in 0..256 {
+        alpha = 1.0
+        if (i % 16) / 4 % 2 == 0 && i / 64 % 2 == 0 { alpha = 0.0 }
+        png.rgba_set(texels, i, 0.8, 0.7, 0.5, alpha)
+    }
+    _p = picture.register_rgba(HOLES, texels, 16, 16)
+    free(texels)
+    whole, _d = standing(backend, r, cam, light, true, "whole")
+    m.visible = false
+    holed = crowd(scene, bank, count)
+    core.model_set_texture(holed, HOLES)
+    core.model_set_cutout(holed, 0.5)
+    core.backend_add_model(backend, holed)
+    both(backend, r, cam, light, "with holes cut in it")
+    cut, _e = standing(backend, r, cam, light, true, "cut")
+    gone, _g = apart(whole, cut)
+    check("which has holes (${gone} bytes are not the whole one's)", gone > 5000)
+    core.backend_remove_model(backend, holed)
+    core.model_free(holed)
+    free(cut)
+    m.visible = true
+
+    m.visible = false
+    sorted(backend, r, cam, light)
+    m.visible = true
+
+    // What moved, by the passes that read it.
+    core.model_set_crowd_walk(m, 1.0)
+    vulkan.renderer_set_taa(r, true)
+    a = walking(backend, r, cam, light, m, count, steps, true, "taa_in")
+    b = walking(backend, r, cam, light, m, count, steps, false, "taa_out")
+    c = walking(backend, r, cam, light, m, count, steps, false, "taa_out_again")
+    same("walking, the camera passing: twice the same way is one picture", b, c)
+    free(c)
+    same("walking, the camera passing: the temporal pass's picture", a, b)
+    free(a)
+    free(b)
+    vulkan.renderer_set_taa(r, false)
+    vulkan.renderer_set_motion_blur(r, true, 1.0, 40.0, 8)
+    a = walking(backend, r, cam, light, m, count, 4, true, "blur_in")
+    b = walking(backend, r, cam, light, m, count, 4, false, "blur_out")
+    same("and the motion blur's", a, b)
+    free(a)
+    free(b)
+    vulkan.renderer_set_motion_blur(r, false, 1.0, 40.0, 8)
+
+    // Occlusion takes from the sky's light alone. The same figures as plain
+    // instances, their mesh in the bank's first pose.
+    sky = vulkan.skybox_create(r, core.SKY_PROCEDURAL)
+    core.backend_set_skybox(backend, sky as ptr)
+    light.intensity = 0.0
+    m.visible = false
+    for _k in 0..3 { core.backend_render(backend, cam, light) }
+    free(empty)
+    empty = kept(backend, "sky_empty")
+    m.visible = true
+    stand(m, count, 0.0, true)
+    bare = crowd(scene, null, count)
+    core.model_set_mesh(bare, core.mesh_in_pose(m.mesh, bank, 0))
+    core.model_recalculate_bounds(bare)
+    core.backend_add_model(backend, bare)
+    way = 0
+    while way < 2 {
+        how = "by the screen"
+        if way == 1 {
+            how = "by ray"
+            if !vulkan.renderer_ray_query(r) {
+                println("    SKIP occlusion by ray: the device does not trace rays")
+                break
+            }
+            vulkan.renderer_set_ray_shadows(r, true)
+            // The posed figures are in the traced scene when asked for alone.
+            if !crowd.pose_bank_rays(m) {
+                println("    SKIP occlusion by ray: the device traces no posed crowd")
+                break
+            }
+        }
+        vulkan.renderer_set_ray_occlusion(r, way == 1)
+        m.visible = true
+        bare.visible = false
+        vulkan.renderer_set_ssao(r, false, 1.0, 1.0)
+        mask, _m = standing(backend, r, cam, light, true, "open_${way}")
+        open = light_on(backend, cam, light, 2, mask, empty)
+        vulkan.renderer_set_ssao(r, true, 1.0, 1.0)
+        posed = light_on(backend, cam, light, settle, mask, empty)
+        free(kept(backend, "occluded_${way}"))
+        m.visible = false
+        bare.visible = true
+        plain = light_on(backend, cam, light, settle, mask, empty)
+        free(kept(backend, "occluded_plain_${way}"))
+        free(mask)
+        check("occlusion ${how} darkens the crowd (${posed} of 255, ${open} without)", posed < open - 1.0)
+        check("as it does plain instances of it (${plain})", near_to(posed, plain, 0.5))
+        way = way + 1
+    }
+    core.backend_remove_model(backend, bare)
+    core.model_free(bare)
+    core.backend_remove_model(backend, m)
+    core.model_free(m)
+    core.backend_remove_model(backend, ground)
+    core.model_free(ground)
+    picture.unregister(HOLES)
+    free(empty)
+    free(whole)
+    core.light_free(light)
+    core.camera_free(cam)
+}
+
+main() {
+    println("crowd_prepass: a crowd posed from its bank in the depth prepass")
+    if !vulkan.available() {
+        println("crowd_prepass: SKIP no Vulkan driver (${vulkan.last_error()})")
+        return
+    }
+    scene = gltf.load(FIGURE)
+    bank = gltf.bake_bank(scene, "Walk_Loop", POSES)
+    check("the walk bakes into a bank", bank != null)
+    r = vulkan.renderer_new()
+    backend = vulkan.backend(r)
+    if core.backend_init(&backend, null, WIDTH, HEIGHT) {
+        vulkan.renderer_set_prepass(r, true)
+        core.backend_set_clear_color(&backend, 0.0, 0.0, 0.0)
+        if vulkan.renderer_prepass(r) && vkframe.crowd_prepass() {
+            drawn(&backend, r, scene, bank)
+        } else {
+            println("crowd_prepass: SKIP this device's prepass takes no crowd")
+        }
+        core.backend_cleanup(&backend)
+    } else {
+        println("crowd_prepass: SKIP Vulkan would not start (${vulkan.last_error()})")
+    }
+    vulkan.renderer_free(r)
+    posing.posebank_destroy(bank)
+    gltf.scene_free(scene)
+    if g_failures == 0 {
+        println("crowd_prepass: all checks passed (${g_checks})")
+    } else {
+        println("crowd_prepass: ${g_failures} of ${g_checks} checks FAILED")
+        exit(1)
+    }
+}
