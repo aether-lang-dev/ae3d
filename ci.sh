@@ -384,6 +384,15 @@ validation_targets() {
         echo "$name"
     done
 }
+# A throwaway (#2215): the suites a body's colliders reach, on Windows, the bench, and the ways before, which must fail.
+case "$(uname -s) $TIER:$SHARD" in
+    MINGW*" platform:0/1"|MSYS*" platform:0/1") ;;
+    *) echo "nothing to do on this runner"; exit 0 ;;
+esac
+suite_sources() { for t in test_parts_keep test_breakoff test_interpolation test_physics test_physics_lifetime test_contacts test_contact_history test_crumple test_damage test_car test_car_crash test_car_tear test_car_strike test_car_jobs test_vehicle test_vehicle_damage test_net test_net_rewind test_net_snapshot test_net_spawn test_net_horde test_net_authority test_persist test_persist_bodies test_softbody test_fabric test_tile_breakup; do echo "tests/$t.ae"; done; }
+validation_targets() { :; }
+benchmark_sources() { :; }
+
 
 if [ "${1:-}" = --list-validation ]; then
     if in_tier suites; then validation_targets "$(suite_sources)"; fi
@@ -1396,6 +1405,55 @@ if [ -s "$BUILD_DIR/runs" ]; then
 fi
 
 fi
+
+step "what each says (#2215)"
+for t in test_parts_keep test_breakoff test_interpolation; do echo "== $t"; ./build/$t; echo "== $t exit $?"; done
+step "the bench"
+if ./build.sh benchmarks/bench_parts.ae bench_parts >build/bench_parts.log 2>&1; then
+    for n in 1 2 3; do AE3D_BENCH_BLOCKS=9 ./build/bench_parts; done
+    pass "bench_parts"
+else
+    tail -n 30 build/bench_parts.log
+    fail "bench_parts (build)"
+fi
+step "the ways before"
+P=src/ae3d/physics/module.ae; B=src/ae3d/breakoff/module.ae; C=src/ae3d/core/module.ae
+cp $P build/p.keep; cp $B build/b.keep; cp $C build/c.keep
+seeded() { # NAME SUITE FILE SED...
+    local name="$1" suite="$2" file="$3"; shift 3
+    sed -i "$@" "$file"
+    if [ "$(cat $P $B $C | cksum)" = "$(cat build/p.keep build/b.keep build/c.keep | cksum)" ]; then fail "$name (changed nothing)"; return; fi
+    if ./build.sh "tests/$suite.ae" "s_$name" >"build/$name.log" 2>&1; then
+        ./build/s_$name >"build/$name.out" 2>&1; code=$?
+        echo "== $name: exit $code"
+        grep -E "FAIL|lets go in" "build/$name.out"
+        if [ "$code" != 0 ]; then pass "$name fails, as it must"; else fail "$name passes"; fi
+    else
+        tail -n 20 "build/$name.log"; fail "$name (build)"
+    fi
+    cp build/p.keep $P; cp build/b.keep $B; cp build/c.keep $C
+}
+cat remade.txt >>$P
+cp $P build/p.keep
+seeded remade test_parts_keep $P '/^colliders_to(from/a\    if count > 0 { return remade(from, shapes, count, to) }'
+seeded own_hulls test_parts_keep $B 's/^    went = take_over(b, p)$/    went = false/'
+seeded origin_speed test_parts_keep $P 's/core.v3_add(was, core.v3_cross(turns, core.v3_sub(at, centre)))/was/'
+seeded not_apart test_parts_keep $P 's/^    set_apart = deep .*$/    set_apart = false/'
+seeded never_leaves test_parts_keep $P 's/^            if inside {$/            if inside \&\& room < 0 {/'
+seeded one_frame test_parts_keep $P 's/^    b.offset = true$/    b.offset = false/'
+seeded untold test_parts_keep $P '/^    touches_follow(p, b)$/d'
+seeded mass_kept test_parts_keep $P '/^        adjust_mass(a, taken, false)$/d'
+seeded a_step_late test_parts_keep $P '/^    \/\/ Counted again/,+1d'
+seeded drawn_from_parent test_interpolation $C '/^    \/\/ old parent read in the world.s (#2215)\.$/,+1d'
+echo "== a part's step, its hull made in it"
+sed -i 's/^    went = take_over(b, p)$/    went = false/' $B
+./build.sh tests/test_breakoff.ae b_old >build/b_old.log 2>&1
+cp build/b.keep $B
+for n in 1 2 3; do ./build/b_old | grep "lets go in"; ./build/test_breakoff | grep "lets go in"; done
+printf 'ci: %d failure(s)\n' "$failures"
+[ "$failures" -eq 0 ]
+exit
+
 
 if in_tier suites; then
 step "Vulkan under the validation layer, synchronization included"
