@@ -1408,12 +1408,15 @@ What a character carries is met by the world too:
 capsule from `a` to `b`, in the object's own axes from the feet, so it turns as
 the figure does. A walker with a box before the chest stops with the box at the
 wall, a turn beside one moves it off as far as the box needs, and
-`character_reach` says how far it can go with it. Where there is no room for
+`character_reach` says how far it can go with it. The other solid characters
+(`character_set_solid`) meet it as they do the figure itself, with their own
+capsules and with what they carry, where the two are level with each other: a
+box over a child's head passes. Where there is no room for
 both, the figure's own capsule stays out of the walls and the box is left in
 them, for [`ae3d.beside`](motion/ikrig.md) to draw in. A radius of 0 puts it
 down. The thing's own collider is let through with `character_pass_object`.
 `tests/test_carried_load.ae` walks a box at a wall, turns one beside a wall and
-takes one through a door.
+takes one through a door, and walks and turns it at people.
 
 The mover is Box3D's, driven the way its documentation lays out (`reference/box3d/docs/character.md` in aephysics):
 - cast the capsule along what is left of the move and move as far as the world allows;
