@@ -108,6 +108,7 @@ struct DrawMaterial {
     float reflection_limit;
     float grazing_loss;
     vec2 sheet;
+    float sheet_faces;
 };
 struct WorldState {
     WorldLight lights[16];
@@ -1617,16 +1618,37 @@ DropHere ae3d_shaders_pane_drop_over(vec2 uv, float across) {
 OnGlass ae3d_shaders_lit_drop_on_glass(vec2 uv, vec2 uv_dx, vec2 uv_dy, vec3 p_dx, vec3 p_dy, vec3 n, vec3 view_dir) {
     OnGlass dry = ae3d_shaders_lit_dry_glass(n);
     float wide = sqrt(length(cross(p_dx, p_dy)));
-    if (wide >= 0.0015 || uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+    if (wide >= 0.0015) {
         return dry;
     }
-    DropHere here = ae3d_shaders_pane_drop_over(uv, material.sheet.x / material.sheet.y);
+    float laid = uv_dx.x * uv_dy.y - uv_dx.y * uv_dy.x;
+    float turned = laid < 0.0 ? -1.0 : 1.0;
+    vec2 at = uv;
+    if (material.sheet_faces != 0.0) {
+        vec3 flat_ = cross(p_dx, p_dy);
+        if (abs(laid) * material.sheet.x * material.sheet.y < 0.2 * wide * wide) {
+            return dry;
+        }
+        if (dot(flat_, view_dir) * dot(flat_, Normal) <= 0.0) {
+            return dry;
+        }
+        vec3 along = normalize((p_dx * uv_dy.y - p_dy * uv_dx.y) * turned);
+        vec3 down = normalize((p_dy * uv_dx.x - p_dx * uv_dy.x) * turned);
+        if (dot(cross(along, down), Normal) * material.sheet_faces < 0.0) {
+            vec3 aside = (n * dot(n, view_dir) - view_dir) / max(material.glass_ior, 1.0);
+            vec3 on = aside * (abs(material.sheet_faces) / sqrt(max(1.0 - dot(aside, aside), 0.1)));
+            at = uv + vec2(dot(on, along) / material.sheet.x, dot(on, down) / material.sheet.y);
+        }
+    }
+    if (at.x < 0.0 || at.x > 1.0 || at.y < 0.0 || at.y > 1.0) {
+        return dry;
+    }
+    DropHere here = ae3d_shaders_pane_drop_over(at, material.sheet.x / material.sheet.y);
     if (here.radius <= 0.0) {
         return dry;
     }
     float r = min(length(here.off), 1.0);
     float lean = min(r * here.steep, 0.98);
-    float turned = uv_dx.x * uv_dy.y - uv_dx.y * uv_dy.x < 0.0 ? -1.0 : 1.0;
     vec3 u_way = normalize((p_dx * uv_dy.y - p_dy * uv_dx.y) * turned);
     vec3 v_way = normalize((p_dy * uv_dx.x - p_dx * uv_dy.x) * turned);
     vec3 off = (u_way * here.off.x + v_way * here.off.y) / max(length(here.off), 0.0001);

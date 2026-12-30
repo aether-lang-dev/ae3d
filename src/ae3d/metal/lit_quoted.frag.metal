@@ -194,8 +194,10 @@ struct DrawMaterial {
     float reflection_limit;
     float grazing_loss;
     float2 sheet;
+    float sheet_faces;
+    char ae_pad3[12];
 };
-static_assert(sizeof(DrawMaterial) == 320, "DrawMaterial: std140");
+static_assert(sizeof(DrawMaterial) == 336, "DrawMaterial: std140");
 static_assert(__builtin_offsetof(DrawMaterial, diffuse) == 0, "DrawMaterial.diffuse: std140");
 static_assert(__builtin_offsetof(DrawMaterial, specular) == 16, "DrawMaterial.specular: std140");
 static_assert(__builtin_offsetof(DrawMaterial, metallic) == 28, "DrawMaterial.metallic: std140");
@@ -245,6 +247,7 @@ static_assert(__builtin_offsetof(DrawMaterial, rain) == 300, "DrawMaterial.rain:
 static_assert(__builtin_offsetof(DrawMaterial, reflection_limit) == 304, "DrawMaterial.reflection_limit: std140");
 static_assert(__builtin_offsetof(DrawMaterial, grazing_loss) == 308, "DrawMaterial.grazing_loss: std140");
 static_assert(__builtin_offsetof(DrawMaterial, sheet) == 312, "DrawMaterial.sheet: std140");
+static_assert(__builtin_offsetof(DrawMaterial, sheet_faces) == 320, "DrawMaterial.sheet_faces: std140");
 
 struct WorldState {
     WorldLight lights[16];
@@ -547,13 +550,13 @@ struct DrawBlock {
     Wounds wounds;
     Damage damage;
 };
-static_assert(sizeof(DrawBlock) == 2784, "DrawBlock: std140");
+static_assert(sizeof(DrawBlock) == 2800, "DrawBlock: std140");
 static_assert(__builtin_offsetof(DrawBlock, draw) == 0, "DrawBlock.draw: std140");
 static_assert(__builtin_offsetof(DrawBlock, material) == 480, "DrawBlock.material: std140");
-static_assert(__builtin_offsetof(DrawBlock, shading) == 800, "DrawBlock.shading: std140");
-static_assert(__builtin_offsetof(DrawBlock, cut) == 912, "DrawBlock.cut: std140");
-static_assert(__builtin_offsetof(DrawBlock, wounds) == 1040, "DrawBlock.wounds: std140");
-static_assert(__builtin_offsetof(DrawBlock, damage) == 2672, "DrawBlock.damage: std140");
+static_assert(__builtin_offsetof(DrawBlock, shading) == 816, "DrawBlock.shading: std140");
+static_assert(__builtin_offsetof(DrawBlock, cut) == 928, "DrawBlock.cut: std140");
+static_assert(__builtin_offsetof(DrawBlock, wounds) == 1056, "DrawBlock.wounds: std140");
+static_assert(__builtin_offsetof(DrawBlock, damage) == 2688, "DrawBlock.damage: std140");
 
 struct CameraBlock {
     Eye eye;
@@ -1910,19 +1913,40 @@ static DropHere ae3d_shaders_pane_drop_over(float2 uv, float across, texture2d<f
     return DropHere{off, radius, steep, share};
 }
 
-static OnGlass ae3d_shaders_lit_drop_on_glass(float2 uv, float2 uv_dx, float2 uv_dy, float3 p_dx, float3 p_dy, float3 n, float3 view_dir, texture2d<float> surface_map, sampler ae_smp_surface_map, constant DrawMaterial& material) {
+static OnGlass ae3d_shaders_lit_drop_on_glass(float2 uv, float2 uv_dx, float2 uv_dy, float3 p_dx, float3 p_dy, float3 n, float3 view_dir, texture2d<float> surface_map, sampler ae_smp_surface_map, constant DrawMaterial& material, float3 Normal) {
     OnGlass dry = ae3d_shaders_lit_dry_glass(n);
     float wide = sqrt(length(cross(p_dx, p_dy)));
-    if (wide >= 0.0015 || uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+    if (wide >= 0.0015) {
         return dry;
     }
-    DropHere here = ae3d_shaders_pane_drop_over(uv, material.sheet.x / material.sheet.y, surface_map, ae_smp_surface_map);
+    float laid = uv_dx.x * uv_dy.y - uv_dx.y * uv_dy.x;
+    float turned = laid < 0.0 ? -1.0 : 1.0;
+    float2 at = uv;
+    if (material.sheet_faces != 0.0) {
+        float3 flat_ = cross(p_dx, p_dy);
+        if (abs(laid) * material.sheet.x * material.sheet.y < 0.2 * wide * wide) {
+            return dry;
+        }
+        if (dot(flat_, view_dir) * dot(flat_, Normal) <= 0.0) {
+            return dry;
+        }
+        float3 along = normalize((p_dx * uv_dy.y - p_dy * uv_dx.y) * turned);
+        float3 down = normalize((p_dy * uv_dx.x - p_dx * uv_dy.x) * turned);
+        if (dot(cross(along, down), Normal) * material.sheet_faces < 0.0) {
+            float3 aside = (n * dot(n, view_dir) - view_dir) / max(material.glass_ior, 1.0);
+            float3 on = aside * (abs(material.sheet_faces) / sqrt(max(1.0 - dot(aside, aside), 0.1)));
+            at = uv + float2(dot(on, along) / material.sheet.x, dot(on, down) / material.sheet.y);
+        }
+    }
+    if (at.x < 0.0 || at.x > 1.0 || at.y < 0.0 || at.y > 1.0) {
+        return dry;
+    }
+    DropHere here = ae3d_shaders_pane_drop_over(at, material.sheet.x / material.sheet.y, surface_map, ae_smp_surface_map);
     if (here.radius <= 0.0) {
         return dry;
     }
     float r = min(length(here.off), 1.0);
     float lean = min(r * here.steep, 0.98);
-    float turned = uv_dx.x * uv_dy.y - uv_dx.y * uv_dy.x < 0.0 ? -1.0 : 1.0;
     float3 u_way = normalize((p_dx * uv_dy.y - p_dy * uv_dx.y) * turned);
     float3 v_way = normalize((p_dy * uv_dx.x - p_dx * uv_dy.x) * turned);
     float3 off = (u_way * here.off.x + v_way * here.off.y) / max(length(here.off), 0.0001);
@@ -2947,7 +2971,7 @@ fragment ae_lit_frag_out ae_lit_fragment(
             norm = -norm;
         }
         if (blend_kind == 3 && material.sheet.x > 0.0) {
-            drop = ae3d_shaders_lit_drop_on_glass(uv, uv_dx, uv_dy, pos_dx, pos_dy, norm, view_dir, surface_map, ae_smp_surface_map, material);
+            drop = ae3d_shaders_lit_drop_on_glass(uv, uv_dx, uv_dy, pos_dx, pos_dy, norm, view_dir, surface_map, ae_smp_surface_map, material, Normal);
             norm = normalize(mix(norm, drop.normal, drop.cover));
         }
         float reflectance = (material.glass_ior - 1.0) / (material.glass_ior + 1.0);
