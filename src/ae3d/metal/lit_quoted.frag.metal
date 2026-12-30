@@ -3053,7 +3053,9 @@ fragment ae_lit_frag_out ae_lit_fragment(
     Grain grain = ae3d_shaders_lit_grain_of(norm, uv, brush, aniso, way, FragPos);
     float adjusted0 = max(sqrt(rough * rough + normal_variance), 0.08);
     float adjusted = adjusted0;
-    float over = 1.0;
+    float over = 0.0;
+    float filmy = adjusted0;
+    float stones = adjusted0;
     float level_ = clamp(norm.y, 0.0, 1.0);
     float wet = world.wetness * level_ * level_;
     if (draw.points != 0 && blend_kind != 0) {
@@ -3075,13 +3077,16 @@ fragment ae_lit_frag_out ae_lit_fragment(
         float film = wet * (1.0 - material.porosity);
         albedo = albedo6 * (1.0 - soak - 0.35 * film) + ae3d_shaders_lit_wet_through(albedo6) * soak;
         float soaked = adjusted0 * mix(1.0, 0.6, soak);
+        over = film;
+        filmy = max(ae3d_shaders_lit_film_rough(normal_variance), 0.08);
+        stones = soaked;
         adjusted = max(mix(soaked, ae3d_shaders_lit_film_rough(normal_variance), film), 0.08);
-        over = max(mix(soaked, 0.05, film), 0.08);
         if (world.rain_rate > 0.0 && film > 0.05 && ae3d_shaders_lit_in_the_open(FragPos, world)) {
             float3 rings = ae3d_shaders_lit_rain_rings(FragPos.xz, rain_dx, rain_dy, world) * film;
             norm = normalize(norm - float3(rings.x, 0.0, rings.y));
             ndotv = clamp(dot(norm, view_dir), 0.001, 1.0);
             adjusted = sqrt(sqrt(adjusted * adjusted * adjusted * adjusted + 2.0 * rings.z * film));
+            filmy = sqrt(sqrt(filmy * filmy * filmy * filmy + 2.0 * rings.z));
         }
         wet_mirror = film * 0.7;
     } else {
@@ -3090,6 +3095,7 @@ fragment ae_lit_frag_out ae_lit_fragment(
     if (damage.on == 2) {
         float sheen = max(damaged.y, damaged.z * (1.0 - damaged.w));
         adjusted = mix(adjusted, min(adjusted, 0.12), sheen);
+        stones = mix(stones, min(stones, 0.12), sheen);
         wet_mirror = max(wet_mirror, sheen * 0.45);
     }
     float f90 = 1.0 - (material.grazing_loss + (1.0 - material.grazing_loss) * (1.0 - told.w)) * (1.0 - metal_) * (1.0 - wet_mirror);

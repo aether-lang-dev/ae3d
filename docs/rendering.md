@@ -2333,18 +2333,18 @@ and 2 to 4 m before it (`tests/test_wet_road.ae`; the road black, the sky even):
 |---|---|---|---|---|
 | **From a driver's eye** | | | | |
 | Roads as measured | 0.84 | 0.69 | 0.51 | 0.31 |
-| Ours, as rough as those, the mean of 64 frames of rays | 0.84 | 0.67 | 0.45 | 0.26 |
-| the same, filtered | 0.75 | 0.66 | 0.41 | 0.23 |
+| Ours, as rough as those, the mean of 64 frames of rays | 0.87 | 0.68 | 0.43 | 0.24 |
+| the same, filtered | 0.77 | 0.65 | 0.41 | 0.23 |
 | the same, filtered, before #2133 | 0.39 | 0.36 | 0.22 | 0.12 |
-| Ours, uneven stones under water, filtered | 0.79 | 0.66 | 0.44 | 0.23 |
+| Ours, uneven stones under water, filtered | 0.78 | 0.67 | 0.45 | 0.24 |
 | the same before, its bumps a centimetre apart | 0.83 | 0.96 | 0.96 | 0.89 |
-| Any of them, one ray down the middle | 1.00 | 1.00 | 0.99 | 1.00 |
+| Any of them, one ray down the middle | 1.00 | 1.00 | 1.00 | 1.00 |
 | **Looked down on** | | | | |
 | Roads as measured | 0.63 | 0.37 | 0.18 | 0.06 |
 | Ours, as rough as those, the mean of 64 frames of rays | 0.56 | 0.33 | 0.16 | 0.05 |
-| the same, filtered | 0.52 | 0.30 | 0.14 | 0.04 |
+| the same, filtered | 0.54 | 0.30 | 0.14 | 0.04 |
 | the same, filtered, before #2133 | 0.37 | 0.21 | 0.10 | 0.03 |
-| Ours, uneven stones under water, filtered | 0.56 | 0.30 | 0.15 | 0.05 |
+| Ours, uneven stones under water, filtered | 0.55 | 0.30 | 0.14 | 0.05 |
 | the same before, its bumps a centimetre apart | 0.91 | 0.61 | 0.31 | 0.08 |
 
 - The roads are those of K. Sorensen,
@@ -2359,7 +2359,11 @@ and 2 to 4 m before it (`tests/test_wet_road.ae`; the road black, the sky even):
   from a driver's seat and nearly gone from above. What made ours paler was the
   choice of the rays: one for each facet alike, where the facets that stand up
   to a low eye reflect a third of what the flat ones do. A ray is now taken of
-  sixteen by what it brings the eye (`lobe_way`).
+  eight by what it brings the eye (`lobe_way`).
+- A road whose pores the rain has filled has films of water over a part of it
+  and wet stones between. The one ray a pixel sends is the film's as often as
+  the film gives the eye the more, and the stones' otherwise (`wet_lobes`), so
+  a road goes from wet stones to standing water without a step.
 - A film of water lies on the stones, so the slopes a normal map loses with
   distance are the film's roughness (`film_rough`). It was a perfect mirror from
   where the bumps are too small to be seen. A sealed wet road far off is

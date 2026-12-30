@@ -3978,7 +3978,9 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
     Grain grain = ae3d_shaders_lit_grain_of(norm, uv, brush, aniso, way, FragPos);
     float adjusted0 = max(sqrt(rough * rough + normal_variance), 0.08);
     float adjusted = adjusted0;
-    float over = 1.0;
+    float over = 0.0;
+    float filmy = adjusted0;
+    float stones = adjusted0;
     float level_ = clamp(norm.y, 0.0, 1.0);
     float wet = world.wetness * level_ * level_;
     if (draw.points != 0 && blend_kind != 0) {
@@ -4000,13 +4002,16 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
         float film = wet * (1.0 - material.porosity);
         albedo = albedo6 * (1.0 - soak - 0.35 * film) + ae3d_shaders_lit_wet_through(albedo6) * soak;
         float soaked = adjusted0 * mix(1.0, 0.6, soak);
+        over = film;
+        filmy = max(ae3d_shaders_lit_film_rough(normal_variance), 0.08);
+        stones = soaked;
         adjusted = max(mix(soaked, ae3d_shaders_lit_film_rough(normal_variance), film), 0.08);
-        over = max(mix(soaked, 0.05, film), 0.08);
         if (world.rain_rate > 0.0 && film > 0.05 && ae3d_shaders_lit_in_the_open(FragPos, world)) {
             float3 rings = ae3d_shaders_lit_rain_rings(FragPos.xz, rain_dx, rain_dy, world) * film;
             norm = normalize(norm - float3(rings.x, 0.0, rings.y));
             ndotv = clamp(dot(norm, view_dir), 0.001, 1.0);
             adjusted = sqrt(sqrt(adjusted * adjusted * adjusted * adjusted + 2.0 * rings.z * film));
+            filmy = sqrt(sqrt(filmy * filmy * filmy * filmy + 2.0 * rings.z));
         }
         wet_mirror = film * 0.7;
     } else {
@@ -4015,6 +4020,7 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
     if (damage.on == 2) {
         float sheen = max(damaged.y, damaged.z * (1.0 - damaged.w));
         adjusted = mix(adjusted, min(adjusted, 0.12), sheen);
+        stones = mix(stones, min(stones, 0.12), sheen);
         wet_mirror = max(wet_mirror, sheen * 0.45);
     }
     float f90 = 1.0 - (material.grazing_loss + (1.0 - material.grazing_loss) * (1.0 - told.w)) * (1.0 - metal_) * (1.0 - wet_mirror);
@@ -4162,20 +4168,19 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
         rough_limit = material.reflection_limit;
     }
     int coat_first = 0;
-    float ray_rough = min(adjusted, over);
+    float2 own_ray = float2(adjusted, 1.0 - smoothstep(rough_limit * 0.5, rough_limit, min(adjusted, max(mix(stones, 0.05, over), 0.08))));
     float3 lead_way = float3(0.0);
     Lobe lead_lobe = ae3d_shaders_lit_no_lobe();
-    if (reflections.reach > 0.01 && ray_rough < rough_limit && world.gi_off == 0 && shading.ibl != 0) {
+    if (reflections.reach > 0.01 && own_ray.y > 0.0 && world.gi_off == 0 && shading.ibl != 0) {
         float3 reflected_dir = reflect(-view_dir, about);
         float3 face = normalize(Normal);
         if (dot(face, view_dir) < 0.0) {
             face = -face;
         }
-        float fade = 1.0 - smoothstep(rough_limit * 0.5, rough_limit, ray_rough);
         Lobe own_lobe = ae3d_shaders_lit_no_lobe();
         if (dot(face, reflected_dir) > 0.0) {
-            Mirrored hit_light = ae3d_shaders_lit_mirror_light(face, reflected_dir, own_lobe, adjusted, pixel_cone, scene, cuts, FragPos, reflections, cluster_lights, world, sky_irradiance, ae_smp_sky_irradiance, sky_light, ae_smp_sky_light, reflection_maps, ae_smp_reflection_maps, eye, weather, probes, ddgi_irradiance, ae_smp_ddgi_irradiance, ddgi_distance, ae_smp_ddgi_distance, ddgi_state);
-            bounce = float4(hit_light.light.xyz, hit_light.light.w * fade);
+            Mirrored hit_light = ae3d_shaders_lit_mirror_light(face, reflected_dir, own_lobe, own_ray.x, pixel_cone, scene, cuts, FragPos, reflections, cluster_lights, world, sky_irradiance, ae_smp_sky_irradiance, sky_light, ae_smp_sky_light, reflection_maps, ae_smp_reflection_maps, eye, weather, probes, ddgi_irradiance, ae_smp_ddgi_irradiance, ddgi_distance, ae_smp_ddgi_distance, ddgi_state);
+            bounce = float4(hit_light.light.xyz, hit_light.light.w * own_ray.y);
             if (bounce.w > 0.0) {
                 bounce_reach = hit_light.far;
             }
