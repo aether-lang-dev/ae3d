@@ -3964,28 +3964,36 @@ not read them.
 A surface seen in a ray reflection reflects the sun and the lamps by the same
 specular and loss (#1848, `tests/test_ray_reflections.ae`), so what is black
 looked at is black in a mirror. Its specular is read there as grey, the mean of
-its three colours, and its two pictures are not read. The scene
+its three colours, times its two pictures at the place seen (#2113). The scene
 file keeps `grazing_loss`, `specular_path` and `specular_colour_path`
 (`tests/test_porosity.ae`).
 
-### What a ray reflection reads of a surface's pictures (#2043, Vulkan)
+### What a ray reflection reads of a surface's pictures (#2043, #2113, Vulkan)
 
-A ray that meets a surface reads its base colour map and its emissive map at the
-place it meets, so a room whose light is baked into emissive maps is in a mirror
-as it is looked at. It reads them from a small picture of each, at most 64 texels
-on its longer side, with its smaller levels: the level is the one whose texel is
-nearest the ray's width there, so tiles finer than a pixel of the mirror are
-their mean and not a grain. Close before a mirror the image is softer than the
-surface: over a wall 6 m wide with one picture across it a texel is 9 cm.
+A ray that meets a surface reads its base colour map, its emissive map, its
+roughness and metalness map and its two specular pictures at the place it meets, so a room whose light is baked
+into emissive maps is in a mirror as it is looked at, and the chrome letters on a
+painted plate are chrome there. It reads the textures themselves, out of one table
+of all of them that the shader takes one from by its number (`VK_EXT_descriptor_indexing`,
+which ray tracing builds on), at the level whose texel is as wide as the ray is
+there: close before a mirror the image is as sharp as the surface, and tiles finer
+than a pixel of the mirror are their mean and not a grain. A texture that is
+painted on while the game runs is seen as it is now. The table takes nothing of
+the card but a descriptor a texture, and a triangle of a model with pictures 16
+bytes more.
 
-A picture is made with its texture where the device traces rays, 21.9 KB for a
-square one, and goes to the card once a mirrored model wears it. A triangle of
-such a model takes 16 bytes more. These are still their mean colour, one for the
-whole surface: ground layers, triplanar and broken up tiles, a texture that is
-painted on while the game runs, and a model's materials past the 63rd.
-`tests/test_mirror_pictures.ae` holds the image of a gradient to within 5
-percent of the wall itself, and `benchmarks/bench_mirror_room.ae` measures a
-room with a mirror.
+Where a texture is not in the table a small picture of it stands in, at most 64
+texels on its longer side with its smaller levels, 21.9 KB for a square one, of
+its colour and its glow alone: on Metal, whose shader is quoted without the table
+(`texture_table_on` in `ae3d.shaderlib`), and for a texture past the table's room,
+8191 or what the device takes. Over a wall 6 m wide with one picture across it a
+texel of those is 9 cm.
+
+These are still their mean colour, one for the whole surface: ground layers,
+triplanar and broken up tiles, and a model's materials past the 63rd. `tests/test_mirror_pictures.ae` holds the image of
+a gradient to within 5 percent of the wall itself, and stripes four texels wide in
+a picture of 512 to the contrast they have on the wall;
+`benchmarks/bench_mirror_room.ae` measures a room with a mirror.
 
 ![A room with baked light and its image in the mirror on the far wall](images/mirror-room.png)
 

@@ -41,7 +41,7 @@ import ae3d.core
 exports (
     SCENE, RGBA, FLOATS, TABLE, ENVIRONMENT,
     texture_create, texture_create_cutout, cutout_levels, texture_create_array, texture_create_rgba, texture_create_picture, texture_create_paint, texture_create_float, texture_create_table, texture_create_environment, mip_chain, turn, turn_layers,
-    valid, view, sampler_of, image_of, memory_of, width_of, height_of, mean_of, picture_of, picture_size, picture_vecs, picture_place, picture_placed, PICTURE_MOST, cover_of, cover_width, cover_height,
+    valid, view, sampler_of, image_of, memory_of, width_of, height_of, mean_of, picture_of, picture_size, picture_shown, made_of, layer_texture, layer_made, picture_vecs, picture_place, picture_placed, PICTURE_MOST, cover_of, cover_width, cover_height,
     cover_floats, COVER_MOST, cover_pack, adopt, adopt_target, destroy, retire, rebias, set_anisotropy, clear,
     update_in_frame, update_region_in_frame, write_begin, write_part, write_end, collect_slot, set_blocks, blocks_on, in_blocks, scene_bytes, BLOCKS_FROM,
     Ahead, ahead_new, ahead_fill, ahead_texture, ahead_free
@@ -317,7 +317,10 @@ staged_layers(staging: *HostBuffer, width: int, height: int, depth: int, layers:
     }
     staged_kept(staging)
     handle = adopt(made.image, made.memory, made.view, width, height, levels, kind)
-    if handle != 0 { slot_at(handle).bytes = slot_at(handle).bytes * (layers as long) }
+    if handle != 0 {
+        slot_at(handle).bytes = slot_at(handle).bytes * (layers as long)
+        if arrayed { slot_at(handle).format = format }
+    }
     return handle
 }
 
@@ -950,6 +953,7 @@ fn staged_blocks(staging: *HostBuffer, width: int, height: int, layers: int, arr
     handle = adopt(made.image, made.memory, made.view, width, height, levels, SCENE)
     if handle == 0 { return 0 }
     slot_at(handle).bytes = (packed as long) * (layers as long) * (blocks.BLOCK_BYTES as long)
+    if arrayed { slot_at(handle).format = format }
     staged_kept(staging)
     return handle
 }
@@ -974,6 +978,51 @@ texture_create_array(width: int, height: int, layers: int, rgba: ptr, srgb: bool
     levels = 1
     if filterable(format) { levels = blocks.levels_of(width, height) }
     return upload_layers(width, height, 1, layers, true, rgba, width * height * 4 * layers, format, levels, SCENE)
+}
+
+// Layer `layer` of the array texture `handle` as a texture of its own, for what
+// reads a picture that is no array (#2113): a view of it, which lives as long as
+// the array. One a texture, the first asked for; 0 when it would not make.
+layer_texture(handle: int, layer: int) -> int {
+    if !valid(handle) { return 0 }
+    if slot_at(handle).one_layer != 0 { return slot_at(handle).one_layer }
+    own = free_handle()
+    if own == 0 || slot_at(handle).format == 0 { return 0 }
+    from = slot_at(handle)
+    t = slot_at(own)
+    memset(t as ptr, 0, sizeof(VKTexture) as long)
+    vi = calloc(1, sizeof(VkImageViewCreateInfo)) as *VkImageViewCreateInfo
+    vi.sType = vk.STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO
+    vi.image = from.image
+    vi.viewType = vk.IMAGE_VIEW_TYPE_2D
+    vi.format = from.format
+    vi.subresourceRange.aspectMask = vk.IMAGE_ASPECT_COLOR_BIT
+    vi.subresourceRange.levelCount = from.mip_levels
+    vi.subresourceRange.baseArrayLayer = layer
+    vi.subresourceRange.layerCount = 1
+    r = vk.vkCreateImageView(vkhost.device(), vi as ptr, null, (&t.view) as ptr)
+    free(vi as ptr)
+    if r != vk.SUCCESS {
+        t.view = null
+        return 0
+    }
+    t.width = from.width
+    t.height = from.height
+    t.mip_levels = from.mip_levels
+    t.mean = core.vec3(1.0, 1.0, 1.0)
+    if !scene_sampler(t) {
+        vk.vkDestroyImageView(vkhost.device(), t.view, null)
+        memset(t as ptr, 0, sizeof(VKTexture) as long)
+        return 0
+    }
+    t.in_use = true
+    from.one_layer = own
+    return own
+}
+// The one there is already, 0 for none: any thread may ask.
+layer_made(handle: int) -> int {
+    if !valid(handle) { return 0 }
+    return slot_at(handle).one_layer
 }
 
 // The mean light of sRGB bytes, each texel weighed by its cover (alpha), so
@@ -1139,6 +1188,21 @@ picture_of(handle: int) -> ptr {
 picture_size(handle: int) -> int {
     if !valid(handle) { return 0 }
     return slot_at(handle).picture_size
+}
+// Whether a colour texture has more than one colour to show: what a ray meets
+// reads it where it is hit, and not its mean alone.
+picture_shown(handle: int) -> bool {
+    return valid(handle) && (slot_at(handle).picture_size != 0 || slot_at(handle).painted)
+}
+// Its view's and sampler's number, another each time either is made; 0 for none.
+made_of(handle: int) -> int {
+    if !valid(handle) { return 0 }
+    return slot_at(handle).made
+}
+var g_makes = 0
+fn made_next() -> int {
+    g_makes = g_makes + 1
+    return g_makes
 }
 picture_vecs(handle: int) -> int {
     size = picture_size(handle)
@@ -1318,6 +1382,7 @@ fn levels_in(t: *VKTexture) -> int {
 // each, write_end, which makes the mips again once.
 write_begin(handle: int, commands: ptr) {
     t = slot_at(handle)
+    t.painted = true
     turn(commands, t.image, vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, vk.IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
          vk.ACCESS_SHADER_READ_BIT, vk.ACCESS_TRANSFER_WRITE_BIT,
          vk.PIPELINE_STAGE_VERTEX_SHADER_BIT | vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT, 0,
@@ -1417,6 +1482,10 @@ struct VKTexture {
     picture_size: int
     picture_at: int                  // where ae3d.vkcuts has it, in its table of `picture_turn`
     picture_turn: int
+    painted: bool                    // written since it was made: its mean and its small picture are of what it was
+    format: int                      // an array's, and
+    one_layer: int                   // the texture that is a layer of it by itself (layer_texture), 0 for none
+    made: int                        // which view and sampler these are, of all there have been (made_of)
     cover: ptr                       // a cutout texture's cover, packed (cover_pack); null for any other
     cover_width: int
     cover_height: int
@@ -1508,6 +1577,7 @@ scene_sampler(t: *VKTexture) -> bool {
     }
     t.sampler = vkhost.sampler_anisotropic(vk.FILTER_LINEAR, vk.SAMPLER_ADDRESS_MODE_REPEAT, vk.SAMPLER_MIPMAP_MODE_LINEAR,
                                            t.mip_levels as float, g_bias, anisotropy_now())
+    t.made = made_next()
     if t.sampler == null {
         vkdevice.fail("vkCreateSampler failed")
         return false
@@ -1562,6 +1632,7 @@ adopt(image: @keep ptr, memory: @keep ptr, view: @keep ptr, width: int, height: 
             max_lod = mip_levels as float
         }
         t.sampler = vkhost.sampler(filter, address, mipmap, max_lod, 0.0)
+        t.made = made_next()
         if t.sampler == null {
             vkdevice.fail("vkCreateSampler failed")
             vkhost.image_free(made)
@@ -1589,6 +1660,7 @@ adopt_target(made: @keep vkhost.VKImage, sampler: @keep ptr, width: int, height:
     t.memory = made.memory
     t.view = made.view
     t.sampler = sampler
+    t.made = made_next()
     t.width = width
     t.height = height
     t.mean = core.vec3(1.0, 1.0, 1.0)
@@ -1605,6 +1677,7 @@ destroy(handle: int) {
     vkhost.flush()
     vkdevice.wait_idle(d)
     t = slot_at(handle)
+    if t.one_layer != 0 { destroy(t.one_layer) }
     if t.sampler != null { vk.vkDestroySampler(d, t.sampler, null) }
     if t.view != null { vk.vkDestroyImageView(d, t.view, null) }
     if t.image != null { vk.vkDestroyImage(d, t.image, null) }
@@ -1621,6 +1694,7 @@ destroy(handle: int) {
 retire(handle: int) {
     if !valid(handle) || vkhost.device() == null { return }
     t = slot_at(handle)
+    if t.one_layer != 0 { retire(t.one_layer) }
     vkhost.image_retire(vkhost.VKImage { image: t.image, memory: t.memory, view: t.view }, t.sampler)
     if t.cover != null { free(t.cover) }
     if t.picture != null { free(t.picture) }
