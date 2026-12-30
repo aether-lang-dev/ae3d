@@ -1,0 +1,515 @@
+// ae3d.polycut -- the inside of outlines, as triangles.
+//
+// Outlines go in as lines, in any order; triangles that cover their inside
+// come out, none over another. The outlines may cross themselves and each
+// other, have holes, and touch. A second set of outlines, and a third, cut
+// the first: what is inside every set is what comes out, so a shape and the
+// clips it is drawn through are one call.
+//
+//     c = polycut.new()
+//     polycut.line(c, x0, y0, x1, y1, 0)      // every edge of the shape
+//     polycut.line(c, ..., 1)                 // and of what cuts it
+//     n = polycut.cut(c, 2)                   // inside set 0 and set 1
+//     for k in 0..n { ax, ay, bx, by, cx, cy = polycut.triangle(c, k) }
+//     polycut.clear(c)                        // for the next shape
+//     polycut.free(c)
+//
+// How: the lines are cut where they cross, and the plane is swept top to
+// bottom. Between two heights at which a line starts or ends nothing crosses,
+// so what is inside is a row of trapezoids, each between two lines; one that
+// goes on between the same two lines is kept as one. Where a trapezoid ends
+// against others, their corners are put into its edge, so triangles that meet
+// do so corner to corner and no gap opens between them when the plane is
+// turned or bent.
+//
+// Places are held to a 1/1024th of a unit: finer detail than that is lost.
+
+import std.mem
+
+exports ( Cutter, polycut_new, polycut_free, line, rule, cut, triangle, clear, MOST_SETS )
+
+extern malloc(size: long) -> ptr
+extern realloc(p: ptr, size: long) -> ptr
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern floor(x: float) -> float
+
+// The shape and as many as this many sets less one that cut it.
+const MOST_SETS = 16
+
+// A line of floats that grows.
+struct Floats {
+    at: ptr
+    count: int
+    room: int
+}
+
+fn grown(f: *Floats, more: int) {
+    if f.count + more <= f.room { return }
+    room = f.room * 2 + more + 64
+    f.at = realloc(f.at, (room as long) * 8)
+    f.room = room
+}
+
+fn put(f: *Floats, v: float) {
+    grown(f, 1)
+    f.count = f.count + 1
+    (f.at as float[])[0..f.count][f.count - 1] = v
+}
+
+fn get(f: *Floats, k: int) -> float { return (f.at as float[])[0..f.count][k] }
+
+struct Cutter {
+    raw: Floats          // what line() was given: x0 y0 x1 y1 set
+    edges: Floats        // cut where they cross: x0 y0 x1 y1 way set, y0 < y1
+    heights: Floats      // every height a line starts or ends at
+    open: Floats         // the trapezoids going on: left, right (edges), top's place in tops, its count
+    next: Floats         // the same, of the row being made
+    tops: Floats         // x of each corner along a trapezoid's top edge, left to right
+    below: Floats        // the same, of the bottom edge being made
+    out: Floats          // the triangles: six floats each
+    rules: ptr           // int[MOST_SETS]: 1 even-odd, 0 nonzero
+}
+
+polycut_new() -> *Cutter {
+    c = calloc(1, sizeof(Cutter)) as *Cutter
+    c.rules = calloc(MOST_SETS, 4)
+    return c
+}
+
+polycut_free(c: *Cutter) {
+    if c == null { return }
+    free(c.raw.at)
+    free(c.edges.at)
+    free(c.heights.at)
+    free(c.open.at)
+    free(c.next.at)
+    free(c.tops.at)
+    free(c.below.at)
+    free(c.out.at)
+    free(c.rules)
+    free(c as ptr)
+}
+
+// Nothing in it, for the next shape. Its room is kept.
+clear(c: *Cutter) {
+    c.raw.count = 0
+    c.edges.count = 0
+    c.heights.count = 0
+    c.open.count = 0
+    c.next.count = 0
+    c.tops.count = 0
+    c.below.count = 0
+    c.out.count = 0
+    for k in 0..MOST_SETS { mem.set_int(c.rules, k * 4, 0) }
+}
+
+fn held(v: float) -> float { return floor(v * 1024.0 + 0.5) / 1024.0 }
+
+// An edge of an outline of set `set`, 0 the shape and 1 on what cuts it. An
+// outline is every one of its edges, in either way round.
+line(c: *Cutter, x0: float, y0: float, x1: float, y1: float, set: int) {
+    if set < 0 || set >= MOST_SETS { return }
+    ax = held(x0)
+    ay = held(y0)
+    bx = held(x1)
+    by = held(y1)
+    if ax == bx && ay == by { return }
+    put(&c.raw, ax)
+    put(&c.raw, ay)
+    put(&c.raw, bx)
+    put(&c.raw, by)
+    put(&c.raw, set as float)
+}
+
+// Whether a set's inside is by the even-odd rule. It is nonzero otherwise.
+rule(c: *Cutter, set: int, even_odd: bool) {
+    if set < 0 || set >= MOST_SETS { return }
+    on = 0
+    if even_odd { on = 1 }
+    mem.set_int(c.rules, set * 4, on)
+}
+
+// --- sorting ------------------------------------------------------------------
+
+// Rows of `wide` floats sorted by the one at `key`, least first (a heap: the
+// same time whatever they are).
+fn sort_rows(f: *Floats, wide: int, key: int) {
+    n = f.count / wide
+    v = (f.at as float[])[0..f.count]
+    at = n / 2 - 1
+    while at >= 0 {
+        sink(v, wide, key, at, n)
+        at = at - 1
+    }
+    last = n - 1
+    while last > 0 {
+        swap(v, wide, 0, last)
+        sink(v, wide, key, 0, last)
+        last = last - 1
+    }
+}
+
+fn swap(v: float[], wide: int, a: int, b: int) {
+    for k in 0..wide {
+        t = v[a * wide + k]
+        v[a * wide + k] = v[b * wide + k]
+        v[b * wide + k] = t
+    }
+}
+
+fn sink(v: float[], wide: int, key: int, from: int, n: int) {
+    at = from
+    while true {
+        big = at
+        l = at * 2 + 1
+        if l < n && v[l * wide + key] > v[big * wide + key] { big = l }
+        if l + 1 < n && v[(l + 1) * wide + key] > v[big * wide + key] { big = l + 1 }
+        if big == at { return }
+        swap(v, wide, at, big)
+        at = big
+    }
+}
+
+// --- where lines cross ----------------------------------------------------------
+
+// Every raw line cut at each place another crosses it or ends on it, into
+// `edges`, each with its upper end first and which way it went.
+fn cross(c: *Cutter) {
+    n = c.raw.count / 5
+    // Each with its upper end first, so one sort puts together those that can meet.
+    rows = Floats { at: null, count: 0, room: 0 }
+    for i in 0..n {
+        x0 = get(&c.raw, i * 5)
+        y0 = get(&c.raw, i * 5 + 1)
+        x1 = get(&c.raw, i * 5 + 2)
+        y1 = get(&c.raw, i * 5 + 3)
+        way = 1.0
+        if y1 < y0 || (y1 == y0 && x1 < x0) {
+            x0 = get(&c.raw, i * 5 + 2)
+            y0 = get(&c.raw, i * 5 + 3)
+            x1 = get(&c.raw, i * 5)
+            y1 = get(&c.raw, i * 5 + 1)
+            way = 0.0 - 1.0
+        }
+        put(&rows, x0)
+        put(&rows, y0)
+        put(&rows, x1)
+        put(&rows, y1)
+        put(&rows, way)
+        put(&rows, get(&c.raw, i * 5 + 4))
+    }
+    if n > 1 { sort_rows(&rows, 6, 1) }
+    cuts = Floats { at: null, count: 0, room: 0 }     // which line, how far along, x, y
+    for i in 0..n {
+        ax = get(&rows, i * 6)
+        ay = get(&rows, i * 6 + 1)
+        bx = get(&rows, i * 6 + 2)
+        by = get(&rows, i * 6 + 3)
+        left = ax
+        right = bx
+        if bx < ax { left = bx; right = ax }
+        j = i + 1
+        while j < n {
+            py = get(&rows, j * 6 + 1)
+            if py > by { break }
+            px = get(&rows, j * 6)
+            qx = get(&rows, j * 6 + 2)
+            qy = get(&rows, j * 6 + 3)
+            if (px >= left || qx >= left) && (px <= right || qx <= right) {
+                dx = bx - ax
+                dy = by - ay
+                ex = qx - px
+                ey = qy - py
+                turn = dx * ey - dy * ex
+                if turn != 0.0 {
+                    t = ((px - ax) * ey - (py - ay) * ex) / turn
+                    u = ((px - ax) * dy - (py - ay) * dx) / turn
+                    if t >= 0.0 && t <= 1.0 && u >= 0.0 && u <= 1.0 {
+                        x = held(ax + dx * t)
+                        y = held(ay + dy * t)
+                        if (x != ax || y != ay) && (x != bx || y != by) { cut_at(&cuts, i, t, x, y) }
+                        if (x != px || y != py) && (x != qx || y != qy) { cut_at(&cuts, j, u, x, y) }
+                    }
+                } else if (px - ax) * dy == (py - ay) * dx {
+                    // Along one another: each is cut where the other ends on it.
+                    ends_on(&cuts, i, ax, ay, bx, by, px, py)
+                    ends_on(&cuts, i, ax, ay, bx, by, qx, qy)
+                    ends_on(&cuts, j, px, py, qx, qy, ax, ay)
+                    ends_on(&cuts, j, px, py, qx, qy, bx, by)
+                }
+            }
+            j = j + 1
+        }
+    }
+    if cuts.count > 4 { sort_rows(&cuts, 4, 0) }
+    k = 0
+    for i in 0..n {
+        x0 = get(&rows, i * 6)
+        y0 = get(&rows, i * 6 + 1)
+        way = get(&rows, i * 6 + 4)
+        set = get(&rows, i * 6 + 5)
+        while k * 4 < cuts.count && get(&cuts, k * 4) < (i + 1) as float {
+            edge(c, x0, y0, get(&cuts, k * 4 + 2), get(&cuts, k * 4 + 3), way, set)
+            x0 = get(&cuts, k * 4 + 2)
+            y0 = get(&cuts, k * 4 + 3)
+            k = k + 1
+        }
+        edge(c, x0, y0, get(&rows, i * 6 + 2), get(&rows, i * 6 + 3), way, set)
+    }
+    free(rows.at)
+    free(cuts.at)
+}
+
+// The line's number and how far along it in one number to sort by.
+fn cut_at(cuts: *Floats, which: int, along: float, x: float, y: float) {
+    put(cuts, (which as float) + along * 0.999)
+    put(cuts, along)
+    put(cuts, x)
+    put(cuts, y)
+}
+
+fn ends_on(cuts: *Floats, which: int, ax: float, ay: float, bx: float, by: float, x: float, y: float) {
+    dx = bx - ax
+    dy = by - ay
+    t = ((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy)
+    if t > 0.0 && t < 1.0 { cut_at(cuts, which, t, x, y) }
+}
+
+// A level one bounds nothing the sweep has to know of. One that rounding
+// turned over is put right, its way with it.
+fn edge(c: *Cutter, x0: float, y0: float, x1: float, y1: float, way: float, set: float) {
+    if y0 == y1 { return }
+    if y0 < y1 {
+        put(&c.edges, x0)
+        put(&c.edges, y0)
+        put(&c.edges, x1)
+        put(&c.edges, y1)
+        put(&c.edges, way)
+    } else {
+        put(&c.edges, x1)
+        put(&c.edges, y1)
+        put(&c.edges, x0)
+        put(&c.edges, y0)
+        put(&c.edges, 0.0 - way)
+    }
+    put(&c.edges, set)
+}
+
+// --- the sweep --------------------------------------------------------------------
+
+// Where edge `e` is at height y.
+fn across(c: *Cutter, e: int, y: float) -> float {
+    x0 = get(&c.edges, e * 6)
+    y0 = get(&c.edges, e * 6 + 1)
+    x1 = get(&c.edges, e * 6 + 2)
+    y1 = get(&c.edges, e * 6 + 3)
+    if y <= y0 { return x0 }
+    if y >= y1 { return x1 }
+    return x0 + (x1 - x0) * (y - y0) / (y1 - y0)
+}
+
+// The triangles of what is inside each of the first `sets` sets: how many.
+cut(c: *Cutter, sets: int) -> int {
+    c.edges.count = 0
+    c.heights.count = 0
+    c.open.count = 0
+    c.next.count = 0
+    c.tops.count = 0
+    c.out.count = 0
+    if sets < 1 || sets > MOST_SETS { return 0 }
+    cross(c)
+    n = c.edges.count / 6
+    if n < 2 { return 0 }
+    sort_rows(&c.edges, 6, 1)
+    for i in 0..n {
+        put(&c.heights, get(&c.edges, i * 6 + 1))
+        put(&c.heights, get(&c.edges, i * 6 + 3))
+    }
+    sort_rows(&c.heights, 1, 0)
+    live = malloc((n as long) * 4)           // int[]: the edges here now, left to right
+    where = malloc((n as long) * 8)          // float[]: where each is, midway down the row
+    wind = calloc(MOST_SETS, 4)
+    here = 0
+    coming = 0
+    rows = c.heights.count
+    at = 0
+    while at < rows {
+        y = get(&c.heights, at)
+        next = at + 1
+        while next < rows && get(&c.heights, next) == y { next = next + 1 }
+        c.next.count = 0
+        if next < rows {
+            y1 = get(&c.heights, next)
+            middle = (y + y1) * 0.5
+            // Those that ended go, those that start come, all in place.
+            kept = 0
+            for k in 0..here {
+                e = mem.get_int(live, k * 4)
+                if get(&c.edges, e * 6 + 3) > y {
+                    mem.set_int(live, kept * 4, e)
+                    kept = kept + 1
+                }
+            }
+            here = kept
+            while coming < n && get(&c.edges, coming * 6 + 1) <= y {
+                mem.set_int(live, here * 4, coming)
+                here = here + 1
+                coming = coming + 1
+            }
+            xs = (where as float[])[0..n]
+            for k in 0..here { xs[k] = across(c, mem.get_int(live, k * 4), middle) }
+            for k in 1..here {
+                e = mem.get_int(live, k * 4)
+                x = xs[k]
+                j = k - 1
+                while j >= 0 && xs[j] > x {
+                    xs[j + 1] = xs[j]
+                    mem.set_int(live, (j + 1) * 4, mem.get_int(live, j * 4))
+                    j = j - 1
+                }
+                xs[j + 1] = x
+                mem.set_int(live, (j + 1) * 4, e)
+            }
+            row(c, live, xs, here, sets, wind)
+        }
+        turn_over(c, y)
+        at = next
+    }
+    free(live)
+    free(where)
+    free(wind)
+    return c.out.count / 6
+}
+
+// What is inside along one row: a pair of edges each, into c.next.
+fn row(c: *Cutter, live: ptr, xs: float[], here: int, sets: int, wind: ptr) {
+    for s in 0..sets { mem.set_int(wind, s * 4, 0) }
+    left = 0 - 1
+    for k in 0..here {
+        e = mem.get_int(live, k * 4)
+        s = get(&c.edges, e * 6 + 5) as int
+        way = 1
+        if get(&c.edges, e * 6 + 4) < 0.0 { way = 0 - 1 }
+        mem.set_int(wind, s * 4, mem.get_int(wind, s * 4) + way)
+        // Edges in one place count together.
+        if k + 1 < here && xs[k + 1] == xs[k] && left < 0 { continue }
+        inside = true
+        for q in 0..sets {
+            w = mem.get_int(wind, q * 4)
+            if w == 0 || (mem.get_int(c.rules, q * 4) == 1 && (w & 1) == 0) { inside = false }
+        }
+        if inside && left < 0 { left = e }
+        if !inside && left >= 0 {
+            put(&c.next, left as float)
+            put(&c.next, e as float)
+            put(&c.next, 0.0)
+            put(&c.next, 0.0)
+            left = 0 - 1
+        }
+    }
+}
+
+// At height y: the trapezoids that do not go on are finished, and those that
+// start are given their top edge.
+fn turn_over(c: *Cutter, y: float) {
+    was = c.open.count / 4
+    now = c.next.count / 4
+    // One that goes on keeps the top it had. Told by its count, 0 for new.
+    for k in 0..now {
+        l = get(&c.next, k * 4)
+        r = get(&c.next, k * 4 + 1)
+        for q in 0..was {
+            if get(&c.open, q * 4) == l && get(&c.open, q * 4 + 1) == r {
+                v = (c.next.at as float[])[0..c.next.count]
+                v[k * 4 + 2] = get(&c.open, q * 4 + 2)
+                v[k * 4 + 3] = get(&c.open, q * 4 + 3)
+                o = (c.open.at as float[])[0..c.open.count]
+                o[q * 4 + 3] = 0.0 - 1.0
+            }
+        }
+    }
+    for q in 0..was {
+        if get(&c.open, q * 4 + 3) < 0.0 { continue }
+        l = get(&c.open, q * 4) as int
+        r = get(&c.open, q * 4 + 1) as int
+        x0 = across(c, l, y)
+        x1 = across(c, r, y)
+        c.below.count = 0
+        put(&c.below, x0)
+        for k in 0..now {
+            if get(&c.next, k * 4 + 3) > 0.0 { continue }
+            a = across(c, get(&c.next, k * 4) as int, y)
+            b = across(c, get(&c.next, k * 4 + 1) as int, y)
+            if a > get(&c.below, c.below.count - 1) && a < x1 { put(&c.below, a) }
+            if b > get(&c.below, c.below.count - 1) && b < x1 { put(&c.below, b) }
+        }
+        if x1 > get(&c.below, c.below.count - 1) { put(&c.below, x1) }
+        fill_in(c, get(&c.open, q * 4 + 2) as int, get(&c.open, q * 4 + 3) as int, y)
+    }
+    for k in 0..now {
+        if get(&c.next, k * 4 + 3) > 0.0 { continue }
+        x0 = across(c, get(&c.next, k * 4) as int, y)
+        x1 = across(c, get(&c.next, k * 4 + 1) as int, y)
+        start = c.tops.count
+        put(&c.tops, y)
+        put(&c.tops, x0)
+        for q in 0..was {
+            if get(&c.open, q * 4 + 3) < 0.0 { continue }
+            a = across(c, get(&c.open, q * 4) as int, y)
+            b = across(c, get(&c.open, q * 4 + 1) as int, y)
+            if a > get(&c.tops, c.tops.count - 1) && a < x1 { put(&c.tops, a) }
+            if b > get(&c.tops, c.tops.count - 1) && b < x1 { put(&c.tops, b) }
+        }
+        if x1 > get(&c.tops, c.tops.count - 1) { put(&c.tops, x1) }
+        v = (c.next.at as float[])[0..c.next.count]
+        v[k * 4 + 2] = start as float
+        v[k * 4 + 3] = (c.tops.count - start) as float
+    }
+    // The row made is the row going on.
+    held_row = c.open
+    c.open = c.next
+    c.next = held_row
+    if now == 0 { c.tops.count = 0 }
+}
+
+// The trapezoid between the top edge kept at `start` (its height, then its
+// corners) and the bottom edge in c.below at height y.
+fn fill_in(c: *Cutter, start: int, count: int, y: float) {
+    top = get(&c.tops, start)
+    i = 0
+    j = 0
+    many = count - 1
+    under = c.below.count
+    if top >= y { return }
+    while i < many - 1 || j < under - 1 {
+        a = get(&c.tops, start + 1 + i)
+        b = get(&c.below, j)
+        // The one less far along its own edge goes first.
+        up = i < many - 1
+        if up && j < under - 1 { up = (i + 1) * (under - 1) <= (j + 1) * (many - 1) }
+        if up {
+            tri(c, a, top, get(&c.tops, start + 2 + i), top, b, y)
+            i = i + 1
+        } else {
+            tri(c, a, top, get(&c.below, j + 1), y, b, y)
+            j = j + 1
+        }
+    }
+}
+
+fn tri(c: *Cutter, ax: float, ay: float, bx: float, by: float, cx: float, cy: float) {
+    if (bx - ax) * (cy - ay) - (by - ay) * (cx - ax) == 0.0 { return }
+    put(&c.out, ax)
+    put(&c.out, ay)
+    put(&c.out, bx)
+    put(&c.out, by)
+    put(&c.out, cx)
+    put(&c.out, cy)
+}
+
+// Triangle `k` of the last cut: its three corners.
+triangle(c: *Cutter, k: int) -> (float, float, float, float, float, float) {
+    v = (c.out.at as float[])[0..c.out.count]
+    return v[k * 6], v[k * 6 + 1], v[k * 6 + 2], v[k * 6 + 3], v[k * 6 + 4], v[k * 6 + 5]
+}

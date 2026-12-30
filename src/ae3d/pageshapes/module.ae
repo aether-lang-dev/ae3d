@@ -1,0 +1,1094 @@
+// ae3d.pageshapes -- a 2D page as shapes in the world, not as a picture.
+//
+// ae3d.scene2d puts a page on a model as a texture: right for a screen or a
+// sign, and soft when the camera comes close. Here every shape of the page
+// (an ae2d scene) becomes triangles of its own, so an edge is an edge from
+// any distance and at any slant, and the page can be more than flat: round a
+// can, a flag in the wind, or pulled apart into the layers it was painted in.
+//
+//     page = scene2d.new(e, 512, 512)                 // as for scene2d
+//     ...                                             // build the page's scene
+//     s = pageshapes.new(page, 2.0)                   // 2 metres across
+//     engine.object(e, "Sign", pageshapes.model(s))   // a model: place it, turn it
+//     pageshapes.update(s, eye)                       // every frame: eye is the camera's place
+//
+//     pageshapes.cylinder(s, 0.4)                     // round a can of that radius
+//     pageshapes.flag(s, 0.1, 1.5, phase)             // waves: height, length, how far on
+//     pageshapes.flat(s)
+//     pageshapes.apart(s, 0.02, pageshapes.BY_ITEM)   // each shape 2 cm before the last
+//     pageshapes.apart(s, 0.10, pageshapes.BY_ID)     // each group of one scene_id
+//     pageshapes.lit(s, true)                         // lit as paint is; a screen's own light if not
+//
+//     item, x, y = pageshapes.at(s, eye, look)        // the shape a ray meets, on any surface
+//
+// The page lies in the model's XY plane, its middle at the origin, its top
+// up, read from +Z. Round a cylinder it is on the outside, its middle still at
+// the origin and the axis `radius` behind it.
+//
+// WHAT IT COSTS. The page is cut into triangles when it changes, on the CPU,
+// all of it: a page that stands still costs nothing, one whose shapes move
+// every frame is cut again every frame. Waving, pulling apart and going round
+// to the other side move the triangles there are. The GPU draws one model.
+//
+// HOW IT IS SEEN. The model is blended, its shapes in the order they were
+// painted, so shapes in one plane never fight over which is in front; on a
+// curve and pulled apart `update` puts the parts in order for the eye, the
+// far ones first. What is behind another model is hidden by it. It hides
+// nothing itself from other see-through models but by their order.
+//
+// WHAT IS NOT CARRIED (counted by `skipped`): pictures and rasters, a
+// blurred backdrop, a layer's opacity where its shapes overlap (each is given
+// the opacity), and gradients past the 900th. Edges are smoothed by the
+// engine's own means (MSAA, TAA), not by ae2d's.
+
+import std.mem
+import std.floatarr
+import std.truetype
+import ae2d.scene
+import ae2d.outline
+import ae2d.paint
+import ae3d.core
+import ae3d.engine
+import ae3d.engine (Engine)
+import ae3d.geometry
+import ae3d.scene2d
+import ae3d.scene2d (Layer)
+import ae3d.polycut
+import ae3d.polycut (Cutter)
+
+exports (
+    Shapes, pageshapes_new, pageshapes_free, model, update,
+    flat, cylinder, flag, apart, detail, lit,
+    at, triangles, skipped, cuts,
+    TOGETHER, BY_ITEM, BY_ID
+)
+
+extern malloc(size: long) -> ptr
+extern calloc(count: int, size: int) -> ptr
+extern realloc(p: ptr, size: long) -> ptr
+extern free(p: ptr)
+extern cos(x: float) -> float
+extern sin(x: float) -> float
+extern atan2(y: float, x: float) -> float
+extern sqrt(x: float) -> float
+extern fabs(x: float) -> float
+extern floor(x: float) -> float
+
+const TOGETHER = 0
+const BY_ITEM = 1
+const BY_ID = 2
+
+const FLAT = 0
+const ROUND = 1
+const WAVES = 2
+
+const TURN = 6.283185307179586
+
+// The colours are a picture: a plain colour is a cell of it, a gradient a
+// tile. A triangle's corners say where in it they are.
+const SIDE = 1024
+const CELL = 4
+const TILE = 64
+const MOST_HIGH = 4096
+
+// A triangle: three corners of page x, y and picture x, y; then its step, its
+// item and its strip.
+const TRI = 15
+
+struct Rows {
+    at: ptr              // float[]
+    count: int
+    room: int
+}
+
+struct Shapes {
+    page: ptr            // *Layer, the program's
+    model: ptr           // *Model
+    unit: float          // metres to a unit of the page
+    form: int
+    radius: float
+    high: float          // a flag's wave: half its height, its length, how far on it is
+    length: float
+    phase: float
+    gap: float
+    how: int
+    fine: float          // outline points: see `detail`
+    glows: bool
+    paint: int           // the colours' picture, 0 until made
+    paint_high: int
+    colours: ptr         // its bytes: straight RGBA
+    seen: int            // which change of the page these are of (scene2d.refresh's count)
+    whole: Rows          // the page's triangles
+    parts: Rows          // the same, cut into strips where the surface bends
+    steps: int
+    strips: int
+    start: ptr           // int[steps * strips + 1]: where a group's triangles start in `sorted`
+    sorted: ptr          // int[]: triangles by group
+    order: ptr           // int[strips * 2]: the strips far to near, and whether each is seen from behind
+    groups: int
+    corners: ptr         // f32[9] a corner, as a mesh has them
+    index: ptr           // int[3] a triangle
+    stale: int           // what is to be done again: see NEW_*
+    skips: int
+    cuts: int            // how many times the page was cut
+}
+
+// Each means those under it too.
+const NEW_ORDER = 1
+const NEW_PLACE = 2
+const NEW_STRIPS = 3
+const NEW_SHAPES = 4
+
+fn stale(s: *Shapes, what: int) { if s.stale < what { s.stale = what } }
+
+fn push(r: *Rows, v: float) {
+    if r.count + 1 > r.room {
+        r.room = r.room * 2 + 1024
+        r.at = realloc(r.at, (r.room as long) * 8)
+    }
+    r.count = r.count + 1
+    (r.at as float[])[0..r.count][r.count - 1] = v
+}
+
+fn val(r: *Rows, k: int) -> float { return (r.at as float[])[0..r.count][k] }
+
+// The page as shapes, `across` metres wide. The page is the program's, and is
+// to outlive this. Null with no page or no width.
+pageshapes_new(page: *Layer, across: float) -> *Shapes {
+    if page == null || across <= 0.0 { return null }
+    s = calloc(1, sizeof(Shapes)) as *Shapes
+    s.page = page as ptr
+    s.unit = across / (scene2d.width(page) as float)
+    s.fine = 2.0
+    s.glows = true
+    s.radius = 1.0
+    s.length = 1.0
+    s.steps = 1
+    s.strips = 1
+    s.seen = 0 - 1
+    s.stale = NEW_SHAPES
+    m = core.model_new()
+    core.model_ensure_material(m)
+    core.material_set_blend(m.material, core.BLEND_ALPHA)
+    core.model_set_double_sided(m, true)
+    s.model = m as ptr
+    build(s, core.vec3(0.0, 0.0, 1000000.0))
+    return s
+}
+
+// The shapes gone, before the engine is freed. The model is not: it is the
+// engine's once given to engine.object, else the program's to free.
+pageshapes_free(s: *Shapes) {
+    if s == null { return }
+    page = s.page as *Layer
+    if s.paint != 0 { engine.texture_free(page.engine as *Engine, s.paint) }
+    free(s.colours)
+    free(s.whole.at)
+    free(s.parts.at)
+    free(s.start)
+    free(s.sorted)
+    free(s.order)
+    free(s.corners)
+    free(s.index)
+    free(s as ptr)
+}
+
+model(s: *Shapes) -> *Model { return s.model as *Model }
+
+// How many triangles it is, how many things of the page it does not show as
+// they are, and how many times the page has been cut into triangles.
+triangles(s: *Shapes) -> int { return s.parts.count / TRI }
+skipped(s: *Shapes) -> int { return s.skips }
+cuts(s: *Shapes) -> int { return s.cuts }
+
+flat(s: *Shapes) {
+    if s.form == FLAT { return }
+    s.form = FLAT
+    stale(s, NEW_STRIPS)
+}
+
+// Round the outside of a cylinder, its axis upright. A page wider than the
+// way round it laps over itself.
+cylinder(s: *Shapes, radius: float) {
+    if radius <= 0.0 || (s.form == ROUND && s.radius == radius) { return }
+    s.form = ROUND
+    s.radius = radius
+    stale(s, NEW_STRIPS)
+}
+
+// A flag: waves along its width, `high` metres either way, `length` from one
+// to the next, `phase` turns along (0 to 1 is once). Call it with the phase
+// moved on and it waves.
+flag(s: *Shapes, high: float, length: float, phase: float) {
+    if length <= 0.0 { return }
+    if s.form != WAVES || s.length != length { stale(s, NEW_STRIPS) }
+    if s.high != high || s.phase != phase { stale(s, NEW_PLACE) }
+    s.form = WAVES
+    s.high = high
+    s.length = length
+    s.phase = phase
+}
+
+// Pulled apart into the stack it was painted as: every shape (BY_ITEM), or
+// every run of shapes of one scene.scene_id (BY_ID: the groups of a picture,
+// each whole), `gap` metres before the one under it. TOGETHER, or a gap of 0,
+// is the page again.
+apart(s: *Shapes, gap: float, how: int) {
+    if s.how != how { stale(s, NEW_SHAPES) }
+    if s.gap != gap { stale(s, NEW_PLACE) }
+    s.how = how
+    s.gap = gap
+}
+
+// How finely circles and letters are cut: as for a page drawn this many
+// times its size. 2 until said; more for a camera that comes very close.
+detail(s: *Shapes, times: float) {
+    if times <= 0.0 || times == s.fine { return }
+    s.fine = times
+    stale(s, NEW_SHAPES)
+}
+
+// Lit and shadowed by the world, as paint is, or (false, as it starts) giving
+// its own light, as a screen does.
+lit(s: *Shapes, on: bool) {
+    if s.glows == !on { return }
+    s.glows = !on
+    wear(s)
+}
+
+fn wear(s: *Shapes) {
+    m = s.model as *Model
+    if s.paint == 0 { return }
+    core.material_set_texture_id(m.material, s.paint)
+    if s.glows {
+        core.material_show_light(m.material, s.paint)
+    } else {
+        core.material_set_emissive_id(m.material, 0)
+        m.material.emissive = core.vec3(0.0, 0.0, 0.0)
+        m.material.diffuse = core.vec3(1.0, 1.0, 1.0)
+    }
+}
+
+// --- the page's shapes --------------------------------------------------------
+
+struct Pen {
+    s: *Shapes
+    scene: ptr
+    cutter: *Cutter
+    ol: ptr              // ae2d.outline's
+    pts: ptr             // floatarr
+    face_out: bool       // an outline went past the page's edge
+    set: int
+}
+
+fn stretch(a: float, b: float, c: float, d: float) -> float { return sqrt(fabs(a * d - b * c)) }
+
+// What the outline holds, into the cutter.
+fn pour(p: *Pen) {
+    lines = outline.outline_lines(p.ol)
+    k = 1.0 / outline.outline_scale(p.ol)
+    page = p.s.page as *Layer
+    w = scene2d.width(page) as float
+    h = scene2d.height(page) as float
+    for i in 0..outline.outline_count(p.ol) {
+        x0 = floatarr.get_unchecked(lines, i * 4) * k
+        y0 = floatarr.get_unchecked(lines, i * 4 + 1) * k
+        x1 = floatarr.get_unchecked(lines, i * 4 + 2) * k
+        y1 = floatarr.get_unchecked(lines, i * 4 + 3) * k
+        polycut.line(p.cutter, x0, y0, x1, y1, p.set)
+        if x0 < 0.0 || y0 < 0.0 || x1 < 0.0 || y1 < 0.0 || x0 > w || x1 > w || y0 > h || y1 > h { p.face_out = true }
+    }
+    outline.outline_reset(p.ol)
+}
+
+// A path's points where its transform puts them, in p.pts.
+fn points(p: *Pen, g: int, xf: int) {
+    f = scene.scene_floats(p.scene)
+    from = floatarr.get_unchecked(f, g + 7) as int
+    n = floatarr.get_unchecked(f, g + 5) as int
+    if n * 2 > floatarr.floatarr_size(p.pts) {
+        floatarr.floatarr_free(p.pts)
+        p.pts, _e = floatarr.new(n * 4)
+    }
+    a = 1.0
+    b = 0.0
+    c = 0.0
+    d = 1.0
+    e = 0.0
+    q = 0.0
+    if xf > 0 { a, b, c, d, e, q = scene.scene_world(p.scene, xf) }
+    for i in 0..n {
+        x = floatarr.get_unchecked(f, from + i * 2)
+        y = floatarr.get_unchecked(f, from + i * 2 + 1)
+        floatarr.set_unchecked(p.pts, i * 2, a * x + c * y + e)
+        floatarr.set_unchecked(p.pts, i * 2 + 1, b * x + d * y + q)
+    }
+}
+
+fn path(p: *Pen, g: int, xf: int) {
+    if g < 0 { return }
+    points(p, g, xf)
+    f = scene.scene_floats(p.scene)
+    for k in 0..(floatarr.get_unchecked(f, g + 6) as int) {
+        outline.outline_fill(p.ol, p.pts, floatarr.get_unchecked(f, g + 8 + k * 3) as int, floatarr.get_unchecked(f, g + 9 + k * 3) as int)
+    }
+    pour(p)
+}
+
+fn stroke(p: *Pen, i: int) {
+    f = scene.scene_floats(p.scene)
+    xf = scene.scene_item_xf(p.scene, i)
+    g = scene.scene_item_geom(p.scene, i)
+    aux = scene.scene_item_aux(p.scene, i)
+    flags = scene.scene_flags(p.scene, i)
+    wide = floatarr.get_unchecked(f, aux)
+    if xf > 0 {
+        a, b, c, d, _e, _q = scene.scene_world(p.scene, xf)
+        wide = wide * stretch(a, b, c, d)
+    }
+    points(p, g, xf)
+    for k in 0..(floatarr.get_unchecked(f, g + 6) as int) {
+        closed = 0
+        if floatarr.get_unchecked(f, g + 10 + k * 3) != 0.0 { closed = 1 }
+        outline.outline_stroke(p.ol, p.pts, floatarr.get_unchecked(f, g + 8 + k * 3) as int, floatarr.get_unchecked(f, g + 9 + k * 3) as int,
+                               closed, wide, (flags >> scene.CAP_SHIFT) & 3, (flags >> scene.JOIN_SHIFT) & 3, floatarr.get_unchecked(f, aux + 1))
+    }
+    pour(p)
+}
+
+// An arc of the ellipse about (cx, cy), `from` to `to` in turns, its points
+// where the transform puts them; `n` is the outline's next point, given back.
+fn arc(p: *Pen, xf: int, n: int, cx: float, cy: float, rx: float, ry: float, from: float, to: float, chords: int, closing: bool) -> int {
+    a = 1.0
+    b = 0.0
+    c = 0.0
+    d = 1.0
+    e = 0.0
+    q = 0.0
+    if xf > 0 { a, b, c, d, e, q = scene.scene_world(p.scene, xf) }
+    last = chords
+    if closing { last = chords - 1 }
+    for k in 0..(last + 1) {
+        turn = (from + (to - from) * (k as float) / (chords as float)) * TURN
+        x = cx + rx * cos(turn)
+        y = cy + ry * sin(turn)
+        outline.outline_point(p.ol, n + k, a * x + c * y + e, b * x + d * y + q)
+    }
+    return n + last + 1
+}
+
+fn scale_of(p: *Pen, xf: int) -> float {
+    if xf <= 0 { return 1.0 }
+    a, b, c, d, _e, _q = scene.scene_world(p.scene, xf)
+    return stretch(a, b, c, d)
+}
+
+fn rect(p: *Pen, i: int) {
+    f = scene.scene_floats(p.scene)
+    g = scene.scene_item_geom(p.scene, i)
+    xf = scene.scene_item_xf(p.scene, i)
+    x0 = floatarr.get_unchecked(f, g + 4)
+    y0 = floatarr.get_unchecked(f, g + 5)
+    x1 = floatarr.get_unchecked(f, g + 6)
+    y1 = floatarr.get_unchecked(f, g + 7)
+    rx = floatarr.get_unchecked(f, g + 8)
+    ry = floatarr.get_unchecked(f, g + 9)
+    if x1 < x0 { t = x0; x0 = x1; x1 = t }
+    if y1 < y0 { u = y0; y0 = y1; y1 = u }
+    if rx <= 0.0 || ry <= 0.0 { rx = 0.0; ry = 0.0 }
+    if rx > (x1 - x0) * 0.5 { rx = (x1 - x0) * 0.5 }
+    if ry > (y1 - y0) * 0.5 { ry = (y1 - y0) * 0.5 }
+    chords = 1
+    if rx > 0.0 {
+        big = rx
+        if ry > big { big = ry }
+        chords = (big * p.s.fine * scale_of(p, xf) * 0.4) as int + 3
+        if chords > 64 { chords = 64 }
+    }
+    n = arc(p, xf, 0, x1 - rx, y0 + ry, rx, ry, 0.0 - 0.25, 0.0, chords, rx <= 0.0)
+    n = arc(p, xf, n, x1 - rx, y1 - ry, rx, ry, 0.0, 0.25, chords, rx <= 0.0)
+    n = arc(p, xf, n, x0 + rx, y1 - ry, rx, ry, 0.25, 0.5, chords, rx <= 0.0)
+    n = arc(p, xf, n, x0 + rx, y0 + ry, rx, ry, 0.5, 0.75, chords, rx <= 0.0)
+    outline.outline_close(p.ol, n, 1)
+    pour(p)
+}
+
+fn disc(p: *Pen, i: int, ring: bool) {
+    f = scene.scene_floats(p.scene)
+    g = scene.scene_item_geom(p.scene, i)
+    xf = scene.scene_item_xf(p.scene, i)
+    cx = floatarr.get_unchecked(f, g + 4)
+    cy = floatarr.get_unchecked(f, g + 5)
+    r = floatarr.get_unchecked(f, g + 6)
+    half = 0.0
+    if ring { half = floatarr.get_unchecked(f, g + 7) * 0.5 }
+    if r + half <= 0.0 { return }
+    chords = ((r + half) * p.s.fine * scale_of(p, xf) * 1.5) as int + 12
+    if chords > 256 { chords = 256 }
+    n = arc(p, xf, 0, cx, cy, r + half, r + half, 0.0, 1.0, chords, true)
+    outline.outline_close(p.ol, n, 1)
+    if ring && r > half {
+        inner = outline.outline_count(p.ol)
+        n = arc(p, xf, 0, cx, cy, r - half, r - half, 0.0, 1.0, chords, true)
+        outline.outline_close(p.ol, n, 1)
+        outline.outline_reverse_from(p.ol, inner)
+    }
+    pour(p)
+}
+
+// A run of text's letters: the font's own outlines, as scene2d.text puts them.
+fn glyph_run(p: *Pen, i: int) -> bool {
+    f = scene.scene_floats(p.scene)
+    g = scene.scene_item_geom(p.scene, i)
+    xf = scene.scene_item_xf(p.scene, i)
+    res = scene.scene_item_res(p.scene, i)
+    face = scene.scene_res_ptr(p.scene, res) as *Typeface
+    if face == null || face.units_per_em <= 0 { return false }
+    x = floatarr.get_unchecked(f, g + 4)
+    y = floatarr.get_unchecked(f, g + 5)
+    k = floatarr.get_unchecked(f, g + 6) / (face.units_per_em as float)
+    a = 1.0
+    b = 0.0
+    c = 0.0
+    d = 1.0
+    e = 0.0
+    q = 0.0
+    if xf > 0 { a, b, c, d, e, q = scene.scene_world(p.scene, xf) }
+    // A tenth of a pixel of the page as `detail` has it.
+    stray = 0.1 / (k * stretch(a, b, c, d) * p.s.fine + 0.000001)
+    for n in 0..(floatarr.get_unchecked(f, g + 7) as int) {
+        o = truetype.outline(face, floatarr.get_unchecked(f, g + 8 + n * 2) as int, 1.0, stray)
+        if o == null { continue }
+        pen = floatarr.get_unchecked(f, g + 9 + n * 2)
+        ends = (o.segments as float[])[0..(o.count * 4)]
+        for j in 0..o.count {
+            x0 = x + (pen + ends[j * 4]) * k
+            y0 = y - ends[j * 4 + 1] * k
+            x1 = x + (pen + ends[j * 4 + 2]) * k
+            y1 = y - ends[j * 4 + 3] * k
+            outline.outline_line(p.ol, a * x0 + c * y0 + e, b * x0 + d * y0 + q, a * x1 + c * y1 + e, b * x1 + d * y1 + q)
+        }
+        truetype.outline_free(o)
+    }
+    pour(p)
+    return true
+}
+
+// The clips an item is drawn through, a set each from 1 on, and the page
+// itself where the item goes past it: how many sets there are.
+fn clips(p: *Pen, i: int) -> int {
+    sets = 1
+    past = p.face_out
+    c = scene.scene_item_clip(p.scene, i)
+    while c > 0 && sets < polycut.MOST_SETS - 1 {
+        p.set = sets
+        path(p, scene.scene_clip_geom(p.scene, c), scene.scene_clip_xf(p.scene, c))
+        polycut.rule(p.cutter, sets, scene.scene_clip_rule(p.scene, c) == 1)
+        sets = sets + 1
+        c = scene.scene_clip_parent(p.scene, c)
+    }
+    if c > 0 { p.s.skips = p.s.skips + 1 }
+    if past {
+        page = p.s.page as *Layer
+        w = scene2d.width(page) as float
+        h = scene2d.height(page) as float
+        polycut.line(p.cutter, 0.0, 0.0, w, 0.0, sets)
+        polycut.line(p.cutter, w, 0.0, w, h, sets)
+        polycut.line(p.cutter, w, h, 0.0, h, sets)
+        polycut.line(p.cutter, 0.0, h, 0.0, 0.0, sets)
+        sets = sets + 1
+    }
+    return sets
+}
+
+// --- colours ------------------------------------------------------------------
+
+fn byte_of(v: float) -> int {
+    if v <= 0.0 { return 0 }
+    if v >= 255.0 { return 255 }
+    return (v + 0.5) as int
+}
+
+fn dab(s: *Shapes, x: int, y: int, r: float, g: float, b: float, a: float) {
+    i = (y * SIDE + x) * 4
+    mem.set_uint8(s.colours, i, byte_of(r))
+    mem.set_uint8(s.colours, i + 1, byte_of(g))
+    mem.set_uint8(s.colours, i + 2, byte_of(b))
+    mem.set_uint8(s.colours, i + 3, byte_of(a * 255.0))
+}
+
+fn cell(s: *Shapes, n: int, r: float, g: float, b: float, a: float) -> (float, float) {
+    x = (n % (SIDE / CELL)) * CELL
+    y = (n / (SIDE / CELL)) * CELL
+    for q in 0..(CELL * CELL) { dab(s, x + q % CELL, y + q / CELL, r, g, b, a) }
+    return (x as float) + (CELL as float) * 0.5, (y as float) + (CELL as float) * 0.5
+}
+
+// Where a corner's colour is in the picture: u = a x + b y + c, v = d x + e y + f.
+struct Dye {
+    a: float
+    b: float
+    c: float
+    d: float
+    e: float
+    f: float
+}
+
+// A gradient's tile, over the box the item's triangles are in: along the
+// gradient for a linear one, the box itself for a radial one.
+fn tile(s: *Shapes, sc: ptr, i: int, x: int, y: int, alpha: float, x0: float, y0: float, x1: float, y1: float) -> Dye {
+    f = scene.scene_floats(sc)
+    o = scene.scene_paint_at(sc, scene.scene_item_paint(sc, i))
+    xf = scene.scene_item_xf(sc, i)
+    a = 1.0
+    b = 0.0
+    c = 0.0
+    d = 1.0
+    e = 0.0
+    q = 0.0
+    if xf > 0 { a, b, c, d, e, q = scene.scene_world(sc, xf) }
+    pt = paint.paint_new()
+    for k in 0..(floatarr.get_unchecked(f, o + 2) as int) {
+        at = o + 16 + k * 5
+        _k = paint.paint_stop(pt, floatarr.get_unchecked(f, at), floatarr.get_unchecked(f, at + 1), floatarr.get_unchecked(f, at + 2),
+                              floatarr.get_unchecked(f, at + 3), floatarr.get_unchecked(f, at + 4))
+    }
+    spread = floatarr.get_unchecked(f, o + 1) as int
+    g1 = floatarr.get_unchecked(f, o + 7)
+    g2 = floatarr.get_unchecked(f, o + 8)
+    g3 = floatarr.get_unchecked(f, o + 9)
+    g4 = floatarr.get_unchecked(f, o + 10)
+    span = (TILE - 1) as float
+    dye = Dye { a: 0.0, b: 0.0, c: (x as float) + 0.5, d: 0.0, e: 0.0, f: (y as float) + (TILE as float) * 0.5 }
+    cx = a * g1 + c * g2 + e
+    cy = b * g1 + d * g2 + q
+    if (floatarr.get_unchecked(f, o) as int) == 1 {
+        dx = a * g3 + c * g4 + e - cx
+        dy = b * g3 + d * g4 + q - cy
+        paint.paint_linear(pt, cx, cy, cx + dx, cy + dy, spread)
+        square = dx * dx + dy * dy
+        low = 0.0
+        high = 0.0
+        if square > 0.0 {
+            for k in 0..4 {
+                px = x0
+                py = y0
+                if (k & 1) == 1 { px = x1 }
+                if k >= 2 { py = y1 }
+                t = ((px - cx) * dx + (py - cy) * dy) / square
+                if k == 0 || t < low { low = t }
+                if k == 0 || t > high { high = t }
+            }
+        }
+        for k in 0..TILE {
+            t = low + (high - low) * (k as float) / span
+            paint.paint_at(pt, cx + dx * t, cy + dy * t)
+            for row in 0..TILE { dab(s, x + k, y + row, paint.paint_r(pt), paint.paint_g(pt), paint.paint_b(pt), paint.paint_a(pt) * alpha) }
+        }
+        if high > low {
+            dye.a = span * dx / (square * (high - low))
+            dye.b = span * dy / (square * (high - low))
+            dye.c = dye.c - dye.a * cx - dye.b * cy - span * low / (high - low)
+        }
+    } else {
+        grow = stretch(a, b, c, d)
+        fx = floatarr.get_unchecked(f, o + 12)
+        fy = floatarr.get_unchecked(f, o + 13)
+        paint.paint_radial(pt, cx, cy, g3 * grow, g4 * grow, floatarr.get_unchecked(f, o + 11) + atan2(b, a) * 360.0 / TURN,
+                           a * fx + c * fy + e, b * fx + d * fy + q, spread)
+        wide = x1 - x0
+        tall = y1 - y0
+        for n in 0..(TILE * TILE) {
+            paint.paint_at(pt, x0 + wide * ((n % TILE) as float) / span, y0 + tall * ((n / TILE) as float) / span)
+            dab(s, x + n % TILE, y + n / TILE, paint.paint_r(pt), paint.paint_g(pt), paint.paint_b(pt), paint.paint_a(pt) * alpha)
+        }
+        if wide > 0.0 { dye.a = span / wide }
+        if tall > 0.0 { dye.e = span / tall }
+        dye.c = dye.c - dye.a * x0
+        dye.f = (y as float) + 0.5 - dye.e * y0
+    }
+    paint.paint_free(pt)
+    return dye
+}
+
+// --- the page into triangles ----------------------------------------------------
+
+fn drawn_kind(kind: int) -> bool {
+    return kind == scene.FILL || kind == scene.STROKE || kind == scene.RECT || kind == scene.DISC || kind == scene.RING || kind == scene.GLYPHS
+}
+
+fn cut_page(s: *Shapes) {
+    page = s.page as *Layer
+    sc = scene2d.scene(page)
+    f = scene.scene_floats(sc)
+    items = scene.scene_count(sc)
+    s.whole.count = 0
+    s.skips = 0
+    s.cuts = s.cuts + 1
+
+    // How big a picture the colours need: a cell a plain colour, a tile a gradient.
+    plain = 0
+    graded = 0
+    for i in 0..items {
+        if !drawn_kind(scene.scene_kind(sc, i)) || scene.scene_item_paint(sc, i) < 0 { continue }
+        if (floatarr.get_unchecked(f, scene.scene_paint_at(sc, scene.scene_item_paint(sc, i))) as int) == 0 { plain = plain + 1 } else { graded = graded + 1 }
+    }
+    first_tile = ((plain * CELL + SIDE - 1) / SIDE * CELL + TILE - 1) / TILE * TILE
+    if first_tile == 0 { first_tile = TILE }
+    high = first_tile + (graded + SIDE / TILE - 1) / (SIDE / TILE) * TILE
+    side = 64
+    while side < high && side < MOST_HIGH { side = side * 2 }
+    if s.colours == null || side > s.paint_high {
+        if s.paint != 0 { engine.texture_free(page.engine as *Engine, s.paint) }
+        s.paint = 0
+        free(s.colours)
+        s.colours = calloc(SIDE * side, 4)
+        s.paint_high = side
+    }
+
+    ol = outline.outline_new()
+    outline.outline_set_scale(ol, s.fine)
+    pts, _e = floatarr.new(256)
+    pen = Pen { s: s, scene: sc, cutter: polycut.new(), ol: ol, pts: pts, face_out: false, set: 0 }
+    alphas = Rows { at: null, count: 0, room: 0 }        // the layers open now: the opacity in each
+    push(&alphas, 1.0)
+    colour = 0
+    grade = 0
+    step = 0 - 1
+    long was = 0 - 1
+    for i in 0..items {
+        kind = scene.scene_kind(sc, i)
+        flags = scene.scene_flags(sc, i)
+        alpha = val(&alphas, alphas.count - 1)
+        if kind == scene.GONE { continue }
+        if kind == scene.LAYER {
+            own = floatarr.get_unchecked(f, scene.scene_item_aux(sc, i))
+            if (flags & scene.F_HIDDEN) != 0 { own = 0.0 }
+            if own < 1.0 && own > 0.0 { s.skips = s.skips + 1 }
+            push(&alphas, alpha * own)
+            continue
+        }
+        if kind == scene.LAYER_END {
+            if alphas.count > 1 { alphas.count = alphas.count - 1 }
+            continue
+        }
+        if (flags & scene.F_HIDDEN) != 0 || alpha <= 0.0 { continue }
+        if !drawn_kind(kind) {
+            s.skips = s.skips + 1
+            continue
+        }
+        pn = scene.scene_item_paint(sc, i)
+        if pn < 0 { continue }
+        polycut.clear(pen.cutter)
+        pen.face_out = false
+        pen.set = 0
+        if kind == scene.FILL {
+            path(&pen, scene.scene_item_geom(sc, i), scene.scene_item_xf(sc, i))
+            polycut.rule(pen.cutter, 0, (flags & scene.F_EVENODD) != 0)
+        }
+        if kind == scene.STROKE { stroke(&pen, i) }
+        if kind == scene.RECT { rect(&pen, i) }
+        if kind == scene.DISC { disc(&pen, i, false) }
+        if kind == scene.RING { disc(&pen, i, true) }
+        if kind == scene.GLYPHS && !glyph_run(&pen, i) { s.skips = s.skips + 1 }
+        n = polycut.cut(pen.cutter, clips(&pen, i))
+        if s.how == BY_ITEM { step = step + 1 }
+        if s.how == BY_ID && (step < 0 || scene.scene_item_id(sc, i) != was) {
+            step = step + 1
+            was = scene.scene_item_id(sc, i)
+        }
+        if s.how == TOGETHER { step = 0 }
+        if n == 0 { continue }
+
+        o = scene.scene_paint_at(sc, pn)
+        dye = Dye { a: 0.0, b: 0.0, c: 0.0, d: 0.0, e: 0.0, f: 0.0 }
+        ty = first_tile + grade / (SIDE / TILE) * TILE
+        if (floatarr.get_unchecked(f, o) as int) != 0 && ty + TILE <= s.paint_high && (floatarr.get_unchecked(f, o + 2) as int) > 0 {
+            x0 = 0.0
+            y0 = 0.0
+            x1 = 0.0
+            y1 = 0.0
+            for k in 0..n {
+                ax, ay, bx, by, cx, cy = polycut.triangle(pen.cutter, k)
+                if k == 0 { x0 = ax; x1 = ax; y0 = ay; y1 = ay }
+                x0 = least(x0, ax, bx, cx)
+                y0 = least(y0, ay, by, cy)
+                x1 = 0.0 - least(0.0 - x1, 0.0 - ax, 0.0 - bx, 0.0 - cx)
+                y1 = 0.0 - least(0.0 - y1, 0.0 - ay, 0.0 - by, 0.0 - cy)
+            }
+            dye = tile(s, sc, i, grade % (SIDE / TILE) * TILE, ty, alpha, x0, y0, x1, y1)
+            grade = grade + 1
+        } else {
+            at = o + 3
+            alpha_is = alpha
+            if (floatarr.get_unchecked(f, o) as int) != 0 {
+                s.skips = s.skips + 1
+                if (floatarr.get_unchecked(f, o + 2) as int) == 0 { continue }
+                at = o + 17
+                alpha_is = alpha / 255.0
+            }
+            dye.c, dye.f = cell(s, colour, floatarr.get_unchecked(f, at), floatarr.get_unchecked(f, at + 1), floatarr.get_unchecked(f, at + 2),
+                                floatarr.get_unchecked(f, at + 3) * alpha_is)
+            colour = colour + 1
+        }
+        for k in 0..n {
+            ax, ay, bx, by, cx, cy = polycut.triangle(pen.cutter, k)
+            corner(s, &dye, ax, ay)
+            corner(s, &dye, bx, by)
+            corner(s, &dye, cx, cy)
+            push(&s.whole, step as float)
+            push(&s.whole, i as float)
+            push(&s.whole, 0.0)
+        }
+    }
+    s.steps = step + 1
+    if s.steps < 1 { s.steps = 1 }
+    free(alphas.at)
+    outline.outline_free(ol)
+    floatarr.floatarr_free(pen.pts)
+    polycut.free(pen.cutter)
+}
+
+fn least(a: float, b: float, c: float, d: float) -> float {
+    m = a
+    if b < m { m = b }
+    if c < m { m = c }
+    if d < m { m = d }
+    return m
+}
+
+fn corner(s: *Shapes, dye: *Dye, x: float, y: float) {
+    push(&s.whole, x)
+    push(&s.whole, y)
+    push(&s.whole, dye.a * x + dye.b * y + dye.c)
+    push(&s.whole, dye.d * x + dye.e * y + dye.f)
+}
+
+fn send_colours(s: *Shapes) {
+    page = s.page as *Layer
+    e = page.engine as *Engine
+    if s.paint != 0 {
+        _ok = engine.paint_update(e, s.paint, SIDE, s.paint_high, s.colours)
+        return
+    }
+    s.paint = engine.paint_new(e, SIDE, s.paint_high, s.colours)
+    wear(s)
+}
+
+// --- strips, where it bends ---------------------------------------------------------
+
+// How wide a strip of the page is, in its own units: 0 when it does not bend.
+fn strip_wide(s: *Shapes) -> float {
+    if s.form == ROUND { return s.radius * TURN / 96.0 / s.unit }
+    if s.form == WAVES { return s.length / 32.0 / s.unit }
+    return 0.0
+}
+
+fn cut_strips(s: *Shapes) {
+    page = s.page as *Layer
+    s.parts.count = 0
+    wide = strip_wide(s)
+    s.strips = 1
+    if wide > 0.0 { s.strips = floor((scene2d.width(page) as float) / wide) as int + 1 }
+    n = s.whole.count / TRI
+    for k in 0..n {
+        v = (s.whole.at as float[])[0..s.whole.count][k * TRI..(k + 1) * TRI]
+        if s.strips == 1 {
+            for q in 0..TRI { push(&s.parts, v[q]) }
+            continue
+        }
+        x0 = least(v[0], v[4], v[8], v[8])
+        x1 = 0.0 - least(0.0 - v[0], 0.0 - v[4], 0.0 - v[8], 0.0 - v[8])
+        a = floor(x0 / wide) as int
+        b = floor(x1 / wide) as int
+        if a < 0 { a = 0 }
+        if b >= s.strips { b = s.strips - 1 }
+        for strip in a..(b + 1) { cut_strip(s, v, strip, (strip as float) * wide, ((strip + 1) as float) * wide) }
+    }
+}
+
+// The part of a triangle between two upright lines, as triangles.
+fn cut_strip(s: *Shapes, v: float[], strip: int, from: float, to: float) {
+    float[32] had
+    float[32] kept
+    for q in 0..12 { had[q] = v[q] }
+    n = 3
+    for side in 0..2 {
+        out = 0
+        for q in 0..n {
+            j = (q + 1) % n
+            a = from - had[q * 4]
+            b = from - had[j * 4]
+            edge = from
+            if side == 1 {
+                a = had[q * 4] - to
+                b = had[j * 4] - to
+                edge = to
+            }
+            if a <= 0.0 {
+                for c in 0..4 { kept[out * 4 + c] = had[q * 4 + c] }
+                out = out + 1
+            }
+            if (a < 0.0 && b > 0.0) || (a > 0.0 && b < 0.0) {
+                // From the upper end, whichever triangle asks: neighbours get one place.
+                p = q
+                r = j
+                if had[r * 4 + 1] < had[p * 4 + 1] || (had[r * 4 + 1] == had[p * 4 + 1] && had[r * 4] < had[p * 4]) { p = j; r = q }
+                t = (edge - had[p * 4]) / (had[r * 4] - had[p * 4])
+                for c in 0..4 { kept[out * 4 + c] = had[p * 4 + c] + (had[r * 4 + c] - had[p * 4 + c]) * t }
+                kept[out * 4] = edge
+                out = out + 1
+            }
+        }
+        n = out
+        for q in 0..(n * 4) { had[q] = kept[q] }
+        if n < 3 { return }
+    }
+    for q in 1..(n - 1) {
+        for c in 0..4 { push(&s.parts, had[c]) }
+        for c in 0..4 { push(&s.parts, had[q * 4 + c]) }
+        for c in 0..4 { push(&s.parts, had[(q + 1) * 4 + c]) }
+        push(&s.parts, v[12])
+        push(&s.parts, v[13])
+        push(&s.parts, strip as float)
+    }
+}
+
+// The triangles by the strip and the step they are in, each group in the
+// order it was painted.
+fn sort_groups(s: *Shapes) {
+    n = s.parts.count / TRI
+    groups = s.strips * s.steps
+    free(s.start)
+    free(s.sorted)
+    free(s.order)
+    free(s.corners)
+    free(s.index)
+    s.start = calloc(groups + 2, 4)
+    s.sorted = calloc(n + 1, 4)
+    s.order = calloc(s.strips * 2, 4)
+    s.corners = calloc((n + 1) * 27, 4)
+    s.index = calloc((n + 1) * 3, 4)
+    s.groups = groups
+    for k in 0..n {
+        g = group_of(s, k)
+        mem.set_int(s.start, (g + 2) * 4, mem.get_int(s.start, (g + 2) * 4) + 1)
+    }
+    for g in 2..(groups + 2) { mem.set_int(s.start, g * 4, mem.get_int(s.start, g * 4) + mem.get_int(s.start, (g - 1) * 4)) }
+    for k in 0..n {
+        g = group_of(s, k)
+        to = mem.get_int(s.start, (g + 1) * 4)
+        mem.set_int(s.sorted, to * 4, k)
+        mem.set_int(s.start, (g + 1) * 4, to + 1)
+    }
+    for q in 0..s.strips { mem.set_int(s.order, q * 8, 0 - 1) }
+}
+
+fn group_of(s: *Shapes, k: int) -> int {
+    return (val(&s.parts, k * TRI + 14) as int) * s.steps + (val(&s.parts, k * TRI + 12) as int)
+}
+
+// --- in the world ---------------------------------------------------------------------
+
+// Where the page's (x, y) is in the model, `lift` metres out from the surface,
+// and which way the surface faces there.
+fn place(s: *Shapes, x: float, y: float, lift: float) -> (Vec3, Vec3) {
+    page = s.page as *Layer
+    u = (x - (scene2d.width(page) as float) * 0.5) * s.unit
+    v = ((scene2d.height(page) as float) * 0.5 - y) * s.unit
+    if s.form == ROUND {
+        a = u / s.radius
+        r = s.radius + lift
+        return core.vec3(r * sin(a), v, r * cos(a) - s.radius), core.vec3(sin(a), 0.0, cos(a))
+    }
+    if s.form == WAVES {
+        a = (u / s.length + s.phase) * TURN
+        slope = s.high * TURN / s.length * cos(a)
+        k = 1.0 / sqrt(1.0 + slope * slope)
+        out = core.vec3(0.0 - slope * k, 0.0, k)
+        return core.vec3(u + out.x * lift, v, s.high * sin(a) + out.z * lift), out
+    }
+    return core.vec3(u, v, lift), core.vec3(0.0, 0.0, 1.0)
+}
+
+fn put_corners(s: *Shapes) {
+    n = s.parts.count / TRI
+    v = (s.parts.at as float[])[0..s.parts.count]
+    to = (s.corners as f32[])[0..(n + 1) * 27]
+    wide = 1.0 / (SIDE as float)
+    tall = 1.0 / (s.paint_high as float)
+    for k in 0..n {
+        lift = s.gap * v[k * TRI + 12]
+        for q in 0..3 {
+            p, out = place(s, v[k * TRI + q * 4], v[k * TRI + q * 4 + 1], lift)
+            row = to[(k * 3 + q) * 9..(k * 3 + q + 1) * 9]
+            row[0] = p.x
+            row[1] = p.y
+            row[2] = p.z
+            row[3] = v[k * TRI + q * 4 + 2] * wide
+            row[4] = v[k * TRI + q * 4 + 3] * tall
+            row[5] = out.x
+            row[6] = out.y
+            row[7] = out.z
+            row[8] = 1.0
+        }
+    }
+}
+
+// The strips far to near for an eye there (in the model's own space), and
+// which are seen from behind, where the page's layers are to be drawn top
+// first. False when it is the order there is.
+fn sort_strips(s: *Shapes, eye: Vec3) -> bool {
+    page = s.page as *Layer
+    n = s.strips
+    order = calloc(n, 4)
+    away = malloc((n as long) * 8)
+    far = (away as float[])[0..n]
+    wide = strip_wide(s)
+    changed = false
+    for k in 0..n {
+        x = (scene2d.width(page) as float) * 0.5
+        if n > 1 { x = ((k as float) + 0.5) * wide }
+        p, _out = place(s, x, (scene2d.height(page) as float) * 0.5, 0.0)
+        dx = eye.x - p.x
+        dz = eye.z - p.z
+        d = dx * dx + dz * dz
+        j = k - 1
+        while j >= 0 && far[j] < d {
+            far[j + 1] = far[j]
+            mem.set_int(order, (j + 1) * 4, mem.get_int(order, j * 4))
+            j = j - 1
+        }
+        far[j + 1] = d
+        mem.set_int(order, (j + 1) * 4, k)
+    }
+    for k in 0..n {
+        strip = mem.get_int(order, k * 4)
+        x = (scene2d.width(page) as float) * 0.5
+        if n > 1 { x = ((strip as float) + 0.5) * wide }
+        p, out = place(s, x, (scene2d.height(page) as float) * 0.5, 0.0)
+        behind = 0
+        if s.gap * core.v3_dot(core.v3_sub(eye, p), out) < 0.0 { behind = 1 }
+        if mem.get_int(s.order, k * 8) != strip || mem.get_int(s.order, k * 8 + 4) != behind { changed = true }
+        mem.set_int(s.order, k * 8, strip)
+        mem.set_int(s.order, k * 8 + 4, behind)
+    }
+    free(order)
+    free(away)
+    return changed
+}
+
+fn put_index(s: *Shapes) {
+    to = 0
+    for k in 0..s.strips {
+        strip = mem.get_int(s.order, k * 8)
+        behind = mem.get_int(s.order, k * 8 + 4) == 1
+        for q in 0..s.steps {
+            step = q
+            if behind { step = s.steps - 1 - q }
+            g = strip * s.steps + step
+            for t in mem.get_int(s.start, g * 4)..mem.get_int(s.start, (g + 1) * 4) {
+                tri = mem.get_int(s.sorted, t * 4)
+                for c in 0..3 { mem.set_int(s.index, (to * 3 + c) * 4, tri * 3 + c) }
+                to = to + 1
+            }
+        }
+    }
+}
+
+fn build(s: *Shapes, eye: Vec3) {
+    m = s.model as *Model
+    if s.stale >= NEW_SHAPES {
+        scene.scene_settle(scene2d.scene(s.page as *Layer))
+        cut_page(s)
+        send_colours(s)
+    }
+    if s.stale >= NEW_STRIPS {
+        cut_strips(s)
+        sort_groups(s)
+    }
+    if s.stale >= NEW_PLACE { put_corners(s) }
+    turned = sort_strips(s, eye)
+    if turned || s.stale >= NEW_STRIPS { put_index(s) }
+    if !turned && s.stale < NEW_PLACE { return }
+    n = s.parts.count / TRI
+    many = n
+    // A page with nothing on it is a triangle of no size: a mesh has to have one.
+    if many == 0 { many = 1 }
+    mesh = core.model_mesh(m)
+    geometry.mesh_clear(mesh)
+    _ok = geometry.mesh_append_raw(mesh, s.corners, many * 3, s.index, many * 3)
+    core.model_geometry_changed(m)
+    core.model_recalculate_bounds(m)
+    s.stale = 0
+}
+
+// The page as it is now, seen from `eye` (the camera's place in the world):
+// every frame. What did not change is not done again.
+update(s: *Shapes, eye: Vec3) {
+    if s == null { return }
+    page = s.page as *Layer
+    // A page that is a texture too is drawn by scene2d, which then says what
+    // changed; one that is not is asked itself, and nothing is drawn.
+    if page.drawn {
+        _kind = scene2d.refresh(page)
+        if s.seen != page.change { stale(s, NEW_SHAPES) }
+        s.seen = page.change
+    } else {
+        sc = scene2d.scene(page)
+        scene.scene_settle(sc)
+        if scene.scene_damage_all(sc) == 1 || scene.scene_damage_count(sc) > 0 { stale(s, NEW_SHAPES) }
+        scene.scene_damage_clear(sc)
+    }
+    build(s, inward(s, eye))
+}
+
+// A place in the world as the model has it.
+fn inward(s: *Shapes, at: Vec3) -> Vec3 {
+    m = s.model as *Model
+    core.model_update_matrix(m)
+    p = core.quat_apply(core.quat_conjugate(m.world_rotation), core.v3_sub(at, m.world_position))
+    return core.vec3(p.x / m.world_scale.x, p.y / m.world_scale.y, p.z / m.world_scale.z)
+}
+
+// The shape a ray meets first, leaving `from` along `along` in the world: its
+// item in the page's scene and the place on the page, or -1. A place with
+// nothing painted on it is not there to be met. Whatever the surface.
+at(s: *Shapes, from: Vec3, along: Vec3) -> (int, float, float) {
+    if s == null { return 0 - 1, 0.0, 0.0 }
+    o = inward(s, from)
+    d = core.v3_sub(inward(s, core.v3_add(from, along)), o)
+    n = s.parts.count / TRI
+    c = (s.corners as f32[])[0..(n + 1) * 27]
+    v = (s.parts.at as float[])[0..s.parts.count]
+    found = 0 - 1
+    near = 0.0
+    fx = 0.0
+    fy = 0.0
+    for k in 0..n {
+        q = c[k * 27..(k + 1) * 27]
+        a = core.vec3(q[0], q[1], q[2])
+        e1 = core.v3_sub(core.vec3(q[9], q[10], q[11]), a)
+        e2 = core.v3_sub(core.vec3(q[18], q[19], q[20]), a)
+        h = core.v3_cross(d, e2)
+        det = core.v3_dot(e1, h)
+        if det == 0.0 { continue }
+        away = core.v3_sub(o, a)
+        i = core.v3_dot(away, h) / det
+        if i < 0.0 || i > 1.0 { continue }
+        g = core.v3_cross(away, e1)
+        j = core.v3_dot(d, g) / det
+        if j < 0.0 || i + j > 1.0 { continue }
+        t = core.v3_dot(e2, g) / det
+        if t < 0.0 { continue }
+        // In one plane the one painted last is on top.
+        item = v[k * TRI + 13] as int
+        slack = 0.00001 * (1.0 + t)
+        if found >= 0 && (t > near + slack || (t > near - slack && item <= found)) { continue }
+        found = item
+        near = t
+        fx = v[k * TRI] + (v[k * TRI + 4] - v[k * TRI]) * i + (v[k * TRI + 8] - v[k * TRI]) * j
+        fy = v[k * TRI + 1] + (v[k * TRI + 5] - v[k * TRI + 1]) * i + (v[k * TRI + 9] - v[k * TRI + 1]) * j
+    }
+    return found, fx, fy
+}
