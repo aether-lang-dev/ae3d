@@ -4262,10 +4262,13 @@ in one mesh and one draw:
 - The material's triplanar mapping and hex tile-breakup (#737) apply to
   every layer, and its variation and detail to the result.
 
-The layers are one sRGB array texture at binding 14 of the draw set: the
-colours in layers 0 to 3 and the normal maps in 4 to 7, each layer at the
-largest layer's size (smaller ones resampled to it, wrapping as they
-repeat). The normal maps are encoded for the sRGB read
+The layers are one sRGB array texture at binding 14 of the draw set: their
+colours and then their normal maps, each at the largest one's size (smaller
+ones resampled to it, wrapping as they repeat). It holds each file once,
+however many layers name it, and nothing for a layer without one: a colour is
+white then and a normal level. So two layers without normal maps take two
+pictures and not eight. Which picture each of the eight is goes with the draw
+in one word (`materialLayerPlaces`, four bits each). The normal maps are encoded for the sRGB read
 (`picture.encode_for_srgb`: each byte becomes the sRGB byte that reads
 back nearest it, within about a byte), so the sampler hands back what the
 file held; one array in place of two keeps the scene's pixel shader within
@@ -4281,7 +4284,10 @@ reads, not four. `tests/test_ground_layers.ae` covers:
 - a layer's normal map turning only its own surface;
 - triplanar layers read by position (a checker along a border on a mesh
   with no UVs);
-- hex tiling.
+- hex tiling;
+- what the array takes on the device by how many pictures the layers name, the
+  frame the same to the byte whether a file two layers share is held once or
+  twice.
 
 A scene file keeps a material's layers and blend depth, and the mesh file
 of a generated mesh (a terrain) keeps its second UV, colours and layer
