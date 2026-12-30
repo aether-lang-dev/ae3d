@@ -89,7 +89,7 @@ low = core.v3_add(core.vec3(0.0, 0.4, 0.0), core.v3_mul(ahead, 0.6))
 ikrig.body_set(b, ikrig.BODY_HAND_L, low, 1.0)         // low and ahead: the spine bends, then the hips
 ```
 
-- **The whole body** (`body_new`, `body_set`, `animator.set_body`): four ends with points and weights. What the hands cannot reach from the shoulders bends the spine toward them (a chain from the pelvis to the chest, within `SPINE_CONE` 0.35 rad a joint), what is still out of reach moves the pelvis as far as the held feet let it, then each limb is solved onto its point. A foot keeps its turn on the ground; a hand is given a place and no turn, so it goes with its forearm (`limb_solve_place`), and `hands_hold` turns it. Kept turned in the world instead, a hand reaching ahead of a bent trunk was asked 115 to 150 degrees back off its forearm, whose twist wound up and was let go half round in a step, 188 rad/s (#2144).
+- **The whole body** (`body_new`, `body_set`, `animator.set_body`): four ends with points and weights. What the hands cannot reach from the shoulders bends the spine toward them (a chain from the pelvis to the chest, within `SPINE_CONE` 0.35 rad a joint), what is still out of reach moves the pelvis as far as the held feet let it, then each limb is solved onto its point. A foot keeps its turn on the ground; a hand is given a place and no turn, so it goes with its forearm (`limb_solve_place`), and `hands_hold` turns it. Kept turned in the world instead, a hand reaching ahead of a bent trunk was asked 115 to 150 degrees back off its forearm, whose twist wound up and was let go half round in a step, 188 rad/s (#2144). The weight eases all of it: a limb the pose has straighter than its soft reach (`SOFT_FROM`) is brought in to it by its weight, a held foot's by the hands', and the hips bend by the hands' weight, so near 0 nothing moves and at 1 all of it does. Before, a thousandth of a reach put a standing figure's hips down 3 cm and turned an elbow 22.6 degrees; now 0.33 (#2156).
 - **A hold low and ahead** (#1760) is bent to at the hips and the knees, not by the spine alone. The trunk's turn is shared by the pelvis turning over the thighs (0.48 of it, to 1.21 rad) and the lower back, and the hips go back so that the weight stays over the feet. `ikrig.body_crouch(b, share)` says how much the knees take instead: 0 stoops over nearly straight legs, 1 squats, 0.3 unless said. Both hands to a hold 0.55 m up and 0.45 m ahead, the rigify figure:
 
 | the knees' share | the trunk from upright | the pelvis turned | the more bent knee | the hips down |
@@ -138,16 +138,17 @@ animator.set_beside(a, kept)                           // after the body and the
 - **Step to step** it starts from the last answer drawn back toward the pose asked, on the hands' spring, and goes only as far as the solids ask. A way out is kept while it serves, and gone, the figure eases back.
 - **What the game says**: `beside_ignore(b, o)` passes a thing over (a stool it sits on, a thing it holds), `beside_name(b, o)` reads only what is named, `beside_seen(b)` is an overlap query's settings (layers, still or moving), `beside_set_on(b, false)` eases it off.
 - **What the game reads**: `beside_depth` (metres still in after all it could do, 0 clear), `beside_part` and `beside_part_name`, `beside_part_depth`, `beside_point`, `beside_way`, `beside_object`, `beside_hand_short`. A depth left means no pose does it from there: only another place to work from does.
-- **A hand whose arm cannot be there** stops where the arm meets the solid, and no touch of it pushes the body by more than 3 cm. `beside_hand_short(b, side)` is how far it is off its mark, and it goes back once it can.
-- **Measured** (`test_beside_solids`, the UE5 mannequin, 60 Hz, 2026-12-29; the most over each scene; the costs on a busy machine, the arm's push at 0.1 and the ring 15 cm off):
+- **A hand whose arm cannot be there** stops where the arm meets the solid, and no touch of it pushes the body by more than the reach the arm has left: its length less its shoulder's distance from the mark. A hand holding what the other hand holds stops with it. `beside_hand_short(b, side)` is how far it is off its mark, and it goes back once it can.
+- **Measured** (`test_beside_solids`, the UE5 mannequin, 60 Hz, 2026-12-30; the most over each scene; the costs the middle of a run's, other builds going):
 
 | | flesh in, off and on | drawn skin in | palms off, on | fastest joint, no solid and on | cost |
 |---|---|---|---|---|---|
-| kneeling, hands on a ring 10 cm off a box's side | 34.9, 0 mm | 35.4, 1.7 mm | 0.00006 mm | 22.9, 22.9 rad/s | 23.3 µs |
-| bent over a box's edge, hands 0.5 m in | 131.5, 1.9 mm | 59.8, 8.5 mm | 2.3 mm | 26.4, 37.8 rad/s | 31.8 µs |
-| that box moved 0.2 m at it at 0.3 m/s | 177.3, 5.9 mm | 59.9, 14 mm | 1.6 mm | 188, 188 rad/s | |
+| kneeling, hands on a ring 10 cm off a box's side | 34.9, 0 mm | 35.4, 1.7 mm | 0.00007 mm | 8.07, 8.07 rad/s | 23.1 µs |
+| bent over a box's edge, hands 0.5 m in | 131.5, 7.0 mm | 59.8, 5.6 mm | 3.1 mm | 26.4, 27.1 rad/s | 19.9 µs |
+| that box moved 0.2 m at it at 0.3 m/s | 177.3, 5.9 mm | 59.9, 14 mm | 1.3 mm | 48.8, 74.0 rad/s | |
+| a tool in two hands at its work over a box | 15.1, 0.2 mm | | the tool's end 0, the second hand 9.2 mm and says so | 9.78, 9.44 rad/s | |
 
-  Beside one body of 101 hulls, 18 of them near, 27 µs; with only the ground near, 12 µs. The bent and the moved scenes are over what is asked of them (#2142, #2143), and the 188 rad/s is there with no solid (#2144).
+  Beside one body of 101 hulls, 18 of them near, 16 µs; with only the ground near, 8.5 µs. The bent and the moved scenes are over what is asked of them (#2142, #2143): the bent one's 7.0 mm is the trunk as the pose asked throws an elbow to its other side, which is there with no solid (#2155).
 - **What bears it** (the ground under a knee, a seat under its thighs) is not taken out of it and not told of; it only goes no deeper.
 
 ## What it is held to
