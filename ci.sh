@@ -191,7 +191,7 @@ benchmark_sources() {
 editor_shard() { [ "$SHARD_COUNT" = 1 ] || [ "$SHARD_INDEX" = 1 ]; }
 # The first shard's regular assignments. The layer runs on the same
 # worker as each suite, including the two long reruns assigned below.
-ONCE_SUITES="test_fog test_overlay test_scene2d test_hud_layout test_hud_vector test_menu_scroll test_damage test_backend_parity test_gi
+ONCE_SUITES="test_fog test_overlay test_scene2d test_pageshapes test_hud_layout test_hud_vector test_menu_scroll test_damage test_backend_parity test_gi
     test_ray_shadows test_ray_occlusion test_determinism test_pick test_pick_crowd test_view test_pushers"
 in_tier() {   # in_tier <tier>...: whether this run covers any of them
     [ "$TIER" = all ] && return 0
@@ -220,7 +220,7 @@ PLATFORM_SUITES="test_power test_net test_net_authority test_net_budget test_net
 # to print SKIP and be held to `leaks` on the way out. AE3D_CI_GPU=0, which the
 # workflow sets on those runners, builds none of them. A suite left off this
 # list is built and skips as before: forgetting one costs time, not coverage.
-GPU_SUITES="test_gpu_fxaa test_scene2d test_frame_limits test_frame_cap test_shadow_resolution test_display_modes test_taa_detail test_upscale_time test_pick test_pick_crowd test_view test_views_together test_one_gather test_denoiser test_upscale_absent test_engine_view test_agent_pick test_agent test_agent_attached test_agent_components test_agent_explain test_anisotropy test_blocks test_cutout_far test_batch test_tile_breakup test_ground_bounce test_heat_haze test_hot_air test_lens test_water_sky test_water_light test_surface_maps test_vertex_colour test_ground_layers test_topcoat test_streaks test_decals test_clearcoat test_grain test_reflection_probes test_blender_lights test_fade_section test_outline test_screen_stage test_volumetric_fog test_colour_grade test_clouds test_parallax test_motion_blur
+GPU_SUITES="test_gpu_fxaa test_scene2d test_pageshapes test_frame_limits test_frame_cap test_shadow_resolution test_display_modes test_taa_detail test_upscale_time test_pick test_pick_crowd test_view test_views_together test_one_gather test_denoiser test_upscale_absent test_engine_view test_agent_pick test_agent test_agent_attached test_agent_components test_agent_explain test_anisotropy test_blocks test_cutout_far test_batch test_tile_breakup test_ground_bounce test_heat_haze test_hot_air test_lens test_water_sky test_water_light test_surface_maps test_vertex_colour test_ground_layers test_topcoat test_streaks test_decals test_clearcoat test_grain test_reflection_probes test_blender_lights test_fade_section test_outline test_screen_stage test_volumetric_fog test_colour_grade test_clouds test_parallax test_motion_blur
     test_agent_net test_agent_record test_backend_parity test_batching test_canvas
     test_blackhole test_camera_collision test_caustics test_character test_cluster_cut
     test_creatures test_wakes test_ribbons test_heightfield_drawn test_time test_viewmodel test_sky_palette test_quality test_fog_height test_instance_uploads test_crowd_ecs test_crowd_render test_crowd_render_scale
@@ -379,7 +379,7 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
 # assigned to another worker silently skips validation on every worker.
 validation_targets() {
     local name layer_sources=" ${1//$'\n'/ } "
-    for name in test_fog test_overlay test_scene2d test_hud_layout test_hud_vector test_menu_scroll test_damage test_backend_parity test_gi test_pick test_pick_crowd test_view test_motion_blur test_vk_host_target test_vk_native_window test_pushers; do
+    for name in test_fog test_overlay test_scene2d test_pageshapes test_hud_layout test_hud_vector test_menu_scroll test_damage test_backend_parity test_gi test_pick test_pick_crowd test_view test_motion_blur test_vk_host_target test_vk_native_window test_pushers; do
         case "$layer_sources" in *" tests/$name.ae "*) ;; *) continue ;; esac
         echo "$name"
     done
@@ -930,6 +930,11 @@ elif PATH="$shaders_path" ./build/generate_shaders --check >/tmp/ae3d_shaders.lo
 else
     fail "generated Vulkan shaders are out of date; run build/generate_shaders"
     sed "s/^/        /" /tmp/ae3d_shaders.log | head -12
+    # The right files, for whoever cannot make them (scripts/fresh_shaders.sh):
+    # CI keeps this directory with the job.
+    if [ -n "${AE3D_PARITY_DUMP_FAILED:-}" ]; then
+        PATH="$shaders_path" ./scripts/fresh_shaders.sh "$AE3D_PARITY_DUMP_FAILED" 2>&1 | sed "s/^/        /"
+    fi
 fi
 
 # The same trees' MSL (src/ae3d/metal), which the generator checks is
