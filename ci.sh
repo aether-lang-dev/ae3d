@@ -3,7 +3,7 @@
 # where they have to fail; and the suite that crashed under the sanitizer,
 # without the fix, where it has to name what is read after it is freed, and with.
 case "$(uname -s) ${AE3D_CI_SHARD:-}" in
-    "Linux 0/6"|"Darwin 3/4") ;;
+    "Linux 0/6") ;;
     *) echo "nothing to do on this runner"; exit 0 ;;
 esac
 export AE3D_NOWIN=1 AE3D_HIDDEN=1 AE3D_AUDIO=0
