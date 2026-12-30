@@ -18,7 +18,9 @@
 //                        ae3d.shaders.signal), and how dark all of it is: what
 //                        they leave goes into the map's alpha. 0 with no rays,
 //                        and the alpha is 1
-//   screen_size          the target's size in pixels
+//   screen_size          the target's size in pixels: the depth's, or half
+//                        of it each way, where each of its pixels is the
+//                        occlusion of the depth's pixel at its corner (#2116)
 //   radius, intensity    how far the samples reach, and how dark a filled
 //                        hemisphere makes the light (0: the pass is off)
 //   inv_view_projection  the camera's, from clip space back to the world
@@ -43,11 +45,11 @@
 import std.quote
 import ae3d.shaders.depth (camera_sky, camera_unproject)
 import ae3d.gpu (GpuShader, fragment)
-import ae3d.shaderlib (vec2, vec3, vec4, mat4, Texture, texture, texel_fetch, frag_coord, mul, xyz, dot_v2, normalize, cross,
+import ae3d.shaderlib (vec2, vec3, vec4, mat4, Texture, texture, texel_fetch, texture_size, frag_coord, mul, xyz, dot_v2, normalize, cross,
                        distance, sqrt, sin, cos, abs, max, min, clamp, mix, smoothstep, fract, floor, screen_y_sign,
-                       dot, m4_at, length_v3, int_of, uint_of_int, float_of_uint)
+                       dot, m4_at, length_v3, int_of, uint_of_int, float_of_uint, splat4)
 
-exports (ssao, world_at, dither, swept, WIDEST, STEPS)
+exports (ssao, ssao_blur, world_at, dither, swept, WIDEST, STEPS, BLUR_NEAR)
 
 // The world position the depth `depth` at screen `uv` was written from.
 @quotable
@@ -92,14 +94,27 @@ const STEPS = 8.0
 ssao(depth: Texture, hidden: Texture, hides: float, screen_size: vec2, radius: float, intensity: float,
      inv_view_projection: mat4, view_projection: mat4, view_pos: vec3, frame: float) -> *GpuShader {
     return fragment("ssao") quote | uv_in: vec2 | {
-        fc = frag_coord()
-        uv = vec2(fc.x / screen_size.x, fc.y / screen_size.y)
+        // The depth's pixel this one stands for: itself where the target is
+        // the depth's size, the corner of its two by two where it is half
+        // (#2116). Everything after is in the depth's pixels, so the
+        // samples and the noise are where they were.
+        full = texture_size(depth)
+        scale = vec2(full.x / screen_size.x, full.y / screen_size.y)
+        drawn = frag_coord()
+        fc = vec2(floor(drawn.x) * scale.x + 0.5, floor(drawn.y) * scale.y + 0.5)
+        uv = vec2(fc.x / full.x, fc.y / full.y)
         d = texture(depth, uv).x
         // What the rays leave of the light, for the scene to take where it is
-        // less than what this pass does.
+        // less than what this pass does: the mean of the depth's pixels this
+        // one stands for.
         left = 1.0
         if hides > 0.0 {
-            left = clamp(1.0 - hides * texel_fetch(hidden, fc).x, 0.0, 1.0)
+            seen = texel_fetch(hidden, fc).x
+            if scale.x > 1.5 {
+                seen = (seen + texel_fetch(hidden, fc + vec2(1.0, 0.0)).x + texel_fetch(hidden, fc + vec2(0.0, 1.0)).x +
+                        texel_fetch(hidden, fc + vec2(1.0, 1.0)).x) * 0.25
+            }
+            left = clamp(1.0 - hides * seen, 0.0, 1.0)
         }
         p = world_at(inv_view_projection, uv, d)
         if camera_sky(d) || intensity <= 0.0 {
@@ -112,7 +127,7 @@ ssao(depth: Texture, hidden: Texture, hides: float, screen_size: vec2, radius: f
         // facing it toward the camera: at a grazing view of a rough surface
         // the two are a hair apart, and facing it flipped one pixel in fifty
         // into the ground.
-        px = vec2(1.0 / screen_size.x, 1.0 / screen_size.y)
+        px = vec2(1.0 / full.x, 1.0 / full.y)
         ul = uv - vec2(px.x, 0.0)
         dl = texture(depth, ul).x
         pl = world_at(inv_view_projection, ul, dl)
@@ -141,13 +156,13 @@ ssao(depth: Texture, hidden: Texture, hides: float, screen_size: vec2, radius: f
         upward = normalize(row)
         toward = (view_pos - p) / eye
         depth_of = mul(view_projection, vec4(p, 1.0)).w
-        pixels = radius * length_v3(row) * 0.5 * screen_size.y / max(depth_of, 0.0001)
-        spread = min(pixels, screen_size.y * WIDEST)
+        pixels = radius * length_v3(row) * 0.5 * full.y / max(depth_of, 0.0001)
+        spread = min(pixels, full.y * WIDEST)
 
         // Counted from the same corner on both backends, so the grain the two
         // draw is the same grain.
         flip = screen_y_sign()
-        pixel = if (flip < 0.0) { vec2(fc.x, screen_size.y - fc.y) } else { fc }
+        pixel = if (flip < 0.0) { vec2(fc.x, full.y - fc.y) } else { fc }
         // The way and the samples' offset along it, from a frame to the next
         // by the two dimensional golden ratio's steps (M. Roberts, "The
         // Unreasonable Effectiveness of Quasirandom Sequences", 2018).
@@ -219,5 +234,48 @@ ssao(depth: Texture, hidden: Texture, hides: float, screen_size: vec2, radius: f
         // Gone in the distance, where the radius is a pixel or two.
         ao = mix(1.0, ao, smoothstep(1.0, 4.0, pixels))
         return vec4(vec3(ao * weight, depth_of, weight), left)
+    }
+}
+
+// How near in depth a texel of the map must be to the one blurred to be taken
+// into it: the share of the depth the scene's own reads of the map allow
+// (ae3d.shaders.lit's occlusion_read).
+const BLUR_NEAR = 0.05
+
+// The occlusion map at half the frame's size, smoothed (#2116): each texel the
+// mean of the three by three round it that are of its surface, at its depth
+// within BLUR_NEAR of it, itself always among them. The pass's noise is a pixel's grain at the frame's
+// size, which the scene's filter of three by three took in; at half the size
+// it is two pixels', and the scene's filter alone left it showing. Red and
+// blue, the light left by how much it counts and how much, are averaged
+// apart, so their ratio is the weighted mean; alpha, what the rays leave, too;
+// green, the depth, is the texel's own, for the scene's test.
+//
+//   raw          the map as ssao drew it
+//   screen_size  its size in texels
+ssao_blur(raw: Texture, screen_size: vec2) -> *GpuShader {
+    return fragment("ssao_blur") quote | uv_in: vec2 | {
+        fc = frag_coord()
+        here = texel_fetch(raw, fc)
+        near = here.y * BLUR_NEAR
+        sum = splat4(0.0)
+        count = 0.0
+        y = 0.0 - 1.0
+        while y < 1.5 {
+            x = 0.0 - 1.0
+            while x < 1.5 {
+                at = vec2(fc.x + x, fc.y + y)
+                if at.x >= 0.0 && at.y >= 0.0 && at.x < screen_size.x && at.y < screen_size.y {
+                    t = texel_fetch(raw, at)
+                    if abs(t.y - here.y) <= near {
+                        sum = sum + t
+                        count = count + 1.0
+                    }
+                }
+                x = x + 1.0
+            }
+            y = y + 1.0
+        }
+        return vec4(vec3(sum.x / count, here.y, sum.z / count), sum.w / count)
     }
 }

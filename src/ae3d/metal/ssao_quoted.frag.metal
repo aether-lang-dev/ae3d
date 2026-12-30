@@ -78,19 +78,26 @@ fragment ae_ssao_frag_out ae_ssao_fragment(
     constant float4x4& view_projection = ae_params.view_projection;
     constant float& radius = ae_params.radius;
     constant float& frame = ae_params.frame;
-    float2 fc = ae_frag_coord.xy;
-    float2 uv = float2(fc.x / screen_size.x, fc.y / screen_size.y);
+    float2 full = float2(float(depth.get_width()), float(depth.get_height()));
+    float2 scale = float2(full.x / screen_size.x, full.y / screen_size.y);
+    float2 drawn = ae_frag_coord.xy;
+    float2 fc = float2(floor(drawn.x) * scale.x + 0.5, floor(drawn.y) * scale.y + 0.5);
+    float2 uv = float2(fc.x / full.x, fc.y / full.y);
     float d = depth.sample(ae_smp_depth, uv).x;
     float left = 1.0;
     if (hides > 0.0) {
-        left = clamp(1.0 - hides * hidden.read(uint2(int2(fc)), 0).x, 0.0, 1.0);
+        float seen = hidden.read(uint2(int2(fc)), 0).x;
+        if (scale.x > 1.5) {
+            seen = (seen + hidden.read(uint2(int2((fc + float2(1.0, 0.0)))), 0).x + hidden.read(uint2(int2((fc + float2(0.0, 1.0)))), 0).x + hidden.read(uint2(int2((fc + float2(1.0, 1.0)))), 0).x) * 0.25;
+        }
+        left = clamp(1.0 - hides * seen, 0.0, 1.0);
     }
     float3 p = ae3d_shaders_ssao_world_at(inv_view_projection, uv, d);
     if (ae3d_shaders_depth_camera_sky(d) || intensity <= 0.0) {
         ae_out.FragColor = float4(float3(1.0, 0.0, 1.0), left);
         return ae_out;
     }
-    float2 px = float2(1.0 / screen_size.x, 1.0 / screen_size.y);
+    float2 px = float2(1.0 / full.x, 1.0 / full.y);
     float2 ul = uv - float2(px.x, 0.0);
     float dl = depth.sample(ae_smp_depth, ul).x;
     float3 pl = ae3d_shaders_ssao_world_at(inv_view_projection, ul, dl);
@@ -113,10 +120,10 @@ fragment ae_ssao_frag_out ae_ssao_fragment(
     float3 upward = normalize(row);
     float3 toward = (view_pos - p) / eye;
     float depth_of = (view_projection * float4(p, 1.0)).w;
-    float pixels = radius * length(row) * 0.5 * screen_size.y / max(depth_of, 0.0001);
-    float spread = min(pixels, screen_size.y * 0.25);
+    float pixels = radius * length(row) * 0.5 * full.y / max(depth_of, 0.0001);
+    float spread = min(pixels, full.y * 0.25);
     float flip = (-1.0);
-    float2 pixel = flip < 0.0 ? float2(fc.x, screen_size.y - fc.y) : fc;
+    float2 pixel = flip < 0.0 ? float2(fc.x, full.y - fc.y) : fc;
     float a = fract(ae3d_shaders_ssao_dither(pixel) + frame * 0.7548776662) * 3.14159265;
     float seed = fract(ae3d_shaders_ssao_dither(pixel + float2(47.0, 17.0)) + frame * 0.569840291);
     float2 way = float2(cos(a), sin(a) * flip);

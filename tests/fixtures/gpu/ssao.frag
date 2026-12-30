@@ -47,19 +47,26 @@ layout(location = 0) in vec2 uv_in;
 layout(location = 0) out vec4 FragColor;
 
 void main() {
-    vec2 fc = gl_FragCoord.xy;
-    vec2 uv = vec2(fc.x / screen_size.x, fc.y / screen_size.y);
+    vec2 full = vec2(textureSize(depth, 0));
+    vec2 scale = vec2(full.x / screen_size.x, full.y / screen_size.y);
+    vec2 drawn = gl_FragCoord.xy;
+    vec2 fc = vec2(floor(drawn.x) * scale.x + 0.5, floor(drawn.y) * scale.y + 0.5);
+    vec2 uv = vec2(fc.x / full.x, fc.y / full.y);
     float d = texture(depth, uv).x;
     float left = 1.0;
     if (hides > 0.0) {
-        left = clamp(1.0 - hides * texelFetch(hidden, ivec2(fc), 0).x, 0.0, 1.0);
+        float seen = texelFetch(hidden, ivec2(fc), 0).x;
+        if (scale.x > 1.5) {
+            seen = (seen + texelFetch(hidden, ivec2((fc + vec2(1.0, 0.0))), 0).x + texelFetch(hidden, ivec2((fc + vec2(0.0, 1.0))), 0).x + texelFetch(hidden, ivec2((fc + vec2(1.0, 1.0))), 0).x) * 0.25;
+        }
+        left = clamp(1.0 - hides * seen, 0.0, 1.0);
     }
     vec3 p = ae3d_shaders_ssao_world_at(inv_view_projection, uv, d);
     if (ae3d_shaders_depth_camera_sky(d) || intensity <= 0.0) {
         FragColor = vec4(vec3(1.0, 0.0, 1.0), left);
         return;
     }
-    vec2 px = vec2(1.0 / screen_size.x, 1.0 / screen_size.y);
+    vec2 px = vec2(1.0 / full.x, 1.0 / full.y);
     vec2 ul = uv - vec2(px.x, 0.0);
     float dl = texture(depth, ul).x;
     vec3 pl = ae3d_shaders_ssao_world_at(inv_view_projection, ul, dl);
@@ -82,10 +89,10 @@ void main() {
     vec3 upward = normalize(row);
     vec3 toward = (view_pos - p) / eye;
     float depth_of = (view_projection * vec4(p, 1.0)).w;
-    float pixels = radius * length(row) * 0.5 * screen_size.y / max(depth_of, 0.0001);
-    float spread = min(pixels, screen_size.y * 0.25);
+    float pixels = radius * length(row) * 0.5 * full.y / max(depth_of, 0.0001);
+    float spread = min(pixels, full.y * 0.25);
     float flip = (-1.0);
-    vec2 pixel = flip < 0.0 ? vec2(fc.x, screen_size.y - fc.y) : fc;
+    vec2 pixel = flip < 0.0 ? vec2(fc.x, full.y - fc.y) : fc;
     float a = fract(ae3d_shaders_ssao_dither(pixel) + frame * 0.7548776662) * 3.14159265;
     float seed = fract(ae3d_shaders_ssao_dither(pixel + vec2(47.0, 17.0)) + frame * 0.569840291);
     vec2 way = vec2(cos(a), sin(a) * flip);

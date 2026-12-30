@@ -943,7 +943,20 @@ is in reach counts, so a large reach darkens a little of what stands well
 behind a body. The slice is another at each pixel and counts by how much of
 the normal lies in it, and the scene's shader reads the map through a 3 by
 3 tent that keeps to the surface; under the temporal pass or the vendor's
-upscaler it is another at each frame too. What it cannot find is what the
+upscaler it is another at each frame too.
+
+On Vulkan the map is half the frame's size each way (#2116): each of its
+texels is the occlusion of the frame's pixel at its corner, with the same
+samples, and a pass of its own smooths it over the three by three texels
+round each that are of its surface (within 5 % of its depth) before the
+scene reads it. A quarter of the pixels: at 2560x1440 on an M1 Pro the
+pass and its smoothing are 0.70 ms where the full-size pass was 2.1, and
+over a plate covering 45 % of the frame occlusion adds 2.7 ms to the scene
+where it added 4.4 (1.9 where it added 3.5 without the depth prepass). Its
+grain, a pixel's at full size, is two pixels' at half: the smoothing is what
+keeps it from showing. Against the full-size pass over boxes on the ground
+and a wall, the half-size one differs by a tenth of what the occlusion
+itself changes (a mean of 0.3 of 255 against 3.2). What it cannot find is what the
 frame does not show: the underside of a high floor, a wall behind the camera.
 Those are the rays' to find.
 
