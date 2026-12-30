@@ -1007,7 +1007,20 @@ of a barrier a metre high seen from an aerial has 0.76 of the light, where rays
 leave 0.59. The slice is another at each pixel and counts by how much of
 the normal lies in it, and the scene's shader reads the map through a 3 by
 3 tent that keeps to the surface; under the temporal pass or the vendor's
-upscaler it is another at each frame too. What it cannot find is what the
+upscaler it is another at each frame too.
+
+On Vulkan the map is half the frame's size each way (#2116): each of its
+texels is the occlusion of the frame's pixel at its corner, with the same
+samples, and a pass of its own smooths it over the three by three texels
+round each that are of its surface (within 5 % of its depth) before the
+scene reads it. A quarter of the pixels: at 2560x1440 on an M1 Pro the
+pass and its smoothing are 0.70 ms where the full-size pass was 2.1, and
+over a plate covering 45 % of the frame occlusion adds 2.7 ms to the scene
+where it added 4.4 (1.9 where it added 3.5 without the depth prepass). Its
+grain, a pixel's at full size, is two pixels' at half: the smoothing is what
+keeps it from showing. Against the full-size pass over boxes on the ground
+and a wall, the half-size one differs by a tenth of what the occlusion
+itself changes (a mean of 0.3 of 255 against 3.2). What it cannot find is what the
 frame does not show: the underside of a high floor, a wall behind the camera.
 Those are the rays' to find.
 
@@ -3945,10 +3958,14 @@ particles, not by the picture or by how deep they lie over one another.
 
 It is there whenever there is such smoke and the key light is the sun, and costs
 nothing otherwise. `engine.set_smoke_light(e, false)`, or `AE3D_SMOKE_LIGHT=0`,
-turns it off. What it does not do: particles born and moved on the device
-(`gpu(true)`) are lit by it and are not in it; some 4,100 particles stand for
-all of them, the rest picked evenly; the water is not in its shade; a lamp is not
-dimmed by the smoke before a puff; and OpenGL lights smoke evenly.
+turns it off. Water is in its shade as the ground is. Particles born and moved on
+the device (`gpu(true)`) are in it too, read where they are drawn from: up to 16
+such clouds a frame, and up to 5,120 points of each, picked evenly, where there are
+more. Of the processor's own, some 4,100 stand for all of them.
+
+What it does not do: a cloud the device moves is in no mirror's rays; a lamp is not
+dimmed by the smoke before a puff; past the widest grid, 512 m a side, there is no
+shade; and OpenGL lights smoke evenly.
 
 ![A plume of smoke with the sun low on the right and with the sun behind it, lit evenly on the left and by what gets through it on the right](images/smoke-light.webp)
 
