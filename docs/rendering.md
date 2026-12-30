@@ -2326,6 +2326,11 @@ frame to the next, and by 2.56 with one ray down the middle.
 
 #### A wet road beside measured ones (#2133)
 
+![A car driving off in the rain: a pale smear in the road behind it, and its body and tail lamps in it](images/wet-road-car.webp)
+
+*`examples/race_track.ae` in the rain at 100 km/h, drawn brighter here: a wet
+road of ours before #2133 (left) and since (right).*
+
 What a post takes of the light a wet road mirrors, 0.2 to 0.5, 0.5 to 1, 1 to 2
 and 2 to 4 m before it (`tests/test_wet_road.ae`; the road black, the sky even):
 
