@@ -22,8 +22,11 @@ run() { # TAG NAME VAR=..: runs build/NAME into TAG.txt
     env "$@" timeout 900 "./build/$exe" > "$out/$tag.txt" 2>&1
     echo "== $tag exit $? $(grep -c '  FAIL' "$out/$tag.txt") failed, at $SECONDS"
 }
-build tests/test_get_up_pair.ae pair && run pair pair AE3D_SU=0 &
-wait
+if build tests/test_get_up_pair.ae pair; then
+    run pair pair AE3D_SU=0 &
+    run pair.held pair AE3D_SU=0 AE3D_PL=1 &
+    run pair.planned pair AE3D_SU=0 AE3D_PL=2 &
+fi
 build tests/test_trip_kerb_character.ae trip && run trip trip &
 wait
 old="AE3D_RT_TRUNK=0 AE3D_RT_REACH=0 AE3D_RT_EASE=0"
