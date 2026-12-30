@@ -2647,6 +2647,49 @@ AE3D_RAIN=10 ./build/race_track` is one to look through.
 ![The same drops at rest, at 60, 120 and 250 km/h](images/visor-speeds.png)
 ![Dirt on it against a low sun, and a glove across](images/visor-dirt.png)
 
+#### Drops on glass in the scene (#2100, Vulkan)
+
+The same water lies on a sheet of thin glass that is part of the scene: a car's
+low screen seen from inside, a motorbike's, a canopy, a shop's window.
+
+```aether
+core.model_thin_glass(screen, 1.52, 0.92, 0.04)
+l = lens.on_glass(e, screen)      // null for a mesh with no U and V
+lens.set_rain(l, 20.0)
+lens.free(l)                      // before the model
+```
+
+The mesh lays its U and V once over the sheet, V 0 to 1 from one edge to the
+other, and its normals point to the weather. Its size in metres and its ways
+come from there and from its model's scale. The air over it is its model's own
+speed against the world's wind, and what pulls on the drops is gravity and the
+model's own push, so on a screen that leans back they stand while the car does
+and go up and over its edge as it drives; `set_air` states another. `wipe`,
+`splash`, `add_drop` and the rest are as they are before the eye, places in U
+and V.
+
+A drop is drawn with the glass: a cap of water that leans the glass's normal,
+so it glints as the glass does, and bends the eye's ray as it does before a
+lens. What it shows is traced along that ray where the device traces rays
+(`engine.set_ray_reflections`), so it is the scene the other way up; elsewhere
+it is the sky and the reflection probes. A pixel reads the drops only where it
+is less than 1.5 mm wide on the glass, fading from 0.8: a pane further off is
+drawn as dry glass, to the bit. A small drop, a few pixels across, takes four
+rays a pixel, since its way turns by a good part of the scene from one to the
+next.
+
+What is too fine to be told apart, the wet veil and the dirt that a lens before
+the eye shows, is not shown on a sheet; that is #2114. At 60
+m/s a screen is near clear for it: what is left there is too small for a drop.
+
+`benchmarks/bench_glass_drops` at 1920x1080 on an RTX 4070 Ti, medians, drops
+against dry glass: 0.12 ms for a screen of 0.9 by 0.1 m 0.6 m from the eye, 0.5
+for a pane that is all of the picture, nothing for one 6 m off. On the CPU the
+water steps in 0.12 ms a frame with 4096 drops at rest and in 0.5 to 0.6 at 60
+m/s. `tests/test_glass_drops.ae` holds the rest.
+
+![Rain on a low screen at rest and on a window, a street behind](images/glass-drops.png)
+
 ### Mirrors: a second camera on a model's glass (#2119)
 
 `ae3d.mirror` puts a mirror on a model in one call:
@@ -2720,49 +2763,6 @@ the least of five runs taken in turns:
 
 `tests/test_mirror.ae` holds where things stand in the glass, flat, bulging and
 turned, and how often and how large it is drawn.
-
-#### Drops on glass in the scene (#2100, Vulkan)
-
-The same water lies on a sheet of thin glass that is part of the scene: a car's
-low screen seen from inside, a motorbike's, a canopy, a shop's window.
-
-```aether
-core.model_thin_glass(screen, 1.52, 0.92, 0.04)
-l = lens.on_glass(e, screen)      // null for a mesh with no U and V
-lens.set_rain(l, 20.0)
-lens.free(l)                      // before the model
-```
-
-The mesh lays its U and V once over the sheet, V 0 to 1 from one edge to the
-other, and its normals point to the weather. Its size in metres and its ways
-come from there and from its model's scale. The air over it is its model's own
-speed against the world's wind, and what pulls on the drops is gravity and the
-model's own push, so on a screen that leans back they stand while the car does
-and go up and over its edge as it drives; `set_air` states another. `wipe`,
-`splash`, `add_drop` and the rest are as they are before the eye, places in U
-and V.
-
-A drop is drawn with the glass: a cap of water that leans the glass's normal,
-so it glints as the glass does, and bends the eye's ray as it does before a
-lens. What it shows is traced along that ray where the device traces rays
-(`engine.set_ray_reflections`), so it is the scene the other way up; elsewhere
-it is the sky and the reflection probes. A pixel reads the drops only where it
-is less than 1.5 mm wide on the glass, fading from 0.8: a pane further off is
-drawn as dry glass, to the bit. A small drop, a few pixels across, takes four
-rays a pixel, since its way turns by a good part of the scene from one to the
-next.
-
-What is too fine to be told apart, the wet veil and the dirt that a lens before
-the eye shows, is not shown on a sheet; that is #2114. At 60
-m/s a screen is near clear for it: what is left there is too small for a drop.
-
-`benchmarks/bench_glass_drops` at 1920x1080 on an RTX 4070 Ti, medians, drops
-against dry glass: 0.12 ms for a screen of 0.9 by 0.1 m 0.6 m from the eye, 0.5
-for a pane that is all of the picture, nothing for one 6 m off. On the CPU the
-water steps in 0.12 ms a frame with 4096 drops at rest and in 0.5 to 0.6 at 60
-m/s. `tests/test_glass_drops.ae` holds the rest.
-
-![Rain on a low screen at rest and on a window, a street behind](images/glass-drops.png)
 
 ### Tone mapping
 
