@@ -1,27 +1,32 @@
 #!/usr/bin/env bash
-# A throwaway, not for merging: on the Windows leg alone, the shaders written
-# afresh of feat/mirror-textures-on-round-1, its suites that a change to them
-# touches, built, and run where they draw nothing; and the branch on top of it
-# (feat/material-mip-bias-2207) built with the same shaders. The patches and
-# the logs go up as its artifact.
-case "$(uname -s) ${AE3D_CI_TIER:-}" in
-    MINGW*" platform"|MSYS*" platform"|UCRT*" platform") ;;
+# A throwaway, not for merging.
+# The Windows leg: the shaders written afresh of
+# feat/mirror-textures-on-round-1 (this tree), its suites that a change to
+# them touches, built, and run where they draw nothing; and the branch on top
+# of it (feat/material-mip-bias-2207) built with the same shaders.
+# linux-2: test_plain_pixels on lavapipe before fix/beside-a-cut-2115 and with
+# it, the shaders of that written afresh, and the suites that draw what it
+# touches. The patches and the logs go up as each leg's artifact.
+case "$(uname -s) ${AE3D_CI_TIER:-} ${AE3D_CI_SHARD:-}" in
+    MINGW*" platform "*|MSYS*" platform "*|UCRT*" platform "*) leg=windows ;;
+    Linux*" suites 1/6") leg=cut ;;
     *) echo "nothing to do on this runner"; exit 0 ;;
 esac
 export AE3D_HIDDEN=1 AE3D_AUDIO=0
 out="${AE3D_PARITY_DUMP_FAILED:-parity-diag}"
-mkdir -p "$out/joined" "$out/bias"
+mkdir -p "$out"
 out=$(cd "$out" && pwd)
 root=$PWD
 nproc
 bin=$(sh scripts/glslang.sh) || { echo "no glslang"; exit 1; }
 export PATH="$bin:$PATH"
-"$bin/glslang.exe" --version | head -1
-git rev-parse HEAD > "$out/joined/head.txt"
-bash scripts/fresh_shaders.sh "$out/joined" > "$out/joined/fresh.txt" 2>&1
-echo "== fresh exit $? after ${SECONDS} s"
-cat "$out/joined/fresh.txt"
-for f in "$out"/joined/*.log; do [ -f "$f" ] && { echo "-- $f"; tail -25 "$f"; }; done
+fresh() { # OUT
+    git rev-parse HEAD > "$1/head.txt"
+    bash scripts/fresh_shaders.sh "$1" > "$1/fresh.txt" 2>&1
+    echo "== fresh exit $? after ${SECONDS} s"
+    cat "$1/fresh.txt"
+    for f in "$1"/*.log; do [ -f "$f" ] && { echo "-- $f"; tail -25 "$f"; }; done
+}
 build() { # OUT NAME
     ./build.sh "tests/$2.ae" "$2" > "$1/build_$2.txt" 2>&1 && { echo "== $2 builds"; grep -n "warning:" "$1/build_$2.txt" | head -5; return 0; }
     echo "== $2 does not build"
@@ -31,13 +36,37 @@ build() { # OUT NAME
 ran() { # OUT NAME
     build "$1" "$2" || return
     timeout 900 "./build/$2" > "$1/$2.txt" 2>&1
-    echo "== $2 exit $? $(grep -c '  FAIL' "$1/$2.txt") failed"
+    echo "== $2 exit $? $(grep -c '  FAIL' "$1/$2.txt") failed $(grep -ac 'SKIP' "$1/$2.txt") skipped"
     grep -a "  FAIL" -A4 "$1/$2.txt" | cut -c1-300 | head -40
 }
-other="$root/../bias"
+from() { # BRANCH DIR
+    git clone -q --depth 3 --branch "$1" --recurse-submodules --shallow-submodules https://github.com/aether-lang-dev/ae3d.git "$2" && cd "$2"
+}
+if [ "$leg" = cut ]; then
+    export AE3D_BACKENDS=vulkan
+    mkdir -p "$out/before" "$out/with"
+    from fix/beside-a-cut-2115 "$root/../cut" || exit 1
+    head=$(git rev-parse HEAD)
+    git checkout -q 280cc5e88
+    export AE3D_PROBE_PNG="$out/before"
+    ran "$out/before" test_plain_pixels
+    git checkout -q "$head"
+    fresh "$out/with"
+    export AE3D_PROBE_PNG="$out/with"
+    ran "$out/with" test_plain_pixels
+    unset AE3D_PROBE_PNG
+    for t in test_gpu_layouts test_gpu_lit test_gpu_lit_rq test_gpu_msl test_gpu_pick test_quoted_hashes test_gpu_depth \
+             test_fade_section test_cutout_far test_lit_hooks_drawn test_impostor test_far_impostor test_vk_prepass test_pick test_runtime_clip test_soft_fade test_glows; do
+        [ -f "tests/$t.ae" ] && ran "$out/with" $t
+    done
+    echo "== all after ${SECONDS} s"
+    exit 1
+fi
+"$bin/glslang.exe" --version | head -1
+mkdir -p "$out/joined" "$out/bias"
+fresh "$out/joined"
 (
-    git clone -q --depth 1 --branch feat/material-mip-bias-2207 --recurse-submodules --shallow-submodules https://github.com/aether-lang-dev/ae3d.git "$other" &&
-        cd "$other" && git rev-parse HEAD > "$out/bias/head.txt" && git apply "$out/joined/shaders.patch"
+    from feat/material-mip-bias-2207 "$root/../bias" && git rev-parse HEAD > "$out/bias/head.txt" && git apply "$out/joined/shaders.patch"
     echo "== the shaders on the branch above: exit $?"
     for t in test_mip_bias test_material_key test_scene test_quoted_hashes; do [ -f "tests/$t.ae" ] && ran "$out/bias" $t; done
 ) > "$out/bias/all.txt" 2>&1 &
