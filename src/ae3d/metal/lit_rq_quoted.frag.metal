@@ -2658,14 +2658,12 @@ static Lobe ae3d_shaders_lit_no_lobe() {
     return Lobe{float3(0.0), float3(0.0), 1.0, 0.0, 0.0, 1.0, 0, 0};
 }
 
-static int ae3d_shaders_glows_glow_box(int first, int i) {
-    return first + 1 + i * 5;
+static int ae3d_shaders_glows_glows_step(int count) {
+    return max((count + 8 - 1) / 8, 1);
 }
 
-static float3 ae3d_shaders_lit_mirror_specular(float3 n, float3 v, float3 l, float3 f0, float f90, float rough) {
-    float3 h = normalize(v + l);
-    float3 f = ae3d_shaders_lit_fresnel_schlick(clamp(dot(v, h), 0.0, 1.0), f0, f90);
-    return f * (ae3d_shaders_lit_distribution_ggx(n, h, rough) * ae3d_shaders_lit_visibility_smith(max(dot(n, v), 0.0), max(dot(n, l), 0.0), rough));
+static int ae3d_shaders_glows_glow_box(int first, int i) {
+    return first + 1 + i * 5;
 }
 
 static float ae3d_shaders_glows_glow_share(float dense, float cover) {
@@ -2679,6 +2677,12 @@ static float ae3d_shaders_glows_glow_shown(float3 away, float3 n, float deep) {
         return 0.0;
     }
     return a;
+}
+
+static float3 ae3d_shaders_lit_mirror_specular(float3 n, float3 v, float3 l, float3 f0, float f90, float rough) {
+    float3 h = normalize(v + l);
+    float3 f = ae3d_shaders_lit_fresnel_schlick(clamp(dot(v, h), 0.0, 1.0), f0, f90);
+    return f * (ae3d_shaders_lit_distribution_ggx(n, h, rough) * ae3d_shaders_lit_visibility_smith(max(dot(n, v), 0.0), max(dot(n, l), 0.0), rough));
 }
 
 static float ae3d_shaders_lit_lobe_dense(Lobe lobe, float3 way) {
@@ -2886,7 +2890,7 @@ static float ae3d_shaders_lit_glow_left(Lobe lobe, int own, float3 from, float3 
         BoxSeen box = ae3d_shaders_glows_glow_cover(row, from, dir, cuts);
         float slack = cuts[row].w * 0.01;
         if (box.cover > 0.0 && t > box.into - slack && t < box.outof + slack) {
-            return ae3d_shaders_glows_glow_share(ae3d_shaders_lit_lobe_dense(lobe, dir), box.cover);
+            return ae3d_shaders_glows_glow_share(ae3d_shaders_lit_lobe_dense(lobe, dir), box.cover * float(ae3d_shaders_glows_glows_step(lobe.count)));
         }
     }
     return 1.0;
@@ -4011,6 +4015,8 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
     }
     int coat_first = 0;
     float ray_rough = min(adjusted, over);
+    float3 lead_way = float3(0.0);
+    Lobe lead_lobe = ae3d_shaders_lit_no_lobe();
     if (reflections.reach > 0.01 && ray_rough < rough_limit && world.gi_off == 0 && shading.ibl != 0) {
         float3 reflected_dir = reflect(-view_dir, about);
         float3 face = normalize(Normal);
