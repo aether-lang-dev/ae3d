@@ -78,7 +78,14 @@ the finest and 128 m of the widest. The grid is coarse: it says how thick the
 air is there, not the outline of a puff. It is laid once a frame, and again
 for a view whose eye is more than 16 m from the one it was laid round. Past
 4096 particles in it some stand for the others. Particles the device moves
-(`particles.gpu`) are not in it, nor is the volumetric fog.
+(`particles.gpu`) are not in it.
+
+The volumetric fog (`engine.set_volumetric_fog`) is drawn by a grid of the
+eye's own view, which has nothing of a mirror's side. So the ray takes it by
+the medium's own law, summed over its way in closed form (#1990): a thing lost
+in a ground mist is lost in the wet road, and the mirrored sky pales with it.
+Its light there is the sky's and the sun's with nothing in their way: a wall's
+shadow through the mist, and a lamp's glow in it, are not mirrored.
 
 Smoke in a mirror is lit where most of what hides stands: by the sky from
 above, which under a roof is what the irradiance probes hold there (with
