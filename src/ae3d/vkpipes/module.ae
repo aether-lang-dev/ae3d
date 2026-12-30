@@ -18,6 +18,7 @@ import ae3d.vkspirv
 import ae3d.spirvcut
 import ae3d.vkmsl
 import ae3d.gpu
+import ae3d.core
 import std.list
 import std.intmap
 import std.mem
@@ -30,11 +31,13 @@ exports (
     shadow, skinned_shadow, point_shadow, shelter,
     prepass, skinned_prepass, cutout_prepass, skinned_cutout_prepass, points_prepass, points_after, scene_after, skinned_after, BLEND_DEPTH_ONLY,
     twins, twins_for, TWINS_DENOISER, TWINS_MIRRORS, twins_refused, twins_step, TWINS_REFUSED, TWINS_WAITED_FOR, TWINS_WHOLE, twins_wanted, twins_made, twins_drop, twin_of, pipeline_free,
+    HELD_ALL, FORMS, FORMS_AFTER, set_forms_after, forms_step, forms_wanted, forms_made, form_of,
     kept_count, kept_pipeline, kept_vertex, kept_fragment, kept_build, unkeep, generation, DATA_BINDING
 )
 
 extern calloc(count: int, size: int) -> ptr
 extern free(p: ptr)
+extern getenv(name: string) -> string
 extern memset(p: ptr, value: int, n: long) -> ptr
 
 // A vertex is nine floats; an instance sixteen of matrix and four of
@@ -418,6 +421,7 @@ struct Twin {
     data: bool
     moving_cull: bool
     lost: bool         // its shaders were no longer known when it was kept
+    forms: ptr         // ptr[FORMS * 2]: its forms (form_of), the guided pass's after the scene's; null until one is asked for
 }
 
 var g_twins: ptr = null         // list of *Twin
@@ -519,6 +523,7 @@ twins_drop() {
     if g_twins == null { return }
     for i in 0..list.size(g_twins) {
         t = list.get_raw(g_twins, i) as *Twin
+        forms_free(t, true)
         if t.twin == null { continue }
         vkorder.free_pipeline(t.twin)
         t.twin = null
@@ -614,24 +619,28 @@ fn twin_keep(plain: @keep ptr, vertex: ptr, fragment: ptr, blend: int, depth_tes
     t.pulled = pulled
     t.data = data
     t.moving_cull = moving_cull
+    if formed(t) {
+        if g_form_map == null { g_form_map = intmap.new(0) }
+        _r = intmap.put(g_form_map, mem.ptr_to_long(plain), mem.ptr_to_long(t as ptr))
+    }
 }
 
-// A twin's module, of what its plain pipeline's was made from.
-fn module_again(which: int, words: @keep ptr, bytes: int) -> ptr {
-    if which >= 0 { return shader_for(which, true) }
-    return words_for(words, bytes, true)
+// A twin's module, or a form's, of what its plain pipeline's was made from.
+fn module_again(which: int, words: @keep ptr, bytes: int, guided: bool) -> ptr {
+    if which >= 0 { return shader_for(which, guided) }
+    return words_for(words, bytes, guided)
 }
 
 // The twin ordered; its modules are the order's. Refused where the device
 // would not make those.
 fn twin_order(t: *Twin) {
-    v = module_again(t.vertex, t.vertex_words, t.vertex_bytes)
+    v = module_again(t.vertex, t.vertex_words, t.vertex_bytes, true)
     f = null as ptr
-    if t.fragment != 0 - 2 { f = module_again(t.fragment, t.fragment_words, t.fragment_bytes) }
+    if t.fragment != 0 - 2 { f = module_again(t.fragment, t.fragment_words, t.fragment_bytes, true) }
     if v != null && (f != null || t.fragment == 0 - 2) {
         t.ordered_for = g_twins_for
         t.order = pipeline_for(v, f, t.blend, t.depth_test, t.depth_write, vktargets.scene_pass(), t.cull, t.is_skinned, t.is_points,
-                               t.layout, t.pulled, t.data, t.moving_cull, true)
+                               t.layout, t.pulled, t.data, t.moving_cull, true, 0)
         return
     }
     if v != null { vk.vkDestroyShaderModule(vkhost.device(), v, null) }
@@ -660,6 +669,8 @@ pipeline_free(p: ptr) {
             // Its layout may go next, which a thread making the twin reads.
             vkorder.free_pipeline(t.order)
             vkorder.free_pipeline(t.twin)
+            forms_free(t, false)
+            if g_form_map != null { _f = intmap.remove(g_form_map, mem.ptr_to_long(p)) }
             if g_twin_map != null { _r = intmap.remove(g_twin_map, mem.ptr_to_long(p)) }
             list.remove(g_twins, i)
             free(t as ptr)
@@ -667,6 +678,164 @@ pipeline_free(p: ptr) {
         }
         i = i + 1
     }
+}
+
+// --- a pipeline's forms (#2115) ----------------------------------------------------------------------------------
+//
+// One pixel shader draws every surface, and most use little of it. What a draw
+// has switched off (ae3d.shaders.lit's HELD_*, a bit a group) a pipeline may
+// take as told and leave out: a form of the draw's own pipeline, the same but
+// for that (gpu.holds). A plain plate is drawn in a third of the time by it.
+//
+// A form is made only once a draw could use it, and beside the frames
+// (ae3d.vkorder), one at a time: it takes a thread seconds the first time a
+// machine sees it. Until it is there the draw takes the form that holds the
+// most of what it has off, or its pipeline as it was; the picture is the
+// same. A program that draws a few hundred frames and ends would have the cost
+// of them and none of the use, so none is asked for before FORMS_AFTER.
+//
+// A pipeline that blends has none, nor points. None is made unless asked for
+// (set_forms_after, AE3D_FORMS) on a software rasteriser, which is not where a
+// frame's time is looked after, nor with no job pool, where a frame would
+// stand still for as long as it takes.
+const HELD_BITS = 6
+const HELD_ALL = 63
+const HELD_TRACED = 48              // the groups of the shader that traces alone
+const FORMS = 64
+const FORMS_AFTER = 300
+
+var g_forms_after = 0 - 1       // -1 until it is read (forms_wanted)
+var g_forms_asked = false
+var g_form_frames = 0
+var g_form_map: ptr = null      // intmap: a pipeline to its *Twin, 0 for one with no forms
+var g_form_out: ptr = null      // *Twin whose form is being made, null for none
+var g_form_at = 0               // which of its forms that is
+var g_form_order: ptr = null
+var g_form_next: ptr = null     // *Twin and form asked for since, null for none
+var g_form_next_at = 0
+var g_forms_made = 0
+// Known to be refused by the device: what is not asked for again.
+var g_forms_refused = false
+
+// Forms asked for from the `frames`th frame on, 0 the first; below zero never.
+// AE3D_FORMS says it from outside (off: AE3D_FORMS=-1).
+set_forms_after(frames: int) {
+    g_forms_asked = true
+    g_forms_after = frames
+    if frames < 0 { g_forms_after = 0 - 2 }
+}
+
+forms_wanted() -> bool {
+    if g_forms_after == 0 - 1 {
+        g_forms_after = FORMS_AFTER
+        asked = getenv("AE3D_FORMS")
+        if asked != null { set_forms_after(core.env_int("AE3D_FORMS", FORMS_AFTER)) } else if vkdevice.software() { g_forms_after = 0 - 2 }
+    }
+    return g_forms_after >= 0 && !g_forms_refused
+}
+
+// How many have been made.
+forms_made() -> int { return g_forms_made }
+
+// Between two frames: the one made since taken, and the next that was asked
+// for ordered.
+forms_step() {
+    if !forms_wanted() { return }
+    g_form_frames = g_form_frames + 1
+    if g_form_order != null {
+        if !vkorder.is_made(g_form_order) { return }
+        form_take()
+    }
+    if g_form_next == null || g_forms_refused || !(g_forms_asked || vkorder.beside()) { return }
+    t = g_form_next as *Twin
+    g_form_next = null
+    guided = g_form_next_at >= FORMS
+    v = module_again(t.vertex, t.vertex_words, t.vertex_bytes, guided)
+    f = module_again(t.fragment, t.fragment_words, t.fragment_bytes, guided)
+    if v == null || f == null {
+        if v != null { vk.vkDestroyShaderModule(vkhost.device(), v, null) }
+        if f != null { vk.vkDestroyShaderModule(vkhost.device(), f, null) }
+        g_forms_refused = true
+        return
+    }
+    g_form_out = t as ptr
+    g_form_at = g_form_next_at
+    g_form_order = pipeline_for(v, f, t.blend, t.depth_test, t.depth_write, vktargets.scene_pass(), t.cull, t.is_skinned, t.is_points,
+                                t.layout, t.pulled, t.data, t.moving_cull, guided, g_form_next_at % FORMS)
+}
+
+fn form_take() {
+    if vkorder.handle(g_form_order) != null {
+        ((g_form_out as *Twin).forms as ptr[])[0..FORMS * 2][g_form_at] = g_form_order
+        g_forms_made = g_forms_made + 1
+    } else {
+        vkorder.free_pipeline(g_form_order)
+        g_forms_refused = true
+    }
+    g_form_order = null
+    g_form_out = null
+}
+
+// The forms of `t` gone, the device idle: with `guided` those of the guided
+// pass alone.
+fn forms_free(t: *Twin, guided: bool) {
+    if g_form_next == t as ptr { g_form_next = null }
+    if g_form_out == t as ptr && (!guided || g_form_at >= FORMS) {
+        // Its layout may go next, which a thread making it reads.
+        vkorder.free_pipeline(g_form_order)
+        g_form_order = null
+        g_form_out = null
+    }
+    if t.forms == null { return }
+    forms = (t.forms as ptr[])[0..FORMS * 2]
+    from = if guided { FORMS } else { 0 }
+    for k in from..FORMS * 2 {
+        vkorder.free_pipeline(forms[k])
+        forms[k] = null
+    }
+    if !guided {
+        free(t.forms)
+        t.forms = null
+    }
+}
+
+// Whether a pipeline has forms: an opaque one of the lit shaders, or of a
+// program's hooks in them.
+fn formed(t: *Twin) -> bool {
+    if t.lost || t.blend != 0 || t.is_points { return false }
+    return t.fragment == vkspirv.LIT_RQ_QUOTED_FRAG || t.fragment == vkspirv.LIT_QUOTED_FRAG || (t.data && t.fragment == 0 - 1)
+}
+
+// What a draw binds that would bind `base`, the scene pipeline `p` or, in the
+// guided pass, its twin, and has the groups `off` of its switches off.
+form_of(p: @keep ptr, base: @keep ptr, off: int, guided: bool) -> ptr {
+    if off == 0 || g_form_map == null { return base }
+    found = intmap.get(g_form_map, mem.ptr_to_long(p), 0)
+    if found == 0 { return base }
+    t = mem.long_to_ptr(found) as *Twin
+    held = off
+    if t.fragment == vkspirv.LIT_QUOTED_FRAG { held = off & ~HELD_TRACED }
+    if held == 0 { return base }
+    if t.forms == null { t.forms = calloc(FORMS * 2, 8) }
+    first = if guided { FORMS } else { 0 }
+    forms = (t.forms as ptr[])[0..FORMS * 2]
+    if forms[first + held] != null { return forms[first + held] }
+    if g_form_frames >= g_forms_after && g_form_next == null && (g_form_out != t as ptr || g_form_at != first + held) {
+        g_form_next = t as ptr
+        g_form_next_at = first + held
+    }
+    best = base
+    most = 0
+    for k in 1..FORMS {
+        if forms[first + k] == null || (k & held) != k { continue }
+        n = 0
+        for b in 0..HELD_BITS { n = n + ((k >> b) & 1) }
+        if n > most {
+            most = n
+            best = forms[first + k]
+        }
+    }
+    return best
 }
 
 // Whether a vertex shader of vkspirv's is one a vertex hook goes into.
@@ -808,7 +977,7 @@ build_on(vertex: @keep ptr, fragment: @keep ptr, blend: int, depth_test: bool, d
 build_pipeline(vertex: @keep ptr, fragment: @keep ptr, blend: int, depth_test: bool, depth_write: bool, pass: @keep ptr, cull: bool,
                is_skinned: bool, is_points: bool, layout: @keep ptr, pulled: bool, data: bool, moving_cull: bool) -> ptr {
     p = pipeline_for(vertex, fragment, blend, depth_test, depth_write, pass, cull, is_skinned, is_points, layout, pulled, data, moving_cull,
-                     false)
+                     false, 0)
     if p != null && pass != null && pass == vktargets.scene_pass() {
         twin_keep(p, vertex, fragment, blend, depth_test, depth_write, cull, is_skinned, is_points, layout, pulled, data, moving_cull)
     }
@@ -817,9 +986,11 @@ build_pipeline(vertex: @keep ptr, fragment: @keep ptr, blend: int, depth_test: b
 
 // The same, or with `guided` a scene pipeline's twin (twin_of), for the
 // pass that writes the guides too: ordered by itself (vkorder.order_alone),
-// with the shader modules its own.
+// with the shader modules its own. With `held` one of its forms (form_of),
+// ordered so too.
 fn pipeline_for(vertex: @keep ptr, fragment: @keep ptr, blend: int, depth_test: bool, depth_write: bool, pass: @keep ptr, cull: bool,
-                is_skinned: bool, is_points: bool, layout: @keep ptr, pulled: bool, data: bool, moving_cull: bool, guided: bool) -> ptr {
+                is_skinned: bool, is_points: bool, layout: @keep ptr, pulled: bool, data: bool, moving_cull: bool, guided: bool,
+                held: int) -> ptr {
     water = guided && g_twins_for == TWINS_DENOISER && fragment != null && which_of(fragment) == vkspirv.SEA_QUOTED_FRAG
     tells = water || (guided && fragment != null && blend == 0 && tells_guides(which_of(fragment), data))
     stages = calloc(2, sizeof(VkPipelineShaderStageCreateInfo))
@@ -840,10 +1011,10 @@ fn pipeline_for(vertex: @keep ptr, fragment: @keep ptr, blend: int, depth_test: 
     // (gpu.or_so, #1643), by their specialization constants. A shader without
     // them takes no notice.
     chosen = VkSpecializationInfo {}
-    chosen_entries = calloc(3, sizeof(VkSpecializationMapEntry))
-    chosen_value = calloc(3, 4)
+    chosen_entries = calloc(3 + HELD_BITS, sizeof(VkSpecializationMapEntry))
+    chosen_value = calloc(3 + HELD_BITS, 4)
     if fragment != null && (tells || blend == 0) {
-        asked = (chosen_value as int[])[0..3]
+        asked = (chosen_value as int[])[0..3 + HELD_BITS]
         asked[0] = if tells && g_twins_for == TWINS_DENOISER { 1 } else { 0 }
         asked[1] = if blend == 0 { 0 } else { 1 }
         asked[2] = if tells && g_twins_for == TWINS_MIRRORS { 1 } else { 0 }
@@ -858,9 +1029,16 @@ fn pipeline_for(vertex: @keep ptr, fragment: @keep ptr, blend: int, depth_test: 
         entry1.constantID = gpu.LEFT_CONSTANT
         entry1.offset = 4
         entry1.size = 4
-        chosen.mapEntryCount = 3
+        for k in 0..HELD_BITS {
+            asked[3 + k] = (held >> k) & 1
+            entry = (chosen_entries + (3 + k) * sizeof(VkSpecializationMapEntry)) as *VkSpecializationMapEntry
+            entry.constantID = gpu.HELD_CONSTANT + k
+            entry.offset = 12 + 4 * k
+            entry.size = 4
+        }
+        chosen.mapEntryCount = 3 + HELD_BITS
         chosen.pMapEntries = chosen_entries
-        chosen.dataSize = 12
+        chosen.dataSize = 12 + 4 * HELD_BITS
         chosen.pData = chosen_value
         s1.pSpecializationInfo = (&chosen) as ptr
     }
@@ -1110,7 +1288,7 @@ fn pipeline_for(vertex: @keep ptr, fragment: @keep ptr, blend: int, depth_test: 
     if guided { info.renderPass = vktargets.guided_pass(0) }
     info.subpass = 0
     pipeline = null as ptr
-    if guided {
+    if guided || held != 0 {
         pipeline = vkorder.order_alone(info as ptr, vertex, fragment)
     } else {
         pipeline = vkorder.graphics(info as ptr)
