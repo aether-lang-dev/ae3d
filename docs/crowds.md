@@ -106,11 +106,11 @@ for another, by its height on the screen:
 *The same walkers, posed (left) and at a still level (right), five times as large
 at 100 m and ten times at 200.*
 
-A still of a walk does not tell the two apart at 200 m, and at 100 only by the
-legs being alike. Moving, a walker looked at alone against bare ground does: at
-200 m 44 pixels of it still go through more than 20 levels of 255 in a cycle, at
-100 m 159. Among others it is not picked out. Nearer than that a walking crowd
-keeps its posed levels.
+In a still picture the two are not told apart at 200 m, and at 100 only by the
+legs being alike. Moving, they differ further off: at 200 m 44 pixels of a posed
+walker go through more than 20 levels of 255 in a cycle against bare ground, at
+100 m 159, and of a still one none. So 200 m is for people among others, and one
+walker the eye is led to keeps its posed level.
 
 The same 4,000 people as below, their two levels posed or standing still
 (`benchmarks/bench_posed_levels`, RTX 4070 Ti, 1920x1080, 4x MSAA, the sun's
