@@ -2896,13 +2896,26 @@ else is sent. On a slope they stand on the slope: the place is taken between the
 four texels round it. The weather's are five a second on a square metre for each
 millimetre an hour, 12,800 at once in hard rain, and one lasts a tenth of a
 second; they are out to some 25 m before the eye and thin out towards that, and
-past it the ground is still (#2012). They have the drops' seed, clock, rate and
+past it the ground has the rings (below). They have the drops' seed, clock, rate and
 way. One is not where one drop that was seen came down: the drops drawn stand for thousands each and are spread through
 90 m, and a splash for each would be two or three a second on a square metre. Of
 the drops that fall about one in thirteen has one (J. S. Marshall and W. Palmer,
 "The distribution of raindrops with size", 1948). None is drawn less than two
 pixels and a half of 1080 lines wide, and there are as many fewer. There are
 none of snow or dust, and the wet ground is not changed by where they fall.
+
+**Rings.** Water that lies on a surface (`engine.set_wetness`, what a
+material's porosity leaves of it) is ringed by the rain (#2012): the weather
+says how much comes down (`core.rain_rings_set(rate, seconds)`, millimetres an
+hour, for a program with no weather), and the lit shader leans the film's normal
+by a ring for each drop seen to splash, 128 a second on a square metre at 25 mm
+an hour, each a packet of the slowest waves there are on water: 1.7 cm long, at
+0.22 m/s. A pixel shows what the mean of the waves under it is, and the
+rest of their slope is roughness, so nothing sparkles and a road's mirror is
+broken up all the way, past where a ring is a pixel wide. None in the dry boxes,
+and none under a roof only where the ground there is not wet. Vulkan.
+`tests/test_rain_rings.ae` holds the slope shown and the roughness left to one
+whole at any distance and slant.
 
 `engine.shelter_stats(e)` counts the tiles, how often one was placed, its still
 layer drawn and copied, and what moves drawn over it. `tests/test_shelter.ae`

@@ -133,6 +133,8 @@ struct WorldState {
     vec4 cloud_drift;
     vec4 dry[12];
     int dry_count;
+    float rain_rate;
+    float rain_clock;
 };
 struct ShadowCascades {
     int on;
@@ -1753,6 +1755,81 @@ vec3 ae3d_shaders_lit_wet_through(vec3 a) {
     return vec3(0.5145 * a.x / (1.0 - 0.475 * a.x), 0.5145 * a.y / (1.0 - 0.475 * a.y), 0.5145 * a.z / (1.0 - 0.475 * a.z));
 }
 
+vec2 ae3d_shaders_lit_dry_kept(vec3 b) {
+    vec2 kept = vec2(0.0, 1.0);
+    int i = 0;
+    while (i < 4) {
+        if (i >= world.dry_count) {
+            break;
+        }
+        vec4 r0 = world.dry[i * 3];
+        vec4 r1 = world.dry[i * 3 + 1];
+        vec4 r2 = world.dry[i * 3 + 2];
+        vec3 ax = r1.xyz;
+        vec3 ay = r2.xyz;
+        vec3 az = cross(ax, ay);
+        vec3 from = FragPos - r0.xyz;
+        vec3 way = b - FragPos;
+        vec3 o = vec3(dot(from, ax), dot(from, ay), dot(from, az));
+        vec3 d0 = vec3(dot(way, ax), dot(way, ay), dot(way, az));
+        vec3 d = vec3(abs(d0.x) < 0.000001 ? 0.000001 : d0.x, abs(d0.y) < 0.000001 ? 0.000001 : d0.y, abs(d0.z) < 0.000001 ? 0.000001 : d0.z);
+        vec3 h = vec3(r0.w, r1.w, r2.w);
+        vec3 t0 = (vec3(0.0) - h - o) / d;
+        vec3 t1 = (h - o) / d;
+        vec3 lo = min(t0, t1);
+        vec3 hi = max(t0, t1);
+        float enters = max(max(lo.x, lo.y), lo.z);
+        float leaves = min(min(hi.x, hi.y), hi.z);
+        if (enters < leaves && enters < kept.y && leaves > kept.x) {
+            if (enters - kept.x >= kept.y - leaves) {
+                kept = vec2(kept.x, enters);
+            } else {
+                kept = vec2(leaves, kept.y);
+            }
+        }
+        i = i + 1;
+    }
+    return kept;
+}
+
+bool ae3d_shaders_lit_in_the_open() {
+    vec2 kept = ae3d_shaders_lit_dry_kept(FragPos + vec3(0.0, 0.02, 0.0));
+    return kept.y > kept.x;
+}
+
+vec3 ae3d_shaders_lit_rain_rings(vec2 p, vec2 dx, vec2 dy) {
+    float much = 10927.0;
+    float a = much * dot(dx, dx);
+    float b = much * dot(dy, dy);
+    vec2 slope = vec2(0.0);
+    if (min(a, b) < 4.0) {
+        int i = 0;
+        while (i < 4) {
+            vec2 at = p * 4.0 + vec2(0.37, 0.61) * float(i);
+            vec2 cell = floor(at);
+            float t = world.rain_clock * 2.0 + ae3d_shaders_lit_cloud_hash(vec3(cell.x, cell.y, float(i)));
+            float turn = floor(t);
+            float age = (t - turn) * 0.5;
+            float drop = ae3d_shaders_lit_cloud_hash(vec3(cell.x + 131.0 * turn, cell.y, float((i + 4))));
+            if (drop * 25.0 < world.rain_rate && age < 0.34) {
+                vec2 off = (at - cell - vec2(0.3) - vec2(fract(drop * 97.0), fract(drop * 7919.0)) * 0.4) * 0.25;
+                float far = max(length(off), 0.0005);
+                vec2 away = off / far;
+                float x = (far - 0.22 * age) / 0.017;
+                if (abs(x) < 1.6) {
+                    float seen_x = dot(dx, away);
+                    float seen_y = dot(dy, away);
+                    float left = 1.0 - age / 0.34;
+                    slope = slope + away * (0.35 * left * left * exp(-1.5 * x * x - much * (seen_x * seen_x + seen_y * seen_y)) * sin(6.2831853 * x));
+                }
+            }
+            i = i + 1;
+        }
+    }
+    float shown = exp(-2.0 * min(a, b)) / sqrt(1.0 + 6.2831853 * abs(a - b));
+    return vec3(slope.x, slope.y, 0.000376 * world.rain_rate / 25.0 * (1.0 - shown));
+}
+
 vec3 ae3d_shaders_lit_sent_on(vec3 f0, float ndotv, float rough) {
     if (shading.multiple_scattering == 0) {
         return vec3(1.0);
@@ -3275,12 +3352,24 @@ void main() {
     }
     float wet_mirror = 0.0;
     vec3 albedo = albedo6;
+    vec2 rain_dx = vec2(0.0);
+    vec2 rain_dy = vec2(0.0);
+    if (world.rain_rate > 0.0) {
+        rain_dx = dFdx(FragPos).xz;
+        rain_dy = dFdy(FragPos).xz;
+    }
     if (wet > 0.001) {
         float soak = wet * material.porosity * (1.0 - metal);
         float film = wet * (1.0 - material.porosity);
         albedo = albedo6 * (1.0 - soak - 0.35 * film) + ae3d_shaders_lit_wet_through(albedo6) * soak;
         float soaked = adjusted0 * mix(1.0, 0.6, soak);
         adjusted = max(mix(soaked, 0.05, film), 0.08);
+        if (world.rain_rate > 0.0 && film > 0.05 && ae3d_shaders_lit_in_the_open()) {
+            vec3 rings = ae3d_shaders_lit_rain_rings(FragPos.xz, rain_dx, rain_dy) * film;
+            norm = normalize(norm - vec3(rings.x, 0.0, rings.y));
+            ndotv = clamp(dot(norm, view_dir), 0.001, 1.0);
+            adjusted = sqrt(sqrt(adjusted * adjusted * adjusted * adjusted + 2.0 * rings.z * film));
+        }
         wet_mirror = film * 0.7;
     } else {
         wet_mirror = 0.0;

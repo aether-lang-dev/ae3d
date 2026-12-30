@@ -216,7 +216,9 @@ struct WorldState {
     float4 cloud_drift;
     float4 dry[12];
     int dry_count;
-    char ae_pad2[12];
+    float rain_rate;
+    float rain_clock;
+    char ae_pad2[4];
 };
 static_assert(sizeof(WorldState) == 1664, "WorldState: std140");
 static_assert(__builtin_offsetof(WorldState, lights) == 0, "WorldState.lights: std140");
@@ -242,6 +244,8 @@ static_assert(__builtin_offsetof(WorldState, cloud_shadow) == 1424, "WorldState.
 static_assert(__builtin_offsetof(WorldState, cloud_drift) == 1440, "WorldState.cloud_drift: std140");
 static_assert(__builtin_offsetof(WorldState, dry) == 1456, "WorldState.dry: std140");
 static_assert(__builtin_offsetof(WorldState, dry_count) == 1648, "WorldState.dry_count: std140");
+static_assert(__builtin_offsetof(WorldState, rain_rate) == 1652, "WorldState.rain_rate: std140");
+static_assert(__builtin_offsetof(WorldState, rain_clock) == 1656, "WorldState.rain_clock: std140");
 
 struct Grid {
     float4 dims;
