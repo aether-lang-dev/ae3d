@@ -1,0 +1,837 @@
+// What a controller gives back to the hand: a wheel's torque, a stick's
+// spring, a pad's two motors, and the jolts of a kerb or a blow
+// (docs/joysticks.md).
+//
+//     in = engine.input(e)
+//     feel = input.haptics_of(in)
+//     haptics.torque(feel, wheel, 0.3)                    // each step: -1 to 1, more turns it to its axis' high end
+//     haptics.damper(feel, wheel, 0.1)                    // until it is changed
+//     haptics.jolt(feel, wheel, 0.4, 30.0, 0.1)           // share, hertz, seconds
+//     haptics.rumble(feel, pad, 0.2, 0.7, 0.15)           // the slow motor, the fast one, seconds
+//
+// A device is named by the key ae3d.joystick has for it. The game says what
+// moves them; this is what they are told, and when. `ae3d.input` steps it once
+// a frame, and a device is told only what has changed.
+//
+// A torque is a tyre's or a rudder's, new at every step, and holds for a
+// quarter of a second past the last time it was given: a game that stops,
+// or is paused, leaves no wheel pulling by itself. A number that is none is no
+// torque. With the window behind another every device is let go, and takes it
+// up again where it is when the window is back.
+//
+// On Windows a wheel or a stick is driven through DirectInput and a pad through
+// XInput, both found when first asked for: a machine without them has none.
+// Elsewhere there is no back end yet: `can` answers 0 and nothing is sent.
+//
+// Nothing here needs a device: `record` stands one in that only writes down what
+// it is told, for a test, a replay or an agent.
+import std.list
+import std.heap
+import std.string
+import std.mem
+import ae3d.platform
+import ae3d.joystick
+import ae3d.joystick (Sticks)
+
+exports (
+    Haptics, Motor, Told,
+    TORQUE, RUMBLE, HOLD,
+    TOLD_TORQUE, TOLD_RUMBLE, TOLD_SPRING, TOLD_DAMPER, TOLD_JOLT,
+    haptics_new, haptics_free, step,
+    can, torque, rumble, spring, damper, jolt, quiet, quiet_all,
+    set_strength, strength, set_reversed, trouble,
+    record, told_count, told_at, forget_told,
+    feedback_devices, guid_of, effect_of
+)
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+// What a device can do: a wheel's or a stick's torque with its spring, damper
+// and jolts, a pad's two motors.
+const TORQUE = 1
+const RUMBLE = 2
+
+// How long a torque holds past the last time it was given, seconds.
+const HOLD = 0.25
+// The least change worth telling a device: a step of DirectInput's forces, of
+// which there are 10,000 to the whole.
+const LEAST = 0.0001
+
+// What a device was told.
+const TOLD_TORQUE = 0               // a: the torque
+const TOLD_RUMBLE = 1               // a: the slow motor, b: the fast one
+const TOLD_SPRING = 2               // a: its strength, b: its centre
+const TOLD_DAMPER = 3               // a: its strength
+const TOLD_JOLT = 4                 // a: its strength, b: hertz
+const KINDS = 5
+
+struct Told {
+    what: int
+    a: float
+    b: float
+}
+
+// The most a recorded device keeps, the oldest let go first.
+const KEPT = 4096
+
+const NONE = 0
+const RECORDED = 1
+const DIRECT = 2
+const XPAD = 3
+
+struct Motor {
+    key: string
+    kind: int                        // NONE where nothing drives it: not plugged in, or it cannot
+    abilities: int
+    reversed: bool
+    // Asked for.
+    torque: float
+    torque_left: float
+    low: float
+    high: float
+    rumble_left: float
+    centre: float
+    spring: float
+    damper: float
+    jolt: float
+    hertz: float
+    jolt_left: float
+    // What it was told last, a pair for each kind.
+    last: float[]
+    told: ptr                        // list of *Told, a recorded one's
+    // DirectInput's device and one effect of it for each kind; XInput's player.
+    device: ptr
+    effects: ptr[]
+    player: int
+    away: bool                       // let go while the window is behind another
+    retry: float                     // seconds until one that could not be had is asked for again
+}
+
+struct Haptics {
+    motors: ptr                      // list of *Motor
+    strength: float
+    let_go: bool                     // the window is behind another
+    window: ptr
+    sticks: *Sticks
+    // DirectInput and its force feedback devices, XInput's call.
+    direct: ptr
+    direct_tried: bool
+    found: ptr
+    listed: int                      // how many joysticks there were when they were listed
+    pads: ptr
+    pads_state: ptr
+    pads_tried: bool
+    trouble: string
+}
+
+haptics_new() -> *Haptics {
+    h = heap.new(Haptics)
+    h.motors = list.new()
+    h.strength = 1.0
+    h.listed = 0 - 1
+    h.trouble = ""
+    return h
+}
+
+haptics_free(h: *Haptics) {
+    if h == null { return }
+    for k in 0..list.size(h.motors) {
+        m = list.get_raw(h.motors, k) as *Motor
+        close(h, m)
+        forget(m)
+        list.free(m.told)
+        free(m.last)
+        free(m.effects)
+        heap.free(m)
+    }
+    list.free(h.motors)
+    close_direct(h)
+    if h.found != null { free(h.found) }
+    heap.free(h)
+}
+
+// Why a device could not be driven, "" where nothing went wrong.
+trouble(h: *Haptics) -> string { return h.trouble }
+
+// The player's own: every force and motor times this, 0 to 1.
+set_strength(h: *Haptics, share: float) { h.strength = share_of(share) }
+strength(h: *Haptics) -> float { return h.strength }
+
+// 0 to 1; what is no number is 0.
+fn share_of(x: float) -> float {
+    if x > 1.0 { return 1.0 }
+    if x > 0.0 { return x }
+    return 0.0
+}
+
+// -1 to 1.
+fn signed_of(x: float) -> float {
+    if x < 0.0 { return 0.0 - share_of(0.0 - x) }
+    return share_of(x)
+}
+
+fn seconds_of(x: float) -> float {
+    if x > 0.0 { return x }
+    return 0.0
+}
+
+fn known(h: *Haptics, key: string) -> *Motor {
+    for k in 0..list.size(h.motors) {
+        m = list.get_raw(h.motors, k) as *Motor
+        if string.equals(m.key, key) == 1 { return m }
+    }
+    return null
+}
+
+fn motor(h: *Haptics, key: string) -> *Motor {
+    m = known(h, key)
+    if m != null { return m }
+    m = heap.new(Motor)
+    m.key = string.copy(key)
+    m.last = (calloc(KINDS * 2, 8) as float[])[0..KINDS * 2]
+    m.effects = (calloc(KINDS, 8) as ptr[])[0..KINDS]
+    m.told = list.new()
+    m.hertz = 1.0
+    m.player = 0 - 1
+    list.add_raw(h.motors, m)
+    return m
+}
+
+// What the device can do, TORQUE and RUMBLE added; 0 where it is not there or
+// nothing drives it. It is had by the asking, for this program alone where it
+// has a torque: a wheel's own spring to the middle is taken off then.
+can(h: *Haptics, key: string) -> int {
+    m = motor(h, key)
+    if m.kind == NONE { open(h, m) }
+    return m.abilities
+}
+
+// The torque about a wheel's axis or along a stick's first, -1 to 1 of the most
+// it has: more pushes it to the high end of its axis, right on a wheel.
+// Given at every step, and gone a quarter of a second after the last time.
+torque(h: *Haptics, key: string, turn: float) {
+    m = motor(h, key)
+    m.torque = signed_of(turn)
+    m.torque_left = HOLD
+}
+
+// A pad's motors for `seconds`: `low` the heavy one, slow and coarse, `high`
+// the light one, quick and fine, each 0 to 1. Another in its place at once.
+rumble(h: *Haptics, key: string, low: float, high: float, seconds: float) {
+    m = motor(h, key)
+    m.low = share_of(low)
+    m.high = share_of(high)
+    m.rumble_left = seconds_of(seconds)
+}
+
+// A spring to `centre` of the axis (-1 to 1), and a drag on how fast it is
+// turned, each 0 to 1 and until it is changed. 0 is none.
+spring(h: *Haptics, key: string, centre: float, share: float) {
+    m = motor(h, key)
+    m.centre = signed_of(centre)
+    m.spring = share_of(share)
+}
+damper(h: *Haptics, key: string, share: float) { motor(h, key).damper = share_of(share) }
+
+// A shake of a wheel or a stick to and fro, `hertz` times a second for
+// `seconds`: a kerb, a rough road, a blow. Another in its place at once.
+jolt(h: *Haptics, key: string, share: float, hertz: float, seconds: float) {
+    m = motor(h, key)
+    m.jolt = share_of(share)
+    m.hertz = 1.0
+    if hertz > 1.0 { m.hertz = hertz }
+    if hertz > 500.0 { m.hertz = 500.0 }
+    m.jolt_left = seconds_of(seconds)
+}
+
+// Everything asked of it taken back.
+quiet(h: *Haptics, key: string) {
+    m = known(h, key)
+    if m == null { return }
+    m.torque_left = 0.0
+    m.rumble_left = 0.0
+    m.jolt_left = 0.0
+    m.spring = 0.0
+    m.damper = 0.0
+}
+quiet_all(h: *Haptics) {
+    for k in 0..list.size(h.motors) { quiet(h, (list.get_raw(h.motors, k) as *Motor).key) }
+}
+
+// A wheel whose driver has its forces the other way round.
+set_reversed(h: *Haptics, key: string, reversed: bool) { motor(h, key).reversed = reversed }
+
+// --- a device that only records ----------------------------------------------------------------------------
+
+// The device of `key` stood in for by one that writes down what it is told and
+// does nothing: TORQUE, RUMBLE or both. The real one, if any, is let go.
+record(h: *Haptics, key: string, abilities: int) {
+    m = motor(h, key)
+    close(h, m)
+    forget(m)
+    m.kind = RECORDED
+    m.abilities = abilities
+}
+
+told_count(h: *Haptics, key: string) -> int {
+    m = known(h, key)
+    if m == null { return 0 }
+    return list.size(m.told)
+}
+
+// What it was told, the first first; null past the last.
+told_at(h: *Haptics, key: string, k: int) -> *Told {
+    if k < 0 || k >= told_count(h, key) { return null }
+    return list.get_raw(known(h, key).told, k) as *Told
+}
+
+forget_told(h: *Haptics, key: string) {
+    m = known(h, key)
+    if m != null { forget(m) }
+}
+
+fn forget(m: *Motor) {
+    while list.size(m.told) > 0 {
+        heap.free(list.get_raw(m.told, 0) as *Told)
+        list.remove(m.told, 0)
+    }
+}
+
+fn write_down(m: *Motor, what: int, a: float, b: float) {
+    if list.size(m.told) >= KEPT {
+        heap.free(list.get_raw(m.told, 0) as *Told)
+        list.remove(m.told, 0)
+    }
+    t = heap.new(Told)
+    t.what = what
+    t.a = a
+    t.b = b
+    list.add_raw(m.told, t)
+}
+
+// --- a step ------------------------------------------------------------------------------------------------
+
+// `seconds` on, by ae3d.input once a frame: what has run out ends, and each
+// device is told what has changed. `sticks` says what is plugged in; `window` is
+// whose the devices are; `real` false lets every real one go.
+step(h: *Haptics, sticks: @keep *Sticks, window: @keep ptr, real: bool, seconds: float) {
+    h.sticks = sticks
+    h.window = window
+    h.let_go = !real || (window != null && !platform.window_focused(window))
+    for k in 0..list.size(h.motors) {
+        m = list.get_raw(h.motors, k) as *Motor
+        if m.kind == NONE {
+            m.retry = m.retry - seconds
+            if m.retry <= 0.0 && asks(m) { open(h, m) }
+        } else if m.kind != RECORDED && !joystick.connected(sticks, m.key) {
+            close(h, m)
+        }
+        if m.kind == DIRECT { direct_window(m, h.let_go) }
+        if m.kind != NONE && !m.away { tell(h, m) }
+        m.torque_left = m.torque_left - seconds
+        m.rumble_left = m.rumble_left - seconds
+        m.jolt_left = m.jolt_left - seconds
+    }
+}
+
+fn asks(m: *Motor) -> bool {
+    return m.torque_left > 0.0 || m.rumble_left > 0.0 || m.jolt_left > 0.0 || m.spring > 0.0 || m.damper > 0.0
+}
+
+fn tell(h: *Haptics, m: *Motor) {
+    all = h.strength
+    if h.let_go && m.kind != RECORDED { all = 0.0 }
+    if (m.abilities & TORQUE) != 0 {
+        turn = 0.0
+        if m.torque_left > 0.0 { turn = m.torque * all }
+        if m.reversed { turn = 0.0 - turn }
+        say(h, m, TOLD_TORQUE, turn, 0.0)
+        centre = m.centre
+        if m.reversed { centre = 0.0 - centre }
+        say(h, m, TOLD_SPRING, m.spring * all, if m.spring * all > 0.0 { centre } else { 0.0 })
+        say(h, m, TOLD_DAMPER, m.damper * all, 0.0)
+        shake = 0.0
+        if m.jolt_left > 0.0 { shake = m.jolt * all }
+        say(h, m, TOLD_JOLT, shake, if shake > 0.0 { m.hertz } else { 0.0 })
+    }
+    if (m.abilities & RUMBLE) != 0 {
+        on = 0.0
+        if m.rumble_left > 0.0 { on = all }
+        say(h, m, TOLD_RUMBLE, m.low * on, m.high * on)
+    }
+}
+
+fn apart(a: float, b: float) -> bool { return a - b > LEAST || b - a > LEAST }
+
+// Told where it differs from the last time, and to nothing always.
+fn say(h: *Haptics, m: *Motor, what: int, a: float, b: float) {
+    was_a = m.last[what * 2]
+    was_b = m.last[what * 2 + 1]
+    if a == was_a && b == was_b { return }
+    if !apart(a, was_a) && !apart(b, was_b) && (a != 0.0 || b != 0.0) { return }
+    done = false
+    if m.kind == RECORDED {
+        write_down(m, what, a, b)
+        done = true
+    } else if m.kind == DIRECT {
+        done = direct_say(m, what, a, b)
+    } else if m.kind == XPAD {
+        done = pad_say(h, m, a, b)
+    }
+    if !done { return }
+    m.last[what * 2] = a
+    m.last[what * 2 + 1] = b
+}
+
+fn open(h: *Haptics, m: *Motor) {
+    m.retry = 1.0
+    if h.sticks == null { return }
+    d = joystick.find(h.sticks, m.key)
+    if d == null || d.id < 0 { return }
+    if string.starts_with(d.guid, "78696e707574") == 1 {
+        pad_open(h, m)
+    } else {
+        direct_open(h, m, d.guid)
+    }
+}
+
+fn close(h: *Haptics, m: *Motor) {
+    if m.kind == DIRECT { direct_close(m) }
+    if m.kind == XPAD { _ = pad_say(h, m, 0.0, 0.0) }
+    if m.kind == DIRECT { h.listed = 0 - 1 }
+    m.kind = NONE
+    m.abilities = 0
+    m.away = false
+    m.retry = 0.0
+    m.player = 0 - 1
+    for k in 0..KINDS * 2 { m.last[k] = 0.0 }
+}
+
+// Which of the devices alike it is, 1 for the first: `guid`, `guid#2`, ...
+fn nth_of(key: string, guid: string) -> int {
+    for n in 2..17 {
+        if string.equals(key, "${guid}#${n}") == 1 { return n }
+    }
+    return 1
+}
+
+// --- Windows: XInput's two motors --------------------------------------------------------------------------
+
+extern LoadLibraryA(name: string) -> ptr
+extern GetProcAddress(library: ptr, name: string) -> ptr
+extern GetModuleHandleA(name: ptr) -> ptr
+extern glfwGetWin32Window(window: ptr) -> ptr
+// device_found's and axis_found's own names in C, whose addresses DirectInput takes.
+extern ae3d_haptics_device_found(instance: ptr, into: ptr) -> int
+extern ae3d_haptics_axis_found(object: ptr, into: ptr) -> int
+
+fn pad_open(h: *Haptics, m: *Motor) {
+    when target.os == "windows" {
+        if !h.pads_tried {
+            h.pads_tried = true
+            names = ["xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"]
+            for k in 0..3 {
+                if h.pads == null {
+                    library = LoadLibraryA(names[k])
+                    if library != null {
+                        h.pads = GetProcAddress(library, "XInputSetState")
+                        h.pads_state = GetProcAddress(library, "XInputGetState")
+                    }
+                }
+            }
+        }
+        if h.pads == null || h.pads_state == null {
+            h.trouble = "this Windows has no XInput"
+            return
+        }
+        // GLFW does not say which player a pad is: the nth pad it lists is taken
+        // to be the nth player there.
+        n = 0
+        for k in 0..joystick.count(h.sticks) {
+            d = joystick.at(h.sticks, k)
+            if d.id >= 0 && string.starts_with(d.guid, "78696e707574") == 1 {
+                n = n + 1
+                if string.equals(d.key, m.key) == 1 { break }
+            }
+        }
+        state = calloc(4, 4)
+        get = h.pads_state as fn(int, ptr) -> int
+        for p in 0..4 {
+            if get(p, state) == 0 {
+                n = n - 1
+                if n == 0 { m.player = p }
+            }
+        }
+        free(state)
+        if m.player < 0 { return }
+        m.kind = XPAD
+        m.abilities = RUMBLE
+    }
+}
+
+fn pad_say(h: *Haptics, m: *Motor, low: float, high: float) -> bool {
+    when target.os == "windows" {
+        if h.pads == null || m.player < 0 { return false }
+        // XINPUT_VIBRATION: the left motor, which is the heavy one, and the right.
+        speeds = calloc(1, 4)
+        slow = (low * 65535.0) as int
+        fast = (high * 65535.0) as int
+        mem.set_byte(speeds, 0, slow & 255)
+        mem.set_byte(speeds, 1, slow >> 8)
+        mem.set_byte(speeds, 2, fast & 255)
+        mem.set_byte(speeds, 3, fast >> 8)
+        set = h.pads as fn(int, ptr) -> int
+        done = set(m.player, speeds) == 0
+        free(speeds)
+        return done
+    } else {
+        return false
+    }
+}
+
+// --- Windows: DirectInput's forces -------------------------------------------------------------------------
+//
+// dinput.h's interfaces are tables of functions: each is called by its place
+// there. The numbers below are that header's, for a program of 64 bits.
+
+const GAME_DEVICES = 4               // DI8DEVCLASS_GAMECTRL
+const ATTACHED_WITH_FORCE = 257      // DIEDFL_ATTACHEDONLY | DIEDFL_FORCEFEEDBACK
+const FOREMOST_ALONE = 5             // DISCL_EXCLUSIVE | DISCL_FOREGROUND
+const WHOLE = 10000.0                // DI_FFNOMINALMAX
+
+const RELEASE = 2                    // IUnknown's
+const DI_CREATE_DEVICE = 3           // IDirectInput8W's
+const DI_ENUM_DEVICES = 4
+const DEV_ENUM_OBJECTS = 4           // IDirectInputDevice8W's
+const DEV_SET_PROPERTY = 6
+const DEV_ACQUIRE = 7
+const DEV_UNACQUIRE = 8
+const DEV_SET_DATA_FORMAT = 11
+const DEV_SET_COOPERATIVE_LEVEL = 13
+const DEV_CREATE_EFFECT = 18
+const DEV_SEND_COMMAND = 22
+const FX_SET_PARAMETERS = 6          // IDirectInputEffect's
+const FX_START = 7
+const FX_STOP = 8
+
+// The most devices listed, and what is kept of each: its own GUID, then the
+// first word of its product's, then whether that is a make and model.
+const LISTED = 16
+const ENTRY = 24
+
+// IID_IDirectInput8W, and GUID_ConstantForce, whose first byte counts up to the
+// other effects'.
+const DIRECT_INPUT_8W[] = [0x31, 0x80, 0x79, 0xBF, 0x3A, 0x48, 0xA2, 0x4D, 0xAA, 0x99, 0x5D, 0x64, 0xED, 0x36, 0x97, 0x00]
+const CONSTANT_FORCE[] = [0x20, 0x1C, 0x54, 0x13, 0x33, 0x8E, 0xD0, 0x11, 0x9A, 0xD0, 0x00, 0xA0, 0xC9, 0xA0, 0x6E, 0x35]
+const SINE = 3
+const SPRING = 7
+const DAMPER = 8
+
+fn method(object: ptr, which: int) -> ptr { return mem.get_ptr(mem.get_ptr(object, 0), which * 8) }
+
+fn release(object: ptr) {
+    if object == null { return }
+    let_go = method(object, RELEASE) as fn(ptr) -> int
+    _ = let_go(object)
+}
+
+// GLFW's name of a make and model, from the first word of the product's GUID
+// (win32_joystick.c).
+guid_of(product: int) -> string {
+    return "03000000${hex(product & 255)}${hex((product >> 8) & 255)}0000${hex((product >> 16) & 255)}${hex((product >> 24) & 255)}000000000000"
+}
+
+fn hex(byte: int) -> string {
+    digits = "0123456789abcdef"
+    high = string.substring(digits, byte / 16, byte / 16 + 1)
+    low = string.substring(digits, byte % 16, byte % 16 + 1)
+    return "${high}${low}"
+}
+
+// DirectInput tells of a device: its DIDEVICEINSTANCEW into the list.
+@c_callback("ae3d_haptics_device_found")
+device_found(instance: ptr, into: ptr) -> int {
+    n = mem.get_int(into, 0)
+    if n >= LISTED { return 0 }
+    at = into + (8 + n * ENTRY)
+    for k in 0..4 { _ = mem.set_int(at, k * 4, mem.get_int(instance, 4 + k * 4)) }
+    _ = mem.set_int(at, 16, mem.get_int(instance, 20))
+    // Its last eight bytes end in "PIDVID" where the first word is the make's
+    // and the model's.
+    named = mem.get_byte(instance, 30) == 80 && mem.get_byte(instance, 31) == 73 && mem.get_byte(instance, 32) == 68
+    _ = mem.set_int(at, 20, if named { 1 } else { 0 })
+    _ = mem.set_int(into, 0, n + 1)
+    return 1
+}
+
+// An axis that has a motor: its DIDEVICEOBJECTINSTANCEW's type and instance.
+@c_callback("ae3d_haptics_axis_found")
+axis_found(object: ptr, into: ptr) -> int {
+    _ = mem.set_int(into, 0, mem.get_int(object, 24))
+    return 0
+}
+
+fn list_direct(h: *Haptics) -> bool {
+    when target.os == "windows" {
+        if !h.direct_tried {
+            h.direct_tried = true
+            library = LoadLibraryA("dinput8.dll")
+            maker = null
+            if library != null { maker = GetProcAddress(library, "DirectInput8Create") }
+            if maker == null {
+                h.trouble = "this Windows has no DirectInput 8"
+                return false
+            }
+            id = guid_bytes(DIRECT_INPUT_8W, 0)
+            out = calloc(1, 8)
+            begin = maker as fn(ptr, int, ptr, ptr, ptr) -> int
+            got = begin(GetModuleHandleA(null), 2048, id, out, null)
+            h.direct = mem.get_ptr(out, 0)
+            free(out)
+            free(id)
+            if got < 0 || h.direct == null {
+                h.trouble = "DirectInput would not start (${got})"
+                h.direct = null
+                return false
+            }
+            h.found = calloc(8 + LISTED * ENTRY, 1)
+        }
+        if h.direct == null { return false }
+        plugged = 0
+        if h.sticks != null { plugged = joystick.count(h.sticks) }
+        if h.listed != plugged {
+            h.listed = plugged
+            _ = mem.set_int(h.found, 0, 0)
+            enumerate = method(h.direct, DI_ENUM_DEVICES) as fn(ptr, int, ptr, ptr, int) -> int
+            got = enumerate(h.direct, GAME_DEVICES, (&ae3d_haptics_device_found) as ptr, h.found, ATTACHED_WITH_FORCE)
+            if got < 0 { h.trouble = "DirectInput would not list its devices (${got})" }
+        }
+        return true
+    } else {
+        return false
+    }
+}
+
+// How many devices with force feedback DirectInput has, -1 where there is no
+// DirectInput.
+feedback_devices(h: *Haptics) -> int {
+    if !list_direct(h) { return 0 - 1 }
+    return mem.get_int(h.found, 0)
+}
+
+fn close_direct(h: *Haptics) {
+    release(h.direct)
+    h.direct = null
+}
+
+fn guid_bytes(from: int[], more: int) -> ptr {
+    id = calloc(16, 1)
+    for k in 0..16 { _ = mem.set_byte(id, k, from[k]) }
+    _ = mem.set_byte(id, 0, from[0] + more)
+    return id
+}
+
+fn direct_open(h: *Haptics, m: *Motor, guid: string) {
+    when target.os == "windows" {
+        if !list_direct(h) || h.window == null { return }
+        n = nth_of(m.key, guid)
+        instance = null
+        for k in 0..mem.get_int(h.found, 0) {
+            at = h.found + (8 + k * ENTRY)
+            if mem.get_int(at, 20) == 1 && string.equals(guid_of(mem.get_int(at, 16)), guid) == 1 {
+                n = n - 1
+                if n == 0 { instance = at }
+            }
+        }
+        // One without force feedback is not on the list.
+        if instance == null { return }
+        out = calloc(1, 8)
+        maker = method(h.direct, DI_CREATE_DEVICE) as fn(ptr, ptr, ptr, ptr) -> int
+        got = maker(h.direct, instance, out, null)
+        m.device = mem.get_ptr(out, 0)
+        if got < 0 || m.device == null {
+            h.trouble = "the device could not be opened (${got})"
+            m.device = null
+            free(out)
+            return
+        }
+        bad = direct_ready(h, m, out)
+        free(out)
+        if bad != "" {
+            h.trouble = bad
+            release(m.device)
+            m.device = null
+            return
+        }
+        m.kind = DIRECT
+        m.abilities = TORQUE
+    }
+}
+
+// The device made this window's, its own centring off, and an effect of each
+// kind made on its first axis with a motor. "" or what went wrong.
+fn direct_ready(h: *Haptics, m: *Motor, out: ptr) -> string {
+    when target.os == "windows" {
+        d = m.device
+        share = method(d, DEV_SET_COOPERATIVE_LEVEL) as fn(ptr, ptr, int) -> int
+        got = share(d, glfwGetWin32Window(h.window), FOREMOST_ALONE)
+        if got < 0 { return "the device is not to be had alone (${got})" }
+        // Its first axis with a motor: DIDFT_AXIS | DIDFT_FFACTUATOR.
+        _ = mem.set_int(out, 0, 0)
+        objects = method(d, DEV_ENUM_OBJECTS) as fn(ptr, ptr, ptr, int) -> int
+        _ = objects(d, (&ae3d_haptics_axis_found) as ptr, out, 16777219)
+        axis = mem.get_int(out, 0)
+        if axis == 0 { return "the device has no axis with a motor" }
+        // DIDATAFORMAT of one word, that axis (DIOBJECTDATAFORMAT), absolute.
+        format = calloc(56, 1)
+        _ = mem.set_int(format, 0, 32)
+        _ = mem.set_int(format, 4, 24)
+        _ = mem.set_int(format, 8, 1)
+        _ = mem.set_int(format, 12, 4)
+        _ = mem.set_int(format, 16, 1)
+        _ = mem.set_ptr(format, 24, format + 32)
+        _ = mem.set_int(format, 32 + 12, axis & 16777215)
+        lay = method(d, DEV_SET_DATA_FORMAT) as fn(ptr, ptr) -> int
+        got = lay(d, format)
+        free(format)
+        if got < 0 { return "the device does not take its axis (${got})" }
+        // DIPROP_AUTOCENTER off: a DIPROPDWORD for the whole device.
+        off = calloc(20, 1)
+        _ = mem.set_int(off, 0, 20)
+        _ = mem.set_int(off, 4, 16)
+        property = method(d, DEV_SET_PROPERTY) as fn(ptr, ptr, ptr) -> int
+        _ = property(d, mem.long_to_ptr(9 as long), off)
+        free(off)
+        take = method(d, DEV_ACQUIRE) as fn(ptr) -> int
+        _ = take(d)
+        // DISFFC_RESET, DISFFC_SETACTUATORSON.
+        command = method(d, DEV_SEND_COMMAND) as fn(ptr, int) -> int
+        _ = command(d, 1)
+        _ = command(d, 16)
+        for what in 0..KINDS {
+            if what != TOLD_RUMBLE { m.effects[what] = effect_new(d, what, out) }
+        }
+        if m.effects[TOLD_TORQUE] == null { return "the device takes no constant force" }
+        return ""
+    } else {
+        return "no DirectInput"
+    }
+}
+
+// An effect of a kind, saying nothing yet; null where the device has none such.
+fn effect_new(d: ptr, what: int, out: ptr) -> ptr {
+    more = 0
+    if what == TOLD_JOLT { more = SINE }
+    if what == TOLD_SPRING { more = SPRING }
+    if what == TOLD_DAMPER { more = DAMPER }
+    id = guid_bytes(CONSTANT_FORCE, more)
+    fx = effect_of(what, 0.0, 0.0)
+    _ = mem.set_ptr(out, 0, null)
+    maker = method(d, DEV_CREATE_EFFECT) as fn(ptr, ptr, ptr, ptr, ptr) -> int
+    got = maker(d, id, fx, out, null)
+    free(fx)
+    free(id)
+    if got < 0 { return null }
+    return mem.get_ptr(out, 0)
+}
+
+fn whole(x: float) -> int { return (x * WHOLE) as int }
+
+// A DIEFFECT with its axis, its direction and its own numbers behind it, one
+// block to be freed: until it is stopped, at full gain, on no button. Along the
+// axis itself: which way is the force's own sign, as the DirectX SDK's FFConst
+// has it.
+effect_of(what: int, a: float, b: float) -> ptr {
+    fx = calloc(112, 1)
+    own = 4
+    if what == TOLD_JOLT { own = 16 }
+    if what == TOLD_SPRING || what == TOLD_DAMPER { own = 24 }
+    _ = mem.set_int(fx, 0, 80)
+    _ = mem.set_int(fx, 4, 18)                    // DIEFF_CARTESIAN | DIEFF_OBJECTOFFSETS
+    _ = mem.set_int(fx, 8, 0 - 1)                 // INFINITE
+    _ = mem.set_int(fx, 16, 10000)
+    _ = mem.set_int(fx, 20, 0 - 1)                // DIEB_NOTRIGGER
+    _ = mem.set_int(fx, 28, 1)
+    _ = mem.set_ptr(fx, 32, fx + 80)              // the axis, at 0 of the data format
+    _ = mem.set_ptr(fx, 40, fx + 84)              // its direction
+    _ = mem.set_int(fx, 56, own)
+    _ = mem.set_ptr(fx, 64, fx + 88)
+    if what == TOLD_TORQUE { _ = mem.set_int(fx, 88, whole(a)) }
+    if what == TOLD_JOLT {
+        // DIPERIODIC: how far, about what, from where in it, microseconds each.
+        _ = mem.set_int(fx, 88, whole(a))
+        _ = mem.set_int(fx, 100, if b > 0.0 { (1000000.0 / b) as int } else { 100000 })
+    }
+    if what == TOLD_SPRING || what == TOLD_DAMPER {
+        // DICONDITION: about where, how hard to either side, the most of each.
+        _ = mem.set_int(fx, 88, whole(b))
+        _ = mem.set_int(fx, 92, whole(a))
+        _ = mem.set_int(fx, 96, whole(a))
+        _ = mem.set_int(fx, 100, 10000)
+        _ = mem.set_int(fx, 104, 10000)
+    }
+    return fx
+}
+
+// A device whose window went behind another is let go, its effects gone with it,
+// and is had again when the window is back: everything asked of it told anew.
+fn direct_window(m: *Motor, let_go: bool) {
+    if let_go == m.away { return }
+    if let_go {
+        away = method(m.device, DEV_UNACQUIRE) as fn(ptr) -> int
+        _ = away(m.device)
+        m.away = true
+    } else {
+        m.away = !direct_take(m)
+    }
+}
+
+fn direct_take(m: *Motor) -> bool {
+    take = method(m.device, DEV_ACQUIRE) as fn(ptr) -> int
+    if take(m.device) < 0 { return false }
+    for k in 0..KINDS * 2 { m.last[k] = 0.0 }
+    return true
+}
+
+// An effect with new numbers, started where it was at nothing and stopped where
+// it comes to that: one that goes on is not begun again. A device taken by
+// another program meanwhile is had again and told once more. One without that
+// kind of effect has nothing to be told.
+fn direct_say(m: *Motor, what: int, a: float, b: float) -> bool {
+    effect = m.effects[what]
+    if effect == null { return true }
+    fx = effect_of(what, a, b)
+    ok = direct_put(effect, fx, m.last[what * 2] == 0.0)
+    if !ok && direct_take(m) { ok = direct_put(effect, fx, true) }
+    free(fx)
+    if ok && a == 0.0 {
+        stop = method(effect, FX_STOP) as fn(ptr) -> int
+        _ = stop(effect)
+    }
+    return ok
+}
+
+fn direct_put(effect: ptr, fx: ptr, start: bool) -> bool {
+    set = method(effect, FX_SET_PARAMETERS) as fn(ptr, ptr, int) -> int
+    // DIEP_TYPESPECIFICPARAMS, and DIEP_START. DI_DOWNLOADSKIPPED, 3, is kept
+    // and not told: the device is not had.
+    got = set(effect, fx, if start { 536871168 } else { 256 })
+    return got >= 0 && got != 3
+}
+
+fn direct_close(m: *Motor) {
+    if m.device == null { return }
+    for k in 0..KINDS {
+        if m.effects[k] != null {
+            stop = method(m.effects[k], FX_STOP) as fn(ptr) -> int
+            _ = stop(m.effects[k])
+            release(m.effects[k])
+            m.effects[k] = null
+        }
+    }
+    away = method(m.device, DEV_UNACQUIRE) as fn(ptr) -> int
+    _ = away(m.device)
+    release(m.device)
+    m.device = null
+}

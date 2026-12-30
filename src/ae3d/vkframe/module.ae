@@ -132,7 +132,7 @@ exports (frames_lost, stat_cpu_ms, fence_slow, picture_update, picture_update_pa
     set_refit_target, refit_budget, refit_ms, refit_begin, refit_end, refit_limit,
     stage_name, mark_grass_placed, mark_grass_drawn, STAGES,
     set_upscaler, set_upscale_learned, upscale_learned, upscaler, upscaler_in_force, upscaling_over_time, upscale_camera, folding, upscale_targets, upscale_sharpness, set_dof, dof, dof_focus, dof_aperture, dof_max_radius,
-    set_motion_blur, motion_blur, motion_blur_scale, motion_blur_max, motion_blur_samples,
+    set_motion_blur, set_motion_blur_camera, motion_blur_camera, motion_blur, motion_blur_scale, motion_blur_max, motion_blur_samples,
     render_scale, set_taa, taa, taa_history, set_taa_sharpness, taa_sharpness, set_ssr, ssr, set_ssr_params, set_ssr_roughness, ssr_road_height, ssr_strength, ssr_roughness, set_ssao, ssao, ssao_radius,
     ssao_intensity, occlusion_pass, prepass_ao_ready, prepass_ao, hemisphere_ready, hemisphere_begin, mark_sky_done, mark_opaque_done, begin_fragments, end_fragments, fragment_sample, fragments_blended, fragments_available, mark_occlusion_done,
     prepass_available, solid_prepass, depth_block, depth_batch, prepass_begin, prepass_end, prepass_over, set_prepassable, prepass_takes_draw, prepass_recording, set_prepass_cutout, set_field_map, cutout_prepass_available, set_capture_bypass, default_texture,
@@ -144,7 +144,7 @@ exports (frames_lost, stat_cpu_ms, fence_slow, picture_update, picture_update_pa
     SKY_CLOUD_SIZE, SKY_CLOUD_HISTORY, SKY_OVERCAST, SKY_OVERCAST_COLOUR, SKY_SUN_RADIUS, SKY_BYTES, sky_words, set_sky_int, set_sky_float, set_sky_vec3,
     set_sky_mat4, set_sky_clip_mat4, set_composite_haze, set_tone_mapper, set_grade, water_word, set_water_int, set_water_float, set_water_vec3,
     set_water_array, draw_world_text, crowd_pull_pipeline, CROWD_FRAMES, CROWD_COLUMNS, CROWD_ROWS, CROWD_WIDTH, CROWD_HEIGHT,
-    CROWD_TRAVEL, CROWD_PHASE_STEP, CROWD_PULL_BITS, CROWD_REACH, set_crowd_int, set_crowd_float, set_crowd_vec3
+    CROWD_TRAVEL, CROWD_TRAVEL_SIDE, CROWD_PHASE_STEP, CROWD_PULL_BITS, CROWD_REACH, set_crowd_int, set_crowd_float, set_crowd_vec3
 )
 
 extern calloc(count: int, size: int) -> ptr
@@ -439,11 +439,13 @@ var g_dof_coc_pass: ptr = null
 var g_dof_gather_pass: ptr = null
 // Motion blur (#1273): off, the share of a frame the shutter is open, the
 // longest streak (pixels of a 1080-line frame), the taps a pixel gathers,
-// and its three quoted passes.
+// and its quoted passes.
 var g_motion_blur = false
+var g_blur_camera = 1.0          // the share of the camera's own motion that streaks (#2130)
 var g_blur_scale = 0.5
 var g_blur_max = 40.0
 var g_blur_samples = 8
+var g_mb_own_pass: ptr = null
 var g_mb_rows_pass: ptr = null
 var g_mb_tiles_pass: ptr = null
 var g_mb_neighbour_pass: ptr = null
@@ -640,7 +642,8 @@ const CROWD_TRAVEL = 20         // float
 const CROWD_PHASE_STEP = 24     // float
 const CROWD_PULL_BITS = 28      // int
 const CROWD_REACH = 32          // vec4
-const CROWD_BYTES = 48
+const CROWD_TRAVEL_SIDE = 48    // float
+const CROWD_BYTES = 64
 var g_crowd_words: ptr = null
 // Each crowd ring's shader's fields resolved once (crowd_plan, #1663): list
 // of *CrowdPlan, freed with the rings.
@@ -1728,6 +1731,9 @@ start(width: int, height: int, measure: bool = true) -> bool {
     g_dof_gather_pass = vkquote.pass_new(dof.dof_gather(Texture { image: null }, vec2(0.0, 0.0), 0.0),
                                          vkspirv.DOF_GATHER_QUOTED_VERT, vkspirv.DOF_GATHER_QUOTED_FRAG,
                                          vkspirv.DOF_GATHER_QUOTED_HASH, vktargets.hdr_pass(), 1) as ptr
+    g_mb_own_pass = vkquote.pass_new(motionblur.mb_own(Texture { image: null }, Texture { image: null }, vec2(0.0, 0.0), zero_mat4(), 1.0),
+                                     vkspirv.MB_OWN_QUOTED_VERT, vkspirv.MB_OWN_QUOTED_FRAG,
+                                     vkspirv.MB_OWN_QUOTED_HASH, vktargets.hdr_pass(), 1) as ptr
     g_mb_rows_pass = vkquote.pass_new(motionblur.mb_tile_rows(Texture { image: null }, vec2(0.0, 0.0), 0.0, 0.0, 0.0),
                                       vkspirv.MB_TILE_ROWS_QUOTED_VERT, vkspirv.MB_TILE_ROWS_QUOTED_FRAG,
                                       vkspirv.MB_TILE_ROWS_QUOTED_HASH, vktargets.hdr_pass(), 1) as ptr
@@ -2047,6 +2053,8 @@ shutdown() {
     g_dof_coc_pass = null
     vkquote.pass_free(g_dof_gather_pass as *QuotedPass)
     g_dof_gather_pass = null
+    vkquote.pass_free(g_mb_own_pass as *QuotedPass)
+    g_mb_own_pass = null
     vkquote.pass_free(g_mb_rows_pass as *QuotedPass)
     g_mb_rows_pass = null
     vkquote.pass_free(g_mb_tiles_pass as *QuotedPass)
@@ -2170,6 +2178,7 @@ shutdown() {
     g_upscaler = 0
     g_dof_enabled = false
     g_motion_blur = false
+    g_blur_camera = 1.0
     vktargets.set_render_scale(0.0)
     g_ready = false
 }
@@ -6726,10 +6735,37 @@ set_motion_blur(on: bool, scale: float, max_px: float, samples: int) {
     if !g_ready || !on { return }
     ensure_camdepth()
 }
+// The share of the camera's own motion in the streaks (#2130): 1 all of it, 0
+// a thing's own way through the world alone.
+set_motion_blur_camera(share: float) {
+    g_blur_camera = share
+    if g_blur_camera < 0.0 { g_blur_camera = 0.0 }
+    if g_blur_camera > 1.0 { g_blur_camera = 1.0 }
+}
+motion_blur_camera() -> float { return g_blur_camera }
 motion_blur() -> bool { return g_motion_blur && !g_light_only }
 motion_blur_scale() -> float { return g_blur_scale }
 motion_blur_max() -> float { return g_blur_max }
 motion_blur_samples() -> int { return g_blur_samples }
+
+// The motion vectors `motion` with the camera's share left in them, for the
+// passes after; 0 where they cannot be made, and the scene's are read.
+fn motion_blur_own(motion: int, rw: int, rh: int) -> int {
+    if g_mb_own_pass == null || g_upscale_camera == null || !vktargets.blur_own_ensure() { return 0 }
+    lens = (g_upscale_camera as float[])[0..20]
+    s = vkquote.shader(g_mb_own_pass as *QuotedPass)
+    _n = gpu.set_vec2(s, "nudge", lens[18] / rw, lens[19] / rh)
+    _m = gpu.set_mat4(s, "last_from_now", g_upscale_camera)
+    _c = gpu.set_float(s, "camera", g_blur_camera)
+    begin_pass(vktargets.hdr_pass(), vktargets.blur_framebuffer(5), rw, rh, 0)
+    vkhost.set_pass_open(true)
+    viewport(rw, rh)
+    draw_quoted2(g_mb_own_pass as *QuotedPass, 0, vktexture.view(motion), vktexture.sampler_of(motion),
+                 vktargets.camdepth_view(), vktargets.camdepth_sampler())
+    vk.vkCmdEndRenderPass(commands_now())
+    vkhost.set_pass_open(false)
+    return vktargets.blur_texture(5)
+}
 
 // Motion blur over the light `source`, `sw` by `sh` (the temporal pass's,
 // or DLSS's at the frame's size): the motion vectors' longest streak in
@@ -6758,6 +6794,10 @@ motion_blur_chain(source: int, sw: int, sh: int) -> int {
     // in the vectors' pixels.
     most = g_blur_max * sh / 1080.0
     most_motion = g_blur_max * rh / 1080.0
+    if g_blur_camera < 1.0 {
+        own = motion_blur_own(motion, rw, rh)
+        if own != 0 { motion = own }
+    }
     // The longest along each row of a tile, then down the tile's rows.
     rows_shader = vkquote.shader(g_mb_rows_pass as *QuotedPass)
     _ts = gpu.set_vec2(rows_shader, "screen_size", rw * 1.0, rh * 1.0)
@@ -8385,6 +8425,7 @@ fn crowd_word(name: string) -> int {
     if name == "impostorHeight" { return CROWD_HEIGHT }
     if name == "crowdTravel" { return CROWD_TRAVEL }
     if name == "crowdPhaseStep" { return CROWD_PHASE_STEP }
+    if name == "crowdTravelSide" { return CROWD_TRAVEL_SIDE }
     if name == "pullVertexBits" { return CROWD_PULL_BITS }
     if name == "shadowReach" { return CROWD_REACH }
     return 0 - 1
