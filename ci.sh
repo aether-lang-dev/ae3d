@@ -384,6 +384,15 @@ validation_targets() {
         echo "$name"
     done
 }
+# A throwaway: a joystick over the agent channel (#2029), one Linux leg.
+case "$(uname -s) $TIER:$SHARD" in
+    Linux*" suites:0/6") ;;
+    *) echo "nothing to do on this runner"; exit 0 ;;
+esac
+suite_sources() { for t in test_agent test_agent_attached test_agent_components test_agent_until test_agent_record test_joystick test_input test_haptics; do echo "tests/$t.ae"; done; }
+validation_targets() { :; }
+benchmark_sources() { :; }
+
 
 if [ "${1:-}" = --list-validation ]; then
     if in_tier suites; then validation_targets "$(suite_sources)"; fi
@@ -1396,6 +1405,28 @@ if [ -s "$BUILD_DIR/runs" ]; then
 fi
 
 fi
+
+step "docs/agent.md"
+if ./scripts/gen_agent_docs.sh --check; then pass "is what the engine says of itself"; else fail "docs/agent.md"; ./scripts/gen_agent_docs.sh; git diff docs/agent.md | cut -c1-2000; git checkout docs/agent.md; fi
+A=src/ae3d/agent/module.ae
+seed() {   # seed <name> <sed expression>: test_agent fails without the rule
+    cp $A build/kept.txt; sed -i "$2" $A
+    cmp -s $A build/kept.txt && fail "$1: nothing changed"
+    if ./build.sh tests/test_agent.ae $1 >build/$1.log 2>&1; then
+        if timeout 300 ./build/$1 >build/$1.txt 2>&1; then fail "$1 passed: test_agent proves nothing of it"; else pass "$1 fails, as it has to"; fi
+        grep -E "FAIL" build/$1.txt | head -8
+    else fail "$1 (build)"; tail -n 20 build/$1.log; fi
+    cp build/kept.txt $A
+}
+step "each rule broken"
+seed unchecked 's/^            if wrong != "" { return wrong }$//'
+seed as_it_comes 's/^            wrong = move_wrong(input.joysticks(service), moves, k)$/&\n            if wrong == "" { joystick_move(input.joysticks(service), move_at(moves, k)) }/'
+seed raw_alone 's/json.num(joystick.value(sticks, d.key, a))/json.num(joystick.raw(sticks, d.key, a))/'
+seed as_it_was 's/^    moves = json.object_get_raw(request, "joystick")$/    moves = null as ptr/'
+printf 'ci: %d failure(s)\n' "$failures"
+[ "$failures" -eq 0 ]
+exit
+
 
 if in_tier suites; then
 step "Vulkan under the validation layer, synchronization included"
