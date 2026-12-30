@@ -284,7 +284,9 @@ are decoded (by what the bytes are: PNG, JPEG, TGA, BMP) and registered under
 (#1378), before its materials ask for them, so a load costs about its
 slowest image rather than the sum: a pine of a 2048² PNG atlas and six 1k
 JPEGs from 200 ms to 121 ms on 24 threads. Images beside a `.gltf` decode
-over the pool too (`core.preload_images`). Decoding across files loaded
+over the pool too (`core.preload_images`), and as a scene starts its models'
+textures are laid out for the device over it as well (`ae3d.texturelay`,
+#2169). Decoding across files loaded
 together, and GPU-compressed textures, are #1385. A sparse accessor (#868) is made whole as it is opened, the
 base values (zeros with no buffer view) with the sparse elements written over
 them, so positions, normals, UVs and indices alike come out substituted; one

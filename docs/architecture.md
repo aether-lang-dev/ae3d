@@ -70,8 +70,27 @@ starts in that frame, before its first update, and is no part of this. A window 
 meanwhile goes at once: the driver finishes the pipelines it is making, no
 other is begun, the scripts not started yet are not started, and `engine.run`
 returns.
-`AE3D_START_TIMES=1` prints where a start's time went, and each other scene's. `tests/test_start.ae`,
-`tests/test_loading.ae`.
+`tests/test_start.ae`, `tests/test_loading.ae`.
+
+Where the start's time went is there to read once its first frame is drawn
+(#1392), in sections that add up to it:
+
+```
+for i in 0..engine.start_sections(e) {
+    println("${engine.start_section_ms(e, i)} ms  ${engine.start_section_name(e, i)}")
+}
+println("${engine.start_ms(e)} ms in all")
+```
+
+First the phases in their order (the window, the pictures decoded, the models
+taken up, the settings, the clouds' noise, the scripts' start, the first
+frame), then the backend's own work wherever it was done, taken out of the
+phases: the pipelines, the meshes, the textures, what is sent to the device,
+the device opened, the swapchain, the pictures read one at a time, the textures' texels laid
+out, the cluster graphs and the ray structures. The first frame is among them,
+since what is made at first use (a reflection probe, the rays' probes, a game
+object's script) is paid for there. After `engine.load` they are the new
+scene's. `AE3D_START_TIMES=1` prints the same.
 
 ## Another scene
 
