@@ -366,6 +366,15 @@ done
 sed -E 's/ (shader|tuple)-source / library /' "$tmp/pinned" > "$tmp/pinned_all"
 sed -E 's/ (shader|tuple)-source / library /' "$tmp/whole" | diff -u - "$tmp/pinned_all"
 
+# Selective imports of vec4[32] helpers, directly or through a fixture,
+# failed with E0301 after building the library on v0.1039.0 (52812067133).
+awk -v compiler_ref=v0.1039.0 -f scripts/suite_routes.awk tests/test_pushers.ae tests/test_pushers_lean.ae \
+    tests/test_lit_hooks.ae examples/wheat_field.ae tests/test_gpu_lit.ae > "$tmp/parts"
+for unit in tests/test_pushers tests/test_pushers_lean tests/test_lit_hooks examples/wheat_field; do
+    grep -Fxq "$unit.ae shader-source 0" "$tmp/parts"
+done
+grep -Fxq "tests/test_gpu_lit.ae library 0" "$tmp/parts"
+
 # These suites time the engine, so they can share its optimised build.
 # Retain optimisation if the library is unavailable on a given runner.
 for suite in crawl fall_heap writhe car_over_body springs; do
