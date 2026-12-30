@@ -77,6 +77,7 @@ import ae3d.lampshadows
 import ae3d.shelter
 import ae3d.shelter (Shelter, ShelterStats)
 import ae3d.vkshelter
+import ae3d.soaking
 
 exports (
     VKRenderer, SubmissionCounts,
@@ -3442,7 +3443,7 @@ gather_casters(r: *VKRenderer, set: int) {
                 m.lamp_dynamic = false
             }
         }
-        if (look & LOOK_MERGES) != 0 || look == LOOK_ASK && shadow_batchable(m) {
+        if ((look & LOOK_MERGES) != 0 || look == LOOK_ASK && shadow_batchable(m)) && (!shelters || m.shed_vbo == 0) {
             moved = m.shadow_stamp != m.world_stamp
             if set == CASTS_KEY { m.shadow_stamp = m.world_stamp }
             b = shadow_batch_for(r, set, m)
@@ -3610,6 +3611,14 @@ device_crowd_sphere(m: *Model) -> Vec4 {
         }
     }
     return Vec4 { x: dc.bound_x, y: dc.bound_y, z: dc.bound_z, w: dc.bound_r }
+}
+
+// Whether all that falls on `m` goes in: its own word, or its layers'
+// (ae3d.soaking), of which those that shed it may have no triangle.
+sheds_none(m: *Model) -> bool {
+    if !core.layer_soaks_wanted() { return m.soaks }
+    kind = soaking.sheds(m)
+    return kind == soaking.SHEDS_NONE || (kind == soaking.SHEDS_PART && m.shed_vbo == 0)
 }
 
 // Whether a caster moves on its own, where no world stamp says so: a
@@ -3794,7 +3803,7 @@ fn met_over(start: int, end: int, _worker: int, context: ptr) {
         m = it.model as *Model
         it.kind = shadow_kind(m)
         it.moves = moves_in(g_met_set, m)
-        it.plain = weight_of_plain(m) > 0
+        it.plain = weight_of_plain(m) > 0 && !(g_met_mode == 2 && m.shed_vbo != 0)
         it.tiles = 0
         if it.kind != SHADOW_CROWD { it.tiles = met_tiles(r, m) }
         i = i + 1
@@ -3827,7 +3836,7 @@ fn met_tiles(r: *VKRenderer, m: *Model) -> long {
 }
 
 fn tile_met(r: *VKRenderer, a: int, m: *Model, centre: Vec3, radius: float) -> bool {
-    if g_met_mode == 2 && m.soaks && shelter.tile(r.shelter as *Shelter, a).sheds { return false }
+    if g_met_mode == 2 && sheds_none(m) && shelter.tile(r.shelter as *Shelter, a).sheds { return false }
     return reaches_tile(r, g_met_mode, a, 0, centre, radius)
 }
 
@@ -4063,7 +4072,9 @@ fn batch_met(batch: *VKBatch, i: int, layer: int) -> long {
 fn caster_weight(r: *VKRenderer, m: *Model) -> int {
     weight = 1
     if m.skeleton != null { weight = 3 }
-    if !passes_wide() || !draws_plainly(r, m) { return 0 - weight }
+    // The part of it that sheds the rain is drawn into the tiles that ask for
+    // it, and which tile is its own to know (g_tile_a).
+    if !passes_wide() || !draws_plainly(r, m) || (g_cast_mode == 2 && m.shed_vbo != 0) { return 0 - weight }
     return weight
 }
 
@@ -4711,6 +4722,12 @@ cast_model(r: *VKRenderer, m: *Model) {
     }
     // A shadow mesh of its own (core.model_set_shadow_mesh) before a proxy.
     if m.shadow_vbo != 0 { vbo = m.shadow_vbo }
+    // Of what sheds the rain only that part of it (ae3d.soaking), whole at
+    // every distance.
+    if m.shed_vbo != 0 && g_tile_r != null && g_tile_mode == 2 && shelter.tile(r.shelter as *Shelter, g_tile_a).sheds {
+        shadow_cut(r, m, null, m.shed_vbo, false, null, 1, false, instances)
+        return
+    }
     if m.device_crowd != null {
         vkdesc.set_float(vkscene.OFF_MATERIALCUTOUT, 0.0)
         dc = m.device_crowd as *DeviceCrowd
@@ -4993,7 +5010,7 @@ shadow_batch_for(r: *VKRenderer, set: int, m: *Model) -> *VKBatch {
         // and by the same faces.
         if b.mesh == m.vbo && moves_in(set, b.first as *Model) == moves_in(set, m) &&
            (b.first as *Model).casts_shadow == m.casts_shadow &&
-           (set != CASTS_SHELTER || (b.first as *Model).soaks == m.soaks) &&
+           (set != CASTS_SHELTER || sheds_none(b.first as *Model) == sheds_none(m)) &&
            core.model_sway_equals(b.first as *Model, m) && cut_alike(r, b.first as *Model, m) {
             return b
         }
@@ -6754,6 +6771,20 @@ fn shading_copy(r: *VKRenderer, from: int, to: int) {
     }
 }
 
+// The part of `m` that sheds the rain, where its ground layers do not all do
+// alike (ae3d.soaking): on the device as it is now, or none of any other.
+refresh_shed(m: *Model) {
+    if soaking.sheds(m) != soaking.SHEDS_PART {
+        if m.shed_vbo != 0 { vkmesh.mesh_free(m.shed_vbo) ; m.shed_vbo = 0 }
+        return
+    }
+    stamp = m.shed_stamp
+    part = soaking.shed_mesh(m)
+    if m.shed_vbo != 0 && m.shed_stamp == stamp { return }
+    if m.shed_vbo != 0 { vkmesh.mesh_free(m.shed_vbo) ; m.shed_vbo = 0 }
+    if core.mesh_index_count(part) > 0 { m.shed_vbo = vkmesh.mesh_upload(part) }
+}
+
 // A mesh edited after the model was registered. Identical geometry is uploaded
 // once and shared by everything built from it, so the old handle is let go and
 // the new shape uploaded on its own: writing over the shared one would reshape
@@ -6763,6 +6794,7 @@ fn shading_copy(r: *VKRenderer, from: int, to: int) {
 // mesh it took: the first of them ended the mesh's being dirty, and the rest
 // went on drawing its old shape (#2024).
 refresh_geometry(m: *Model) {
+    if core.layer_soaks_wanted() { refresh_shed(m) }
     if m.ray_mesh != null && geometry.mesh_dirty(m.ray_mesh) == 1 && vkrays.query() {
         if m.ray_vbo != 0 && m.ray_bones == 0 && geometry.mesh_form_held(m.ray_mesh, vkmesh.mesh_held_version(m.ray_vbo)) {
             // The triangles upload_ray_mesh found whole.
@@ -9530,7 +9562,7 @@ batch_filed(r: *VKRenderer, b: *VKBatch, at: int) {
 const KIND_DAMAGED = 0             // with a mask of its damage
 const KIND_MEADOW = 1              // of a grass field
 const KIND_READY = 2               // shown, its bounds behind its copies or itself following the camera
-const KIND_FRESH = 3               // its vertices moved, or shown, with copies, levels, a mesh for the rays or for the shadow, or a mesh edited
+const KIND_FRESH = 3               // its vertices moved, or shown, with copies, levels, a mesh for the rays or for the shadow, a part that sheds the rain, or a mesh edited
 const KIND_MORPHED = 4             // with morph targets
 const KIND_SKINNED = 5             // with a skeleton
 const KIND_CROWD = 6               // a crowd's the device sorts
@@ -9609,6 +9641,8 @@ fn kinds_of(m: *Model) -> int {
         given = geometry.mesh_version_given(m.mesh)
         if m.is_instanced || core.model_instance_lod_count(m) > 0 || m.ray_mesh != null || m.shadow_vbo != 0 ||
            given == 0 || given != m.mesh_version { bits = bits | (1 << KIND_FRESH) }
+        // Its shedding part to be cut, or let go (refresh_shed).
+        if core.layer_soaks_wanted() && (m.shed_vbo != 0 || soaking.sheds(m) == soaking.SHEDS_PART) { bits = bits | (1 << KIND_FRESH) }
     }
     return bits
 }
@@ -10940,6 +10974,7 @@ upload_extra_meshes(r: *VKRenderer, m: *Model) {
 free_extra_meshes(r: *VKRenderer, m: *Model) {
     if m.ray_vbo != 0 { vkmesh.mesh_free(m.ray_vbo) ; m.ray_vbo = 0 }
     if m.shadow_vbo != 0 { vkmesh.mesh_free(m.shadow_vbo) ; m.shadow_vbo = 0 }
+    if m.shed_vbo != 0 { vkmesh.mesh_free(m.shed_vbo) ; m.shed_vbo = 0 }
     count = core.model_instance_lod_count(m)
     level = 1
     while level <= count {
