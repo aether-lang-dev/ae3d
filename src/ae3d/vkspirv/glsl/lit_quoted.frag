@@ -385,7 +385,16 @@ struct OnGlass {
     vec3 u_way;
     vec3 v_way;
     float cover;
-    float lets;
+    vec3 face;
+    float veil;
+    float dirt;
+    vec3 dust;
+};
+
+struct OnSheet {
+    float veil;
+    float thick;
+    vec3 dust;
 };
 
 struct DropHere {
@@ -1561,7 +1570,7 @@ vec3 ae3d_shaders_lit_f0_under_coat(vec3 f0) {
 }
 
 OnGlass ae3d_shaders_lit_dry_glass(vec3 n) {
-    return OnGlass(n, vec2(0.0, 0.0), 0.0, 0.0, vec3(0.0), vec3(0.0), 0.0, 1.0);
+    return OnGlass(n, vec2(0.0, 0.0), 0.0, 0.0, vec3(0.0), vec3(0.0), 0.0, n, 0.0, 0.0, vec3(0.0));
 }
 
 vec3 ae3d_shaders_lit_pane_normal(vec3 n) {
@@ -1580,6 +1589,68 @@ vec3 ae3d_shaders_lit_pane_normal(vec3 n) {
     float trail = (1.0 - smoothstep(0.0, 0.3, x * x)) * smoothstep(0.0, 0.5, y) * (1.0 - smoothstep(0.5, 3.0, y));
     vec3 slope = side * (x * (bead + trail)) + cross(n, side) * (y * bead);
     return normalize(n + slope * (material.rain * (0.4 + drop.z)));
+}
+
+float ae3d_shaders_composite_haze_hash(vec2 p) {
+    vec3 a = fract(vec3(p.x, p.y, p.x) * 0.1031);
+    vec3 b = a + vec3(dot(a, a.yzx + vec3(33.33)));
+    return fract((b.x + b.y) * b.z);
+}
+
+vec2 ae3d_shaders_pane_grit(vec2 p) {
+    vec2 id = floor(p + vec2((p.x + p.y) * 0.3660254));
+    vec2 a = p - id + vec2((id.x + id.y) * 0.2113249);
+    float step_x = a.x > a.y ? 1.0 : 0.0;
+    vec2 next = vec2(step_x, 1.0 - step_x);
+    vec2 b = a - next + vec2(0.2113249);
+    vec2 c = a - vec2(0.5773503);
+    float na = ae3d_shaders_composite_haze_hash(id) * 6.2831853;
+    float nb = ae3d_shaders_composite_haze_hash(id + next) * 6.2831853;
+    float nc = ae3d_shaders_composite_haze_hash(id + vec2(1.0)) * 6.2831853;
+    float wa = max(0.5 - dot(a, a), 0.0);
+    float wb = max(0.5 - dot(b, b), 0.0);
+    float wc = max(0.5 - dot(c, c), 0.0);
+    vec2 sum = vec2(cos(na) * a.x + sin(na) * a.y, cos(na) * a.y - sin(na) * a.x) * (wa * wa * wa * wa) + vec2(cos(nb) * b.x + sin(nb) * b.y, cos(nb) * b.y - sin(nb) * b.x) * (wb * wb * wb * wb) + vec2(cos(nc) * c.x + sin(nc) * c.y, cos(nc) * c.y - sin(nc) * c.x) * (wc * wc * wc * wc);
+    return clamp(vec2(0.5) + sum * 49.5, vec2(0.0), vec2(1.0));
+}
+
+float ae3d_shaders_pane_ramp(float x, float apart) {
+    if (x >= apart) {
+        return x;
+    }
+    if (x <= -apart) {
+        return 0.0;
+    }
+    return (x + apart) * (x + apart) / (4.0 * apart);
+}
+
+OnSheet ae3d_shaders_pane_marks_over(vec2 uv, float wide) {
+    if (vec2(textureSize(surface_map, 0)).y < 270.0) {
+        return OnSheet(0.0, 0.0, vec3(0.0));
+    }
+    float x = clamp(uv.x * 256.0 - 0.5, 0.0, 255.0);
+    float y = clamp(uv.y * 144.0 - 0.5, 0.0, 143.0);
+    float x0 = floor(x);
+    float y0 = floor(y);
+    float x1 = min(x0 + 1.0, 255.0);
+    float y1 = min(y0 + 1.0, 143.0);
+    vec4 first = texelFetch(surface_map, ivec2(vec2(x0 + 0.5, y0 + 129.5)), 0);
+    vec4 mark = mix(mix(first, texelFetch(surface_map, ivec2(vec2(x1 + 0.5, y0 + 129.5)), 0), x - x0), mix(texelFetch(surface_map, ivec2(vec2(x0 + 0.5, y1 + 129.5)), 0), texelFetch(surface_map, ivec2(vec2(x1 + 0.5, y1 + 129.5)), 0), x - x0), y - y0);
+    if (mark.y <= 0.0) {
+        return OnSheet(mark.x * 0.3, 0.0, vec3(0.0));
+    }
+    vec2 p = vec2(uv.x * material.sheet.x, uv.y * material.sheet.y);
+    float own = floor(first.z * 255.0 + 0.5);
+    vec2 coarse = ae3d_shaders_pane_grit(vec2(p.x * 0.8776 - p.y * 0.4794, p.x * 0.4794 + p.y * 0.8776) * 700.0 + vec2(3.7 + own * 5.31, 11.1 + own * 3.17));
+    vec2 fine = ae3d_shaders_pane_grit(vec2(-0.3233 * p.x - 0.9463 * p.y, 0.9463 * p.x - 0.3233 * p.y) * 1900.0 + vec2(27.3 + own * 2.73, 8.9 + own * 7.19));
+    vec2 blotch = ae3d_shaders_pane_grit(vec2(p.x * 0.4536 - p.y * 0.8912, p.x * 0.8912 + p.y * 0.4536) * 70.0 + vec2(5.3 + own * 4.57, 2.1 + own * 6.83));
+    float seen_coarse = exp(-(wide * wide * 490000.0));
+    float seen_fine = exp(-(wide * wide * 3610000.0));
+    float seen_patch = exp(-(wide * wide * 4900.0));
+    float grains = 2.0 * mark.y - 0.5 + (coarse.x - 0.5) * (0.35 * seen_coarse) + (fine.x - 0.5) * (0.25 * seen_fine) + (blotch.x - 0.5) * (0.4 * seen_patch);
+    float lost = 0.175 * (1.0 - seen_coarse) + 0.125 * (1.0 - seen_fine) + 0.2 * (1.0 - seen_patch);
+    float thick = clamp(mark.y * 0.35 + 0.65 * (ae3d_shaders_pane_ramp(grains, lost) - ae3d_shaders_pane_ramp(grains - 1.0, lost)), 0.0, 1.0);
+    return OnSheet(mark.x * 0.3, thick, texelFetch(surface_map, ivec2(vec2(0.5, 273.5)), 0).rgb);
 }
 
 vec4 ae3d_shaders_pane_drop_word(float at) {
@@ -1649,9 +1720,6 @@ DropHere ae3d_shaders_pane_drop_over(vec2 uv, float across) {
 OnGlass ae3d_shaders_lit_drop_on_glass(vec2 uv, vec2 uv_dx, vec2 uv_dy, vec3 p_dx, vec3 p_dy, vec3 n, vec3 view_dir) {
     OnGlass dry = ae3d_shaders_lit_dry_glass(n);
     float wide = sqrt(length(cross(p_dx, p_dy)));
-    if (wide >= 0.0015) {
-        return dry;
-    }
     float laid = uv_dx.x * uv_dy.y - uv_dx.y * uv_dy.x;
     float turned = laid < 0.0 ? -1.0 : 1.0;
     vec2 at = uv;
@@ -1674,9 +1742,14 @@ OnGlass ae3d_shaders_lit_drop_on_glass(vec2 uv, vec2 uv_dx, vec2 uv_dy, vec3 p_d
     if (at.x < 0.0 || at.x > 1.0 || at.y < 0.0 || at.y > 1.0) {
         return dry;
     }
+    OnSheet mark = ae3d_shaders_pane_marks_over(at, wide);
+    OnGlass marked = OnGlass(n, vec2(0.0, 0.0), 0.0, 0.0, vec3(0.0), vec3(0.0), 0.0, n, mark.veil, mark.thick, mark.dust);
+    if (wide >= 0.0015) {
+        return marked;
+    }
     DropHere here = ae3d_shaders_pane_drop_over(at, material.sheet.x / material.sheet.y);
     if (here.radius <= 0.0) {
-        return dry;
+        return marked;
     }
     float r = min(length(here.off), 1.0);
     float lean = min(r * here.steep, 0.98);
@@ -1685,7 +1758,7 @@ OnGlass ae3d_shaders_lit_drop_on_glass(vec2 uv, vec2 uv_dx, vec2 uv_dy, vec3 p_d
     vec3 off = (u_way * here.off.x + v_way * here.off.y) / max(length(here.off), 0.0001);
     float facing = sqrt(1.0 - lean * lean);
     float edge = 1.0 - smoothstep(max(1.0 - 1.5 * wide / (here.radius * material.sheet.y), 0.0), 1.0, r);
-    return OnGlass(normalize(n * facing + off * lean), here.off, here.steep, wide / (here.radius * material.sheet.y), u_way, v_way, here.share * edge * (1.0 - smoothstep(0.0008, 0.0015, wide)), 0.98 * (1.0 - pow(1.0 - facing, 5.0)));
+    return OnGlass(normalize(n * facing + off * lean), here.off, here.steep, wide / (here.radius * material.sheet.y), u_way, v_way, here.share * edge * (1.0 - smoothstep(0.0008, 0.0015, wide)), n, mark.veil, mark.thick, mark.dust);
 }
 
 bool ae3d_shaders_lit_ways_told(float held) {
@@ -2198,15 +2271,27 @@ vec3 ae3d_shaders_lit_ember_light() {
     return ae3d_shaders_lit_black_body(heat * (ae_held1 ? 0.0 : material.embers)) * (h2 * h2) * material.ember_glow;
 }
 
-float ae3d_shaders_pane_drop_bend(float lean) {
-    return lean * (0.36 + 0.2 * lean * lean);
-}
-
-vec3 ae3d_shaders_lit_drop_way(OnGlass drop, vec3 view_dir, vec2 shift) {
+vec4 ae3d_shaders_lit_drop_way(OnGlass drop, vec3 view_dir, vec2 shift) {
     vec2 at = drop.off + shift * drop.pixel;
     float r = max(length(at), 0.0001);
     float lean = min(min(r, 1.0) * drop.steep, 0.98);
-    return normalize(-view_dir - (drop.u_way * at.x + drop.v_way * at.y) * (ae3d_shaders_pane_drop_bend(lean) / r));
+    float cosi = clamp(dot(drop.face, view_dir), 0.0, 1.0);
+    vec3 water = drop.face * (cosi / 1.333 - sqrt(1.0 - (1.0 - cosi * cosi) / 1.776889)) - view_dir / 1.333;
+    vec3 cap = normalize((drop.u_way * at.x + drop.v_way * at.y) * (lean / r) - drop.face * sqrt(1.0 - lean * lean));
+    float c = dot(water, cap);
+    float leaves = 1.0 - 1.776889 * (1.0 - c * c);
+    if (c <= 0.0 || leaves <= 0.0) {
+        return vec4(normalize(water - cap * c), 0.0);
+    }
+    float cosine = sqrt(leaves);
+    return vec4(normalize(water * 1.333 + cap * (cosine - 1.333 * c)), 0.98 * (1.0 - pow(1.0 - cosine, 5.0)));
+}
+
+vec4 ae3d_shaders_lit_glass_wears(OnGlass drop, vec3 through, vec3 around, vec3 sun, float cosine) {
+    float phase = 0.0286479 / pow(max(1.64 - 1.6 * cosine, 0.0001), 1.5);
+    vec3 water = around * (drop.veil * (1.0 - drop.cover)) + through;
+    vec3 dirt = (around * 0.3 + sun * phase) * drop.dust;
+    return vec4(water * (1.0 - drop.dirt) + dirt * drop.dirt, (1.0 - drop.veil) * (1.0 - drop.cover) * (1.0 - drop.dirt));
 }
 
 float ae3d_shaders_film_film_pack(float holds, float share) {
@@ -2908,10 +2993,25 @@ void main() {
     if (blend_kind == 3) {
         vec3 reflected = ae3d_shaders_lit_fresnel_schlick(ndotv, f0, f90);
         opacity = max(0.0001, 1.0 - (1.0 - material.alpha) * (1.0 - reflected.x));
-        if (drop.cover > 0.0) {
-            vec3 behind = ae3d_shaders_lit_scene_reflection(ae3d_shaders_lit_drop_way(drop, view_dir, vec2(0.0, 0.0)), 0.1);
-            colour4 = colour4 + behind * (drop.lets * drop.cover * (1.0 - reflected.x));
-            opacity = 1.0 - (1.0 - opacity) * (1.0 - drop.cover);
+        if (drop.cover + drop.veil + drop.dirt > 0.0) {
+            vec3 through_drop = vec3(0.0);
+            if (drop.cover > 0.0) {
+                vec4 through = ae3d_shaders_lit_drop_way(drop, view_dir, vec2(0.0, 0.0));
+                through_drop = ae3d_shaders_lit_scene_reflection(through.xyz, 0.1) * (through.w * drop.cover);
+            }
+            vec3 mean = vec3(0.0);
+            if (drop.veil + drop.dirt > 0.0) {
+                mean = ae3d_shaders_lit_scene_reflection(-view_dir, 0.7);
+            }
+            vec3 glare = vec3(0.0);
+            float toward = -1.0;
+            if (drop.dirt > 0.0 && world.light_count > 0 && world.lights[0].kind == 1) {
+                glare = world.lights[0].colour * ae3d_shaders_lit_kelvin_to_rgb(world.lights[0].temperature) * (world.lights[0].intensity * shaded);
+                toward = -dot(view_dir, normalize(world.lights[0].direction));
+            }
+            vec4 wears = ae3d_shaders_lit_glass_wears(drop, through_drop, mean, glare, toward);
+            colour4 = colour4 + wears.xyz * (1.0 - reflected.x);
+            opacity = 1.0 - (1.0 - opacity) * wears.w;
         }
         colour4 = colour4 / opacity;
     } else if ((ae_held1 ? 0.0 : material.glass_ior) > 1.0) {
