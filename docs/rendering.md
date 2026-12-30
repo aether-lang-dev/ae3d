@@ -2249,6 +2249,14 @@ they are without it (left) and with `AE3D_GLOSSY=1` (right).*
 - The history is looked for where the thing in the mirror was seen, which is
   not where the surface was, and gives way where this frame's rays leave their
   mean no room for what it says.
+- A lamp far off is met by hardly any of a rough surface's rays, and what each
+  brings is so bright that it left a speck. So a pixel sends one more ray, at a
+  glowing thing it chooses by what each may give it (#2125): the 64 that give
+  the camera's place the most light, by the boxes of the models' materials that
+  have an emissive colour (`ae3d.vkglows`, `ae3d.shaders.glows`). That ray and
+  the lobe's own share the light between them, so the mean is what it was
+  (Veach and Guibas, 1995). A pixel whose lobe no lamp reaches sends none, and
+  a scene where nothing glows pays nothing.
 - Of a coat and what is under it, the one that gives the eye the more is
   filtered. The other keeps the ray down the middle of its lobe.
 - Blended things (glass, smoke, streaks) are drawn over it as ever; their own
