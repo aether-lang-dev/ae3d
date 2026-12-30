@@ -885,7 +885,7 @@ Light adds up, so `(1 - share) A + share B` is what the two sets give together
 and no approximation. The same serves the hours of a day each baked as a map, or
 a door that opens on a lit yard. The diffuse light, the reflections, what a
 mirror's ray that leaves the scene sees and the backdrop all take the same share;
-a share of 0 is the first map's picture to the bit.
+a share of 0 is the first map's picture.
 
 The share may be set every frame. It reads no file: the frame it changes in
 remakes the capture and its filters, as a change of intensity does, and one that
