@@ -2720,7 +2720,7 @@ low screen seen from inside, a motorbike's, a canopy, a shop's window.
 
 ```aether
 core.model_thin_glass(screen, 1.52, 0.92, 0.04)
-l = lens.on_glass(e, screen)      // null for a mesh with no U and V
+l = lens.on_glass(e, screen)      // null for a mesh that does not tell its ways
 lens.set_rain(l, 20.0)
 lens.free(l)                      // before the model
 ```
@@ -2733,6 +2733,18 @@ model's own push, so on a screen that leans back they stand while the car does
 and go up and over its edge as it drives; `set_air` states another. `wipe`,
 `splash`, `add_drop` and the rest are as they are before the eye, places in U
 and V.
+
+A pane made as it is, two faces with the same U and V and a cut edge of its own,
+has its drops on the outer face alone (#2157). They are drawn once, on the face
+turned to the eye, whether or not the engine leaves out those turned away: from
+outside where they lie, from inside where the eye's ray, bent into the glass,
+comes to them. On a bent pane the outer face is the larger of the two; a flat
+one does not tell, `on_glass` gives null, and the caller says which side the
+weather is on, in the model's own space:
+
+```aether
+l = lens.on_glass_out(e, pane, core.vec3(0.0, 0.3, -1.0))   // roughly is enough
+```
 
 A drop is drawn with the glass: a cap of water that leans the glass's normal,
 so it glints as the glass does, and bends the eye's ray as it does before a

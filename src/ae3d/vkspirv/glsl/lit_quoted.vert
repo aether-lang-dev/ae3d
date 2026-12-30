@@ -177,6 +177,7 @@ struct DrawMaterial {
     float reflection_limit;
     float grazing_loss;
     vec2 sheet;
+    float sheet_faces;
 };
 layout(std140, set = 0, binding = 0) uniform DrawBlock {
     Draw draw;
