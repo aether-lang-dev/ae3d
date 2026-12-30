@@ -112,6 +112,7 @@ mirrors, and the rest are traced as before.
 | Scene's volumetric fog | held off | allowed | allowed | allowed |
 | Scene's screen-space reflections | held off | held off | allowed | allowed |
 | Local ray reflections | held off | held off | allowed | allowed |
+| Glossy reflections' rays sent at what glows (`engine.set_glow_rays`) | held off | held off | allowed | allowed |
 | Global illumination, at most | the sky's | the sky's | as asked | as asked |
 
 **HIGH is a new engine.** Its numbers are `engine.new`'s, setting for

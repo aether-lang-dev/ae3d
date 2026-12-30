@@ -30,7 +30,7 @@ exports (
     scene, scene_blend, scene_add, skinned, skinned_blend, points, points_blend, points_add,
     shadow, skinned_shadow, point_shadow, shelter,
     prepass, skinned_prepass, cutout_prepass, skinned_cutout_prepass, points_prepass, points_after, scene_after, skinned_after, BLEND_DEPTH_ONLY,
-    twins, twins_for, TWINS_DENOISER, TWINS_MIRRORS, twins_refused, twins_step, TWINS_REFUSED, TWINS_WAITED_FOR, TWINS_WHOLE, twins_wanted, twins_made, twins_drop, twin_of, pipeline_free,
+    twins, twins_for, TWINS_DENOISER, TWINS_MIRRORS, twins_refused, twins_step, TWINS_REFUSED, TWINS_WAITED_FOR, TWINS_WHOLE, twins_wanted, twins_made, twins_drop, twin_of, small_ready, small_of, pipeline_free,
     HELD_ALL, FORMS, FORMS_AFTER, set_forms_after, forms_step, forms_wanted, forms_made, form_of,
     kept_count, kept_pipeline, kept_vertex, kept_fragment, kept_build, unkeep, generation, DATA_BINDING
 )
@@ -436,6 +436,7 @@ struct Twin {
     data: bool
     moving_cull: bool
     lost: bool         // its shaders were no longer known when it was kept
+    small: ptr         // the same for the clouds' small pass (small_of), or null
     forms: ptr         // ptr[FORMS * 2]: its forms (form_of), the guided pass's after the scene's; null until one is asked for
 }
 
@@ -663,6 +664,53 @@ fn twin_order(t: *Twin) {
     twin_refuse()
 }
 
+// ── A cloud's pipelines for the small target (#1959) ───────────────────
+//
+// Clouds drawn into vktargets.small_pass take the same pipelines made for it,
+// its one sample and its depth. They are ordered when a frame first has clouds
+// for it, and made while frames go on: those draw them into the scene itself.
+fn small_wanted(t: *Twin) -> bool { return t.is_points && !t.lost && (t.blend == 1 || t.blend == 3) }
+
+// A shader of one made again without what the small pass has no place for.
+fn small_module(which: int, words: @keep ptr, bytes: int) -> ptr {
+    if which >= 0 { return shader_for(which, false) }
+    return words_for(words, bytes, false)
+}
+
+// Whether every blended point pipeline of the scene has its own for the small
+// pass; those missing ordered.
+small_ready() -> bool {
+    if g_twins == null || vktargets.small_pass() == null { return false }
+    whole = true
+    for i in 0..list.size(g_twins) {
+        t = list.get_raw(g_twins, i) as *Twin
+        if !small_wanted(t) { continue }
+        if t.small == null {
+            v = small_module(t.vertex, t.vertex_words, t.vertex_bytes)
+            f = small_module(t.fragment, t.fragment_words, t.fragment_bytes)
+            if v == null || f == null {
+                if v != null { vk.vkDestroyShaderModule(vkhost.device(), v, null) }
+                if f != null { vk.vkDestroyShaderModule(vkhost.device(), f, null) }
+                return false
+            }
+            t.small = pipeline_for(v, f, t.blend, t.depth_test, t.depth_write, vktargets.small_pass(), t.cull, t.is_skinned, t.is_points,
+                                   t.layout, t.pulled, t.data, t.moving_cull, false, 0)
+        }
+        if !vkorder.is_made(t.small) || vkorder.handle(t.small) == null { whole = false }
+    }
+    return whole
+}
+
+// `p`'s own for the small pass, or `p` where it has none.
+small_of(p: @keep ptr) -> ptr {
+    if g_twins == null { return p }
+    for i in 0..list.size(g_twins) {
+        t = list.get_raw(g_twins, i) as *Twin
+        if t.plain == p && t.small != null { return t.small }
+    }
+    return p
+}
+
 // Whether an opaque surface's pixel shader writes the guides where its part
 // is on: the scene's lit ones, and those of a program's hooks, which are lit
 // ones. The water's does blended too (pipeline_for).
@@ -684,6 +732,7 @@ pipeline_free(p: ptr) {
             // Its layout may go next, which a thread making the twin reads.
             vkorder.free_pipeline(t.order)
             vkorder.free_pipeline(t.twin)
+            vkorder.free_pipeline(t.small)
             forms_free(t, false)
             if g_form_map != null { _f = intmap.remove(g_form_map, mem.ptr_to_long(p)) }
             if g_twin_map != null { _r = intmap.remove(g_twin_map, mem.ptr_to_long(p)) }
@@ -713,10 +762,10 @@ pipeline_free(p: ptr) {
 // (set_forms_after, AE3D_FORMS) on a software rasteriser, which is not where a
 // frame's time is looked after, nor with no job pool, where a frame would
 // stand still for as long as it takes.
-const HELD_BITS = 6
-const HELD_ALL = 63
-const HELD_TRACED = 48              // the groups of the shader that traces alone
-const FORMS = 64
+const HELD_BITS = 7
+const HELD_ALL = 127
+const HELD_TRACED = 112             // the groups of the shader that traces alone
+const FORMS = 128
 const FORMS_AFTER = 300
 
 var g_forms_after = 0 - 1       // -1 until it is read (forms_wanted)
@@ -1185,7 +1234,8 @@ fn pipeline_for(vertex: @keep ptr, fragment: @keep ptr, blend: int, depth_test: 
     multisample = calloc(1, sizeof(VkPipelineMultisampleStateCreateInfo)) as *VkPipelineMultisampleStateCreateInfo
     multisample.sType = vk.STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO
     multisample.rasterizationSamples = vktargets.pass_samples(pass)
-    screen = pass == vktargets.post_pass() || pass == vktargets.hdr_pass() || pass == vktargets.ldr_pass()
+    screen = pass == vktargets.post_pass() || pass == vktargets.hdr_pass() || pass == vktargets.ldr_pass() ||
+             (pass != null && pass == vktargets.small_lay_pass())
 
     depth = calloc(1, sizeof(VkPipelineDepthStencilStateCreateInfo)) as *VkPipelineDepthStencilStateCreateInfo
     depth.sType = vk.STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO
@@ -1194,7 +1244,11 @@ fn pipeline_for(vertex: @keep ptr, fragment: @keep ptr, blend: int, depth_test: 
     depth.depthWriteEnable = 0
     if depth_write { depth.depthWriteEnable = 1 }
     depth.depthCompareOp = vk.COMPARE_OP_LESS_OR_EQUAL
-    if pass == vktargets.scene_pass() || (g_reversed_pass != null && pass == g_reversed_pass) { depth.depthCompareOp = vk.COMPARE_OP_GREATER_OR_EQUAL }
+    // The clouds' small target is a piece of the scene's pass: the same
+    // depth, the same two attachments.
+    small = pass != null && pass == vktargets.small_pass()
+    scene = small || pass == vktargets.scene_pass()
+    if scene || (g_reversed_pass != null && pass == g_reversed_pass) { depth.depthCompareOp = vk.COMPARE_OP_GREATER_OR_EQUAL }
     depth.maxDepthBounds = 1.0
 
     // The second attachment is the scene pass's motion vectors, never a mix
@@ -1222,9 +1276,12 @@ fn pipeline_for(vertex: @keep ptr, fragment: @keep ptr, blend: int, depth_test: 
     if blend == BLEND_PREMULTIPLIED { a0.dstAlphaBlendFactor = vk.BLEND_FACTOR_ONE_MINUS_SRC_ALPHA }
     // The scene's alpha is what holds a film of water (lit's film, #1453):
     // smoke, glass or a stain over a road leaves the road's.
-    if a0.blendEnable != 0 && pass == vktargets.scene_pass() {
+    laid = pass != null && pass == vktargets.small_lay_pass()
+    if a0.blendEnable != 0 && (scene || laid) {
         a0.srcAlphaBlendFactor = vk.BLEND_FACTOR_ZERO
         a0.dstAlphaBlendFactor = vk.BLEND_FACTOR_ONE
+        // There the alpha is what gets through all that is drawn so far.
+        if small && blend != 3 { a0.dstAlphaBlendFactor = vk.BLEND_FACTOR_ONE_MINUS_SRC_ALPHA }
     }
     a0.alphaBlendOp = vk.BLEND_OP_ADD
     a0.colorWriteMask = vk.COLOR_COMPONENT_R_BIT | vk.COLOR_COMPONENT_G_BIT | vk.COLOR_COMPONENT_B_BIT | vk.COLOR_COMPONENT_A_BIT
@@ -1269,7 +1326,7 @@ fn pipeline_for(vertex: @keep ptr, fragment: @keep ptr, blend: int, depth_test: 
     colour_blend = calloc(1, sizeof(VkPipelineColorBlendStateCreateInfo)) as *VkPipelineColorBlendStateCreateInfo
     colour_blend.sType = vk.STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO
     colour_blend.attachmentCount = 1
-    if pass == vktargets.scene_pass() { colour_blend.attachmentCount = 2 }
+    if scene || laid { colour_blend.attachmentCount = 2 }
     if guided { colour_blend.attachmentCount = 2 + vktargets.GUIDES }
     if pass == vktargets.shadow_pass() || pass == vktargets.camdepth_pass() { colour_blend.attachmentCount = 0 }
     colour_blend.pAttachments = blends
@@ -1287,7 +1344,7 @@ fn pipeline_for(vertex: @keep ptr, fragment: @keep ptr, blend: int, depth_test: 
     }
     // Points blended into the scene are shaded by blocks of the size the draw
     // states (vkframe.set_shade_size, #1959).
-    if is_points && vkdevice.coarse_shading() && pass == vktargets.scene_pass() && (blend == 1 || blend == 3) {
+    if is_points && vkdevice.coarse_shading() && scene && (blend == 1 || blend == 3) {
         state_list[dynamic.dynamicStateCount as int] = vkdevice.DYNAMIC_SHADING_RATE
         dynamic.dynamicStateCount = dynamic.dynamicStateCount + 1
     }
@@ -1314,7 +1371,7 @@ fn pipeline_for(vertex: @keep ptr, fragment: @keep ptr, blend: int, depth_test: 
     if guided { info.renderPass = vktargets.guided_pass(0) }
     info.subpass = 0
     pipeline = null as ptr
-    if guided || held != 0 {
+    if guided || small || held != 0 {
         pipeline = vkorder.order_alone(info as ptr, vertex, fragment)
     } else {
         pipeline = vkorder.graphics(info as ptr)
