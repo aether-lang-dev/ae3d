@@ -384,6 +384,15 @@ validation_targets() {
         echo "$name"
     done
 }
+# A throwaway: a message of Windows' own (#2015), on Windows and on Linux.
+case "$(uname -s) $TIER:$SHARD" in
+    MINGW*" platform:0/1"|MSYS*" platform:0/1"|Linux*" suites:0/6") ;;
+    *) echo "nothing to do on this runner"; exit 0 ;;
+esac
+suite_sources() { for t in test_window_message test_input test_frame_cap test_dlss test_start; do echo "tests/$t.ae"; done; }
+validation_targets() { :; }
+benchmark_sources() { :; }
+
 
 if [ "${1:-}" = --list-validation ]; then
     if in_tier suites; then validation_targets "$(suite_sources)"; fi
@@ -1396,6 +1405,30 @@ if [ -s "$BUILD_DIR/runs" ]; then
 fi
 
 fi
+
+step "what the suite said"
+./build/test_window_message
+case "$(uname -s)" in MINGW*|MSYS*)
+P=src/ae3d/platform/module.ae
+seed() {   # seed <name> <sed expression>: test_window_message fails without the rule
+    cp $P build/kept.txt; sed -i "$2" $P
+    cmp -s $P build/kept.txt && fail "$1: nothing changed"
+    if ./build.sh tests/test_window_message.ae $1 >build/$1.log 2>&1; then
+        if timeout 120 ./build/$1 >build/$1.txt 2>&1; then fail "$1 passed: the test proves nothing of it"; else pass "$1 fails, as it has to"; fi
+        grep -E "FAIL" build/$1.txt | head -6
+    else fail "$1 (build)"; tail -n 20 build/$1.log; fi
+    cp build/kept.txt $P
+}
+step "each rule broken"
+seed looked_at 's/ \&\& how == (1 as long)//'
+seed any_message 's/number != 0 \&\& ids\[k\] == number/number != 0 \&\& ids[k] != 0/'
+seed never_unhooked 's/^    if left > 0 || g_message_hook == null { return }$/    if left >= 0 { return }/'
+seed unhooked_early 's/^    if left > 0 || g_message_hook == null { return }$/    if g_message_hook == null { return }/'
+;; esac
+printf 'ci: %d failure(s)\n' "$failures"
+[ "$failures" -eq 0 ]
+exit
+
 
 if in_tier suites; then
 step "Vulkan under the validation layer, synchronization included"
