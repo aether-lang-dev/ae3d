@@ -3184,7 +3184,11 @@ asks for shelter where what falls comes down: each is a place on the surface the
 map holds for `life` seconds, then another, so all of them are seen and none is
 under a roof. It is worked out from the numbers the drift is sent by, and nothing
 else is sent. On a slope they stand on the slope: the place is taken between the
-four texels round it. The weather's are five a second on a square metre for each
+four texels round it, and they stand square to it. A drop that only glances off a
+surface does not break up on it, so they get fewer as it slopes to the rain's own
+way and there are none on a steep wall: none where under three tenths of the
+drop's speed goes into it, all of them from seven tenths (Mundo, Sommerfeld and Tropea
+1995) (#2166). The weather's are five a second on a square metre for each
 millimetre an hour, 12,800 at once in hard rain, and one lasts a tenth of a
 second; they are out to some 25 m before the eye and thin out towards that, and
 past it the ground has the rings (below). They have the drops' seed, clock, rate and
@@ -3659,10 +3663,19 @@ against one's 384, and a blended one at alpha 0.5 at 243 against 384.
 
 A blended soft particle is lit as a cloud, not as a surface (#1957): by the
 sun and the lamps from any side alike, under the shadow that lies where it
-is, and by the sky from above. In a wet scene it holds no film of water and
+is, and by the sky and the ground under it from every side: thin smoke takes the
+mean of all of it, and thick smoke somewhat more of the sky's on its top and of the
+ground's on its underside, which over the whole of a ball is the same light
+(#2165). So in a sky the same all round white smoke, one puff or a bank of them,
+is as bright as the sky, and spray under a covered one about as bright as the sky
+low behind it, not the white bank it was while it took what a level surface does
+(`tests/test_spray_sky.ae`). In a wet scene it holds no film of water and
 mirrors nothing, and it asks for no occlusion rays. Drops, flakes and motes
 that must keep their edges take the same light with
-`core.model_set_airborne(m, true)`; the weather's do.
+`core.model_set_airborne(m, true)`, but the sky's from above alone; the
+weather's do.
+
+![Spray behind cars in rain: before, separate white balls; now one mist no brighter than the sky low behind it](images/spray-one-mist.webp)
 
 And by what of the sun gets through it (#1334, `ae3d.vksmoke`). Each particle
 turned to the eye is a ball, as thick at a pixel as its picture covers there: the
@@ -3692,10 +3705,10 @@ through smoke as before; and OpenGL lights smoke evenly.
 ![A plume of smoke with the sun low on the right and with the sun behind it, lit evenly on the left and by what gets through it on the right](images/smoke-light.webp)
 
 `tests/test_smoke_light.ae` stands a ball of smoke over the ground under a sun at
-45 degrees: lit evenly its two sides are 76 and 79 of 255, and by what gets
-through 61 and 50; the ground in its shade goes from 108 to 62, and none beside it.
+45 degrees: lit evenly its two sides are 86 and 89 of 255, and by what gets
+through 72 and 64; the ground in its shade goes from 108 to 62, and none beside it.
 From 42 m the shade is laid in cells four times as wide and has as many square
-metres of dark ground in it, 1.03 against 0.94.
+metres of dark ground in it, 1.03 against 0.95.
 
 It is shaded once for each block of 2 by 2 pixels (#1959), where the device
 has shading rates (`VK_KHR_fragment_shading_rate`). The light, the cover the
@@ -3771,7 +3784,8 @@ Its frames blend into each other rather than stepping, its quads are twice
 as tall as wide and stand on their point (`core.model_set_billboard_lift`).
 `set_smoke(em)` plays a puff on its own (`flames.bake_puff(name, seed)`: 16
 square frames, dense as it is born, soft all round, thinned to nothing by the
-last), one of four in turn (`flames.bake_puffs`, `particles.set_books`) so the
+last), as wide to the eye as three quarters of its frame, so the size a particle is
+given is about the size it is seen at (#2164), one of four in turn (`flames.bake_puffs`, `particles.set_books`) so the
 same lump does not stand again and again along a trail (#1949), and a soft,
 blended surface is lit as a cloud: the same with the sun
 behind it as in front (#1554). `set_trail(em, true)` spreads a step's births
