@@ -45,7 +45,9 @@ enabled by the preset, GI mode and device.
 The roughness cutoff is the engine's, for every surface. A traced
 reflection is one ray along the mirror direction, so a surface just under
 the cutoff mirrors the scene as sharply as a polished one, faded out from
-half the cutoff. A material can carry its own cutoff instead
+half the cutoff. `engine.set_glossy_reflections(e, true)` makes it as soft as
+the surface is rough ([rendering.md](rendering.md#reflections-as-rough-as-the-surface),
+about 1 ms at 1920x1080). A material can carry its own cutoff instead
 (`core.material_set_reflection_limit(material, limit)`, or
 `core.model_set_reflection_limit` for every material of a model, saved
 in a scene as `reflection_limit`; 0 keeps the engine's). That way a wet

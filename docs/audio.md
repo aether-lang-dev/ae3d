@@ -736,6 +736,21 @@ noise that lay in -1.5 to -0.5, through a resonator that passed it, the
 squeal was 0.93 of its power under 100 Hz, a thump stepping with its level
 rather than a squeal (Paddock, #1543).
 
+The made squeal is a treaded road tyre's whistle: half its power is within 80
+Hz. A game gives its own slide with `car.slide_sound(c, samples, frames, rate,
+level)`, `level` against the engine at full load with a tyre fully sliding; it
+keeps the squeal's place, distances and easing. `car.slide_wave(frames)` is a
+tread slipping over its whole band, 800 to 4,000 Hz, with no tone in it, and
+`car.slide_share(c, share)` is how much of the slide is left, for a wet road,
+ice or grass:
+
+```aether
+slip = car.slide_wave(192000)
+car.slide_sound(c, slip, 192000, 48000, 0.2)
+free(slip)
+car.slide_share(c, 1.0 - 0.8 * engine.wetness(e))  // each step, as the road wets
+```
+
 When cars launch together the same noise can add in step or cancel.
 Give each a stable seed on the first call to `car.sound` (#1879).
 For example, for a 2.5 s loop on the car numbered `id`, use
@@ -770,6 +785,26 @@ clumps, round 700 Hz) and `car.kerb_wave(frames, spacing, made_at)` (a
 thump at each ridge, the carcass ringing near 180 Hz, struck at the speed
 over the ridges' spacing). `car.surface_heard(c, material)` reads a ground's
 level as heard.
+
+A faster car strikes a kerb's ridges faster, so a kerb's loop is turned up
+with the speed. It strikes more of a gravel bed's stones, but each rings where
+it rings: turned up from 10 m/s to 36, a loop round 2.5 kHz was a hiss round 9
+(#2037). Make gravel and grass for a few speeds, give them not pitched, and the
+car fades between them:
+
+```aether
+near = car.gravel_wave(192000)                     // made at 10 m/s
+car.surface_sound(c, 7, near, 192000, 48000, 10.0, 0.3, car.SURFACE_LAW, false)
+free(near)
+fast = car.gravel_wave(192000, 40.0)               // four times the stones
+car.surface_sound_at(c, 7, fast, 192000, 48000, 40.0)
+free(fast)
+```
+
+A ground takes up to `car.SURFACE_SPEEDS` loops, recordings as well as made
+ones, each brought to the same loudness first. `level` and the law stay the
+ground's: 35 dB a decade is 19.5 dB more at 36 m/s than at 10, so set `level`
+for the speed the first loop was made at.
 
 A dry road is a ground too (#1563), material 0 where none was given. Its
 sound does not move up with the speed as a gravel's does: TRRL's LR 601

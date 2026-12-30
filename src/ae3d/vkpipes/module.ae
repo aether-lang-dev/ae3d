@@ -29,7 +29,7 @@ exports (
     scene, scene_blend, scene_add, skinned, skinned_blend, points, points_blend, points_add,
     shadow, skinned_shadow, point_shadow, shelter,
     prepass, skinned_prepass, cutout_prepass, skinned_cutout_prepass, points_prepass, points_after, scene_after, skinned_after, BLEND_DEPTH_ONLY,
-    twins, twins_refused, twins_step, TWINS_REFUSED, TWINS_WAITED_FOR, TWINS_WHOLE, twins_wanted, twins_made, twins_drop, twin_of, pipeline_free,
+    twins, twins_for, TWINS_DENOISER, TWINS_MIRRORS, twins_refused, twins_step, TWINS_REFUSED, TWINS_WAITED_FOR, TWINS_WHOLE, twins_wanted, twins_made, twins_drop, twin_of, pipeline_free,
     kept_count, kept_pipeline, kept_vertex, kept_fragment, kept_build, unkeep, generation, DATA_BINDING
 )
 
@@ -400,6 +400,7 @@ struct Twin {
     plain: ptr         // the pipeline the frame's code knows
     twin: ptr          // ae3d.vkorder's, as the plain one is
     order: ptr         // the same while it is being made, null when it is not
+    ordered_for: int   // what that one writes (TWINS_*)
     vertex: int        // vkspirv's constant, -1 for the program's words
     vertex_words: ptr
     vertex_bytes: int
@@ -425,17 +426,30 @@ var g_twin_refused = false
 var g_twin_why = ""             // why the last step was refused
 var g_twin_map: ptr = null      // intmap: a pipeline to its twin, 0 where that is not made
 
-// Every scene pipeline's twin wanted, and that of each one made after.
-// False, with the reason in twins_refused, where there is no pass for them
-// (vktargets.guides_ensure).
-twins() -> bool {
+// What the twins write beside the colour: a denoiser's guides
+// (ae3d.shaders.lit's guides_wanted), or each surface's reflection kept out
+// of its colour, for the engine's own filter (mirrors_apart, #1643).
+const TWINS_DENOISER = 0
+const TWINS_MIRRORS = 1
+var g_twins_for = TWINS_DENOISER
+
+// Every scene pipeline's twin wanted, for `use` (TWINS_*), and that of each
+// one made after. Those made for the other use go, so the device must be idle
+// where there may be any. False, with the reason in twins_refused, where there
+// is no pass for them (vktargets.guides_ensure).
+twins(use: int = TWINS_DENOISER) -> bool {
     if vktargets.guided_pass(0) == null {
         g_twin_why = "the pass with its guides was not made"
         return false
     }
+    if g_twins_on && use != g_twins_for { twins_drop() }
+    g_twins_for = use
     g_twins_on = true
     return true
 }
+
+// Whether they are wanted for `use`.
+twins_for(use: int) -> bool { return g_twins_on && g_twins_for == use }
 
 // Why the last of twins or twins_step was refused, in words.
 twins_refused() -> string { return g_twin_why }
@@ -523,6 +537,7 @@ twin_of(p: @keep ptr) -> ptr {
         for i in 0..list.size(g_twins) {
             t = list.get_raw(g_twins, i) as *Twin
             if t.plain != p || t.lost { continue }
+            if t.order != null && t.ordered_for != g_twins_for { twin_take(t) }
             if t.order == null { twin_order(t) }
             if t.order != null { twin_take(t) }
             if t.twin != null { return t.twin }
@@ -538,7 +553,14 @@ fn twin_known(t: *Twin) {
     _r = intmap.put(g_twin_map, mem.ptr_to_long(t.plain), mem.ptr_to_long(t.twin))
 }
 
+// The one being made, there now. One ordered before the twins were wanted for
+// another use is let go, and is ordered again.
 fn twin_take(t: *Twin) {
+    if t.ordered_for != g_twins_for {
+        vkorder.free_pipeline(t.order)
+        t.order = null
+        return
+    }
     if vkorder.handle(t.order) != null {
         t.twin = t.order
     } else {
@@ -607,6 +629,7 @@ fn twin_order(t: *Twin) {
     f = null as ptr
     if t.fragment != 0 - 2 { f = module_again(t.fragment, t.fragment_words, t.fragment_bytes) }
     if v != null && (f != null || t.fragment == 0 - 2) {
+        t.ordered_for = g_twins_for
         t.order = pipeline_for(v, f, t.blend, t.depth_test, t.depth_write, vktargets.scene_pass(), t.cull, t.is_skinned, t.is_points,
                                t.layout, t.pulled, t.data, t.moving_cull, true)
         return
@@ -620,6 +643,8 @@ fn twin_order(t: *Twin) {
 // is on: the scene's lit ones, and those of a program's hooks, which are lit
 // ones. The water's does blended too (pipeline_for).
 fn tells_guides(which: int, hooked: bool) -> bool {
+    // Only what traces has a reflection to tell of apart.
+    if g_twins_for == TWINS_MIRRORS { return which == vkspirv.LIT_RQ_QUOTED_FRAG || (hooked && which == 0 - 1) }
     return which == vkspirv.LIT_RQ_QUOTED_FRAG || which == vkspirv.LIT_QUOTED_FRAG || (hooked && which == 0 - 1)
 }
 
@@ -795,7 +820,7 @@ build_pipeline(vertex: @keep ptr, fragment: @keep ptr, blend: int, depth_test: b
 // with the shader modules its own.
 fn pipeline_for(vertex: @keep ptr, fragment: @keep ptr, blend: int, depth_test: bool, depth_write: bool, pass: @keep ptr, cull: bool,
                 is_skinned: bool, is_points: bool, layout: @keep ptr, pulled: bool, data: bool, moving_cull: bool, guided: bool) -> ptr {
-    water = guided && fragment != null && which_of(fragment) == vkspirv.SEA_QUOTED_FRAG
+    water = guided && g_twins_for == TWINS_DENOISER && fragment != null && which_of(fragment) == vkspirv.SEA_QUOTED_FRAG
     tells = water || (guided && fragment != null && blend == 0 && tells_guides(which_of(fragment), data))
     stages = calloc(2, sizeof(VkPipelineShaderStageCreateInfo))
     s0 = stages as *VkPipelineShaderStageCreateInfo
@@ -810,16 +835,22 @@ fn pipeline_for(vertex: @keep ptr, fragment: @keep ptr, blend: int, depth_test: 
         s1.module = fragment
         s1.pName = entry_of(fragment)
     }
-    // The pixel shader's optional part, and what one that blends nothing
-    // leaves out (gpu.leaves, #2060), by their specialization constants. A
-    // shader without them takes no notice.
+    // The pixel shader's optional part, what one that blends nothing leaves
+    // out (gpu.leaves, #2060), and the part's outputs put to another use
+    // (gpu.or_so, #1643), by their specialization constants. A shader without
+    // them takes no notice.
     chosen = VkSpecializationInfo {}
-    chosen_entries = calloc(2, sizeof(VkSpecializationMapEntry))
-    chosen_value = calloc(2, 4)
+    chosen_entries = calloc(3, sizeof(VkSpecializationMapEntry))
+    chosen_value = calloc(3, 4)
     if fragment != null && (tells || blend == 0) {
-        asked = (chosen_value as int[])[0..2]
-        asked[0] = if tells { 1 } else { 0 }
+        asked = (chosen_value as int[])[0..3]
+        asked[0] = if tells && g_twins_for == TWINS_DENOISER { 1 } else { 0 }
         asked[1] = if blend == 0 { 0 } else { 1 }
+        asked[2] = if tells && g_twins_for == TWINS_MIRRORS { 1 } else { 0 }
+        entry2 = (chosen_entries + 2 * sizeof(VkSpecializationMapEntry)) as *VkSpecializationMapEntry
+        entry2.constantID = gpu.OTHER_CONSTANT
+        entry2.offset = 8
+        entry2.size = 4
         entry0 = chosen_entries as *VkSpecializationMapEntry
         entry0.constantID = gpu.PART_CONSTANT
         entry0.size = 4
@@ -827,9 +858,9 @@ fn pipeline_for(vertex: @keep ptr, fragment: @keep ptr, blend: int, depth_test: 
         entry1.constantID = gpu.LEFT_CONSTANT
         entry1.offset = 4
         entry1.size = 4
-        chosen.mapEntryCount = 2
+        chosen.mapEntryCount = 3
         chosen.pMapEntries = chosen_entries
-        chosen.dataSize = 8
+        chosen.dataSize = 12
         chosen.pData = chosen_value
         s1.pSpecializationInfo = (&chosen) as ptr
     }
