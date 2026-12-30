@@ -5,7 +5,12 @@ uniform float half_v;
 uniform float yaw;
 uniform float lod;
 uniform float intensity;
+uniform float share;
+uniform float second_half_v;
+uniform float second_lod;
+uniform float second_intensity;
 uniform sampler2D env;
+uniform sampler2D second;
 
 vec3 ae3d_shaders_skyprobe_oct_decode(vec2 p) {
     vec3 d = vec3(p.x, 1.0 - abs(p.x) - abs(p.y), p.y);
@@ -49,6 +54,10 @@ out vec4 FragColor;
 void main() {
     vec2 fc = gl_FragCoord.xy;
     vec3 dir = ae3d_shaders_skyprobe_oct_texel_direction(vec2(fc.x / 256.0, fc.y / 256.0), 256.0);
-    vec3 light = textureLod(env, ae3d_shaders_envmap_equirect_uv(dir, half_v, yaw), lod).rgb;
-    FragColor = vec4(max(light * intensity, vec3(0.0)), 1.0);
+    vec3 light = textureLod(env, ae3d_shaders_envmap_equirect_uv(dir, half_v, yaw), lod).rgb * intensity;
+    if (share > 0.0) {
+        vec3 other = textureLod(second, ae3d_shaders_envmap_equirect_uv(dir, second_half_v, yaw), second_lod).rgb * second_intensity;
+        light = light * (1.0 - share) + other * share;
+    }
+    FragColor = vec4(max(light, vec3(0.0)), 1.0);
 }
