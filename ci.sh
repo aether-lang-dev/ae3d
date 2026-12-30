@@ -2092,6 +2092,7 @@ step "benchmarks"
 if [ -n "${CI:-}" ]; then
     export AE3D_BENCH_FRAMES="${AE3D_BENCH_FRAMES:-10}"
     export AE3D_BENCH_CROWD="${AE3D_BENCH_CROWD:-4096}"
+    export AE3D_BENCH_RECORD_WARM="${AE3D_BENCH_RECORD_WARM:-2}"
     export AE3D_BENCH_BLOCKS="${AE3D_BENCH_BLOCKS:-1}"
 fi
 if [ -n "${smoke_library:-}" ] && [ -n "${smoke_targets:-}" ]; then
