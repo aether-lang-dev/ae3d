@@ -40,6 +40,7 @@ import ae3d.vkmesh
 import ae3d.vkdevice
 import ae3d.vkrays
 import ae3d.vkcuts
+import ae3d.vkglows
 import ae3d.vkmorph
 import ae3d.morph
 import ae3d.vkddgi
@@ -126,6 +127,7 @@ struct VulkanTexture {
     path: string
     srgb: bool                         // a colour, decoded to light as it is sampled
     cutout: float                      // the cutout its mips keep their cover at (texture_create_cutout), 0 none
+    bumps: bool                        // a normal map, whose mips say what they hide (texture_create_bumps)
     handle: int
     refs: int
     width: int
@@ -2306,8 +2308,10 @@ ray_held(r: *VKRenderer, m: *Model, proxy: int, mask: int) {
     source = m.vbo
     if proxy != 0 { source = proxy }
     own = ray_surface(r, m, null, source, mask)
+    mirrored = (mask & vkrays.RAY_MIRROR) != 0
     if !m.is_instanced {
         vkrays.add_one(own.address, (&m.model_matrix) as ptr, own.mask, own.record)
+        if mirrored { vkglows.place_one(own.record, (&m.model_matrix) as ptr) }
         return
     }
     copies = core.model_instance_count(m)
@@ -2349,6 +2353,7 @@ ray_held(r: *VKRenderer, m: *Model, proxy: int, mask: int) {
     c = geometry.inst_clusters(m.instances)
     if chosen == null || c == null {
         vkrays.add_still(own.address, matrices, copies, own.mask, own.record, m.id as long, stamp)
+        if mirrored { vkglows.place(own.record, matrices, null, copies) }
         return
     }
     // A cluster keeps its place among the records whatever its level, and is
@@ -2362,6 +2367,7 @@ ray_held(r: *VKRenderer, m: *Model, proxy: int, mask: int) {
         lv = levels[k] as int
         vkrays.add_placed(addresses[lv], matrices, c.order + first[k] * 4, first[k + 1] - first[k], masks[lv], records[lv],
                           m.id as long, stamp)
+        if mirrored && masks[lv] != 0 { vkglows.place(records[lv], matrices, c.order + first[k] * 4, first[k + 1] - first[k]) }
         k = k + 1
     }
 }
@@ -2388,6 +2394,7 @@ build_ray_structure(r: *VKRenderer) {
     // The cut-outs' table is bound wherever the scene's pipelines trace,
     // whether or not this frame does: an empty one when it does not.
     vkcuts.begin(ray_view(r), vkframe.frame_serial_now())
+    vkglows.begin(vkframe.glossy_glows(), lod_eye())
     // A probe's face traces nothing (probe_skips): the structure the
     // window's frame builds is the scene's.
     if !vkrays.traced() || r.probing {
@@ -2597,14 +2604,14 @@ mirror_record(m: *Model, level: *Model, record: int, corners: @keep ptr) {
     scale = 1.0
     if vkcuts.corners_pictured(corners) { scale = scale_of(m) }
     if groups == 0 {
-        mirror_material(level_material(m, level, null), corners, 0, scale)
+        mirror_material(level_material(m, level, null), corners, 0, scale, record, shape.mesh)
         return
     }
     named = groups
     if groups > vkcuts.GROUPS_MOST { named = vkcuts.GROUPS_MOST - 1 }
     g = 0
     while g < named {
-        mirror_material(level_material(m, level, core.model_group(shape, g)), corners, g, scale)
+        mirror_material(level_material(m, level, core.model_group(shape, g)), corners, g, scale, record, shape.mesh)
         g = g + 1
     }
     if named == groups { return }
@@ -2625,6 +2632,7 @@ mirror_record(m: *Model, level: *Model, record: int, corners: @keep ptr) {
     w0 = sums.weight
     if w0 <= 0.0 { w0 = 1.0 }
     vkcuts.bounce_material(sums.r / w0, sums.g / w0, sums.b / w0, 0.0, sums.glow_r / w0, sums.glow_g / w0, sums.glow_b / w0, vkcuts.gloss_word(1.0, 0.04, 0.0))
+    vkcuts.bounce_glow(record, corners, shape.mesh, named, glow_of(core.vec3(sums.glow_r / w0, sums.glow_g / w0, sums.glow_b / w0)))
     if vkcuts.corners_pictured(corners) { vkcuts.bounce_pictures(corners, named, scale, 0, 0, 0, 0) }
 }
 
@@ -2647,15 +2655,20 @@ own_light(material: *Material) -> Vec3 {
     return core.vec3(material.emissive.x * share.x, material.emissive.y * share.y, material.emissive.z * share.z)
 }
 
+// How bright that light is (Rec. 709).
+glow_of(own: Vec3) -> float { return 0.2126 * own.x + 0.7152 * own.y + 0.0722 * own.z }
+
 // One material of the entry begun, `group` of `corners`; an emissive one (an
 // exposure past 10) glows its colour, as probe_surface takes it. What it wears
 // is read at the hit where there is a small picture of it, and is its mean
-// otherwise.
-mirror_material(material: *Material, corners: @keep ptr, group: int, scale: float) {
+// otherwise. One that glows is told of too (vkcuts.bounce_glow): `index` is the
+// entry, `mesh` the triangles of the model.
+mirror_material(material: *Material, corners: @keep ptr, group: int, scale: float, index: int, mesh: ptr) {
     pictured = vkcuts.corners_pictured(corners)
     if material != null && material.exposure <= 10.0 {
         tint = vktexture.mean_of(material.texture_id)
         own = own_light(material)
+        gives = glow_of(own)
         colour = 0 - 1
         glow = 0 - 1
         if pictured {
@@ -2673,6 +2686,7 @@ mirror_material(material: *Material, corners: @keep ptr, group: int, scale: floa
         vkcuts.bounce_material(material.diffuse.x * tint.x, material.diffuse.y * tint.y, material.diffuse.z * tint.z,
             material.metallic, own.x, own.y, own.z,
             vkcuts.gloss_word(material.roughness, head_on, material.grazing_loss))
+        vkcuts.bounce_glow(index, corners, mesh, group, gives)
         if pictured {
             colour_size = 0
             glow_size = 0
@@ -2685,6 +2699,7 @@ mirror_material(material: *Material, corners: @keep ptr, group: int, scale: floa
     sums = ProbeSums { r: 0.0, g: 0.0, b: 0.0, glow_r: 0.0, glow_g: 0.0, glow_b: 0.0, weight: 0.0 }
     probe_surface(&sums, material, 1.0)
     vkcuts.bounce_material(sums.r, sums.g, sums.b, 0.0, sums.glow_r, sums.glow_g, sums.glow_b, vkcuts.gloss_word(1.0, 0.04, 0.0))
+    vkcuts.bounce_glow(index, corners, mesh, group, glow_of(core.vec3(sums.glow_r, sums.glow_g, sums.glow_b)))
     if pictured { vkcuts.bounce_pictures(corners, group, scale, 0, 0, 0, 0) }
 }
 
@@ -4606,9 +4621,15 @@ load_texture_cut(r: *VKRenderer, path: string, cutout: float) -> int { return lo
 // read as its bytes say. The same file as both is two textures.
 load_texture_as(r: *VKRenderer, path: string, srgb: bool) -> int { return load_texture_with(r, path, srgb, 0.0) }
 
-load_texture_with(r: *VKRenderer, path: string, srgb: bool, cutout: float) -> int {
+load_texture_with(r: *VKRenderer, path: string, srgb: bool, cutout: float) -> int { return load_texture_of(r, path, srgb, cutout, false) }
+
+// A material's normal map, whose levels say what bumps they hide
+// (vktexture.texture_create_bumps).
+load_texture_bumps(r: *VKRenderer, path: string) -> int { return load_texture_of(r, path, false, 0.0, true) }
+
+load_texture_of(r: *VKRenderer, path: string, srgb: bool, cutout: float, bumps: bool) -> int {
     if path == "" { return 0 }
-    held = held_texture(r, path, srgb, cutout)
+    held = held_texture(r, path, srgb, cutout, bumps)
     if held != 0 { return held }
 
     image = core.take_preloaded_image(path)
@@ -4623,26 +4644,31 @@ load_texture_with(r: *VKRenderer, path: string, srgb: bool, cutout: float) -> in
     if halvings > 0 { println("ae3d: ${path} is larger than this device's textures; halved ${halvings} time(s) to fit") }
     tex_w = picture.width(image)
     tex_h = picture.height(image)
-    handle = vktexture.texture_create_cutout(tex_w, tex_h, picture.pixels(image), srgb, cutout)
+    handle = 0
+    if bumps {
+        handle = vktexture.texture_create_bumps(tex_w, tex_h, picture.pixels(image))
+    } else {
+        handle = vktexture.texture_create_cutout(tex_w, tex_h, picture.pixels(image), srgb, cutout)
+    }
     picture.dispose(image)
-    return keep_texture(r, path, srgb, cutout, handle, tex_w, tex_h)
+    return keep_texture(r, path, srgb, cutout, bumps, handle, tex_w, tex_h)
 }
 
 // The texture the renderer holds of a file, held once more, or 0.
-held_texture(r: *VKRenderer, path: string, srgb: bool, cutout: float) -> int {
-    entry = texture_entry(r, path, srgb, cutout)
+held_texture(r: *VKRenderer, path: string, srgb: bool, cutout: float, bumps: bool) -> int {
+    entry = texture_entry(r, path, srgb, cutout, bumps)
     if entry == null { return 0 }
     entry.refs = entry.refs + 1
     return entry.handle
 }
 
 // Its place in the cache, or null.
-texture_entry(r: *VKRenderer, path: string, srgb: bool, cutout: float) -> *VulkanTexture {
+texture_entry(r: *VKRenderer, path: string, srgb: bool, cutout: float, bumps: bool) -> *VulkanTexture {
     count = list.size(r.textures)
     i = 0
     while i < count {
         entry = list.get_raw(r.textures, i) as *VulkanTexture
-        if entry != null && entry.srgb == srgb && entry.cutout == cutout && string.equals(entry.path, path) == 1 { return entry }
+        if entry != null && entry.srgb == srgb && entry.cutout == cutout && entry.bumps == bumps && string.equals(entry.path, path) == 1 { return entry }
         i = i + 1
     }
     return null
@@ -4687,10 +4713,10 @@ renderer_lay_textures(r: *VKRenderer, models: ptr) {
         texturelay.fill(lays, from, to)
         for k in from..to {
             l = list.get_raw(lays, k) as *Lay
-            handle = keep_texture(r, l.key, l.srgb, l.cutout, texturelay.take(l), l.width, l.height)
+            handle = keep_texture(r, l.key, l.srgb, l.cutout, l.bumps, texturelay.take(l), l.width, l.height)
             if handle != 0 {
                 r.laid = r.laid + 1
-                list.add_raw(r.laid_textures, texture_entry(r, l.key, l.srgb, l.cutout) as ptr)
+                list.add_raw(r.laid_textures, texture_entry(r, l.key, l.srgb, l.cutout, l.bumps) as ptr)
             }
         }
         vkhost.flush()
@@ -4723,19 +4749,19 @@ renderer_textures_laid(r: *VKRenderer) -> int { return r.laid }
 // The textures resolve_one would load for `material`.
 lay_material(r: *VKRenderer, lays: ptr, material: *Material) {
     if material == null { return }
-    if material.texture_id == 0 { lay_picture(r, lays, core.text(material.texture_path), true, material.cutout) }
-    if material.normal_id == 0 { lay_picture(r, lays, core.text(material.normal_path), false, 0.0) }
-    if material.emissive_id == 0 { lay_picture(r, lays, core.text(material.emissive_path), true, 0.0) }
+    if material.texture_id == 0 { lay_picture(r, lays, core.text(material.texture_path), true, material.cutout, false) }
+    if material.normal_id == 0 { lay_picture(r, lays, core.text(material.normal_path), false, 0.0, true) }
+    if material.emissive_id == 0 { lay_picture(r, lays, core.text(material.emissive_path), true, 0.0, false) }
     if material.surface_id == 0 {
         lay_surface(r, lays, core.text(material.rough_metal_path), core.text(material.occlusion_path), core.text(material.height_path))
     }
 }
 
-lay_wanted(r: *VKRenderer, lays: ptr, key: string, srgb: bool, cutout: float) -> bool {
-    if texture_entry(r, key, srgb, cutout) != null { return false }
+lay_wanted(r: *VKRenderer, lays: ptr, key: string, srgb: bool, cutout: float, bumps: bool) -> bool {
+    if texture_entry(r, key, srgb, cutout, bumps) != null { return false }
     for k in 0..list.size(lays) {
         l = list.get_raw(lays, k) as *Lay
-        if l.srgb == srgb && l.cutout == cutout && string.equals(l.key, key) == 1 { return false }
+        if l.srgb == srgb && l.cutout == cutout && l.bumps == bumps && string.equals(l.key, key) == 1 { return false }
     }
     return true
 }
@@ -4745,25 +4771,25 @@ lay_fits(image: ptr) -> bool {
     return picture.width(image) <= limit && picture.height(image) <= limit
 }
 
-lay_picture(r: *VKRenderer, lays: ptr, path: string, srgb: bool, cutout: float) {
-    if path == "" || !lay_wanted(r, lays, path, srgb, cutout) { return }
+lay_picture(r: *VKRenderer, lays: ptr, path: string, srgb: bool, cutout: float, bumps: bool) {
+    if path == "" || !lay_wanted(r, lays, path, srgb, cutout, bumps) { return }
     image = core.preloaded_image(path)
     if image == null || !lay_fits(image) { return }
-    list.add_raw(lays, texturelay.picture_lay(path, srgb, cutout, image) as ptr)
+    list.add_raw(lays, texturelay.picture_lay(path, srgb, cutout, bumps, image) as ptr)
 }
 
 // As load_surface has them.
 lay_surface(r: *VKRenderer, lays: ptr, rough: string, occlusion: string, height: string) {
     if height == "" && (rough == occlusion || occlusion == "") {
-        lay_picture(r, lays, rough, false, 0.0)
+        lay_picture(r, lays, rough, false, 0.0, false)
         return
     }
     if height == "" && rough == "" {
-        lay_picture(r, lays, occlusion, false, 0.0)
+        lay_picture(r, lays, occlusion, false, 0.0, false)
         return
     }
     key = surface_key(rough, occlusion, height)
-    if !lay_wanted(r, lays, key, false, 0.0) { return }
+    if !lay_wanted(r, lays, key, false, 0.0, false) { return }
     sources = [rough, occlusion, height]
     images = [null as ptr, null as ptr, null as ptr]
     w = 0
@@ -4782,12 +4808,13 @@ lay_surface(r: *VKRenderer, lays: ptr, rough: string, occlusion: string, height:
 }
 
 // A texture made of a file into the cache, held once: `handle` as it was.
-keep_texture(r: *VKRenderer, path: string, srgb: bool, cutout: float, handle: int, width: int, height: int) -> int {
+keep_texture(r: *VKRenderer, path: string, srgb: bool, cutout: float, bumps: bool, handle: int, width: int, height: int) -> int {
     if handle == 0 { return 0 }
     entry = heap.new(VulkanTexture)
     texture_entry_set_path(entry, path)
     entry.srgb = srgb
     entry.cutout = cutout
+    entry.bumps = bumps
     entry.handle = handle
     entry.refs = 1
     entry.width = width
@@ -4800,12 +4827,12 @@ keep_texture(r: *VKRenderer, path: string, srgb: bool, cutout: float, handle: in
 // texture of a file, held once more, or 0 when the renderer has none; the one
 // `laid` ready on another thread (vktexture.Ahead) made and held once; and a
 // material's own taken now, not when it is next drawn.
-renderer_texture_held(r: *VKRenderer, path: string, cutout: float) -> int { return held_texture(r, path, true, cutout) }
+renderer_texture_held(r: *VKRenderer, path: string, cutout: float) -> int { return held_texture(r, path, true, cutout, false) }
 
 renderer_texture_laid(r: *VKRenderer, path: string, cutout: float, laid: *Ahead) -> int {
     width = laid.width
     height = laid.height
-    return keep_texture(r, path, true, cutout, vktexture.ahead_texture(laid), width, height)
+    return keep_texture(r, path, true, cutout, false, vktexture.ahead_texture(laid), width, height)
 }
 
 renderer_resolve_texture(r: *VKRenderer, material: *Material) { _id = texture_for(r, material) }
@@ -5025,7 +5052,7 @@ resolve_one(r: *VKRenderer, material: *Material) {
     // named and never loaded is what the critique catches.
     material.normal_stale = false
     if core.text(material.normal_path) != "" && material.normal_id == 0 {
-        material.normal_id = load_texture_as(r, material.normal_path, false)
+        material.normal_id = load_texture_bumps(r, material.normal_path)
     }
     // And its own light's map, a colour as the texture is.
     material.emissive_stale = false
@@ -5140,7 +5167,7 @@ load_layers(r: *VKRenderer, material: *Material) -> int {
     flags = (normal_flags as int[])[0..OWN_LAYERS + 2]
     k = 4
     while k < 8 {
-        flags[k] = 1
+        flags[k] = BUMPS
         k = k + 1
     }
     n = 8
@@ -5179,10 +5206,15 @@ load_layers(r: *VKRenderer, material: *Material) -> int {
     return handle
 }
 
+// A surface's normal map, to array_of; 1 is a picture of ways it does not shade
+// by, a decal's or a grain's.
+const BUMPS = 2
+
 // One sRGB array texture of the `n` pictures `images`, every one brought to
 // the largest of their sizes (within the device's), those `normals` flags
-// (an int each, or null for none) normal maps encoded for the sRGB read once
-// resampled; the pictures disposed. 0 when it could not be made.
+// (an int each, or null for none) encoded for the sRGB read once resampled,
+// and those it flags BUMPS with levels that say what bumps they hide; the
+// pictures disposed. 0 when it could not be made.
 array_of(images: ptr[], n: int, normals: ptr) -> int {
     size_w = 1
     size_h = 1
@@ -5203,11 +5235,18 @@ array_of(images: ptr[], n: int, normals: ptr) -> int {
     packed = null as ptr
     if n > 0 && layer_bytes > 0 { packed = calloc(n, layer_bytes) }
     made = packed != null
+    bumps = 0
     k = 0
     while k < n {
         if made && picture.resample(images[k], size_w, size_h) {
-            if normals != null && (normals as int[])[0..n][k] != 0 { picture.encode_for_srgb(images[k]) }
+            flag = 0
+            if normals != null { flag = (normals as int[])[0..n][k] }
+            if flag != 0 { picture.encode_for_srgb(images[k]) }
             memcpy(packed + k * layer_bytes, picture.pixels(images[k]), layer_bytes as long)
+            if flag == BUMPS && k < 31 {
+                bumps = bumps | (1 << k)
+                vktexture.nothing_hidden(packed + k * layer_bytes, size_w * size_h)
+            }
         } else {
             made = false
         }
@@ -5215,7 +5254,7 @@ array_of(images: ptr[], n: int, normals: ptr) -> int {
         k = k + 1
     }
     handle = 0
-    if made { handle = vktexture.texture_create_array(size_w, size_h, n, packed, true) }
+    if made { handle = vktexture.texture_create_array(size_w, size_h, n, packed, true, bumps) }
     if packed != null { free(packed) }
     return handle
 }
@@ -5621,7 +5660,7 @@ normal_for(r: *VKRenderer, material: *Material) -> int {
         material.normal_id = 0
         material.normal_stale = false
         if core.text(material.normal_path) != "" {
-            material.normal_id = load_texture_as(r, material.normal_path, false)
+            material.normal_id = load_texture_bumps(r, material.normal_path)
         }
     }
     return material.normal_id
@@ -5668,7 +5707,7 @@ load_surface(r: *VKRenderer, rough: string, occlusion: string, height: string) -
         if rough == "" { return load_texture_as(r, occlusion, false) }
     }
     key = surface_key(rough, occlusion, height)
-    held = held_texture(r, key, false, 0.0)
+    held = held_texture(r, key, false, 0.0, false)
     if held != 0 { return held }
     a = surface_source(rough)
     b = surface_source(occlusion)
@@ -5703,7 +5742,7 @@ load_surface(r: *VKRenderer, rough: string, occlusion: string, height: string) -
     if a != null { picture.dispose(a) }
     if b != null { picture.dispose(b) }
     if c != null { picture.dispose(c) }
-    return keep_texture(r, key, false, 0.0, handle, w, h)
+    return keep_texture(r, key, false, 0.0, false, handle, w, h)
 }
 
 surface_key(rough: string, occlusion: string, height: string) -> string { return "surface:${rough}|${occlusion}|${height}" }

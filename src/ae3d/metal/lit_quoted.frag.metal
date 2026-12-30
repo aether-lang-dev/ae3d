@@ -1516,17 +1516,33 @@ static float4 ae3d_shaders_lit_layer_share(float4 splat, float4 heights, constan
     return sum > 0.00001 ? kept / sum : w;
 }
 
+static float ae3d_shaders_lit_pixel_side(float2 dx, float2 dy) {
+    float long2 = max(dot(dx, dx), dot(dy, dy));
+    return sqrt(max(abs(dx.x * dy.y - dx.y * dy.x), long2 / 16.0));
+}
+
 static float4 ae3d_shaders_lit_layer_normal(float layer, int mode, float3 n, float strength, float2 uv, float2 dx, float2 dy, Tri tri, TriGrad tg, float s, texture2d_array<float> layer_maps, sampler ae_smp_layer_maps, constant DrawMaterial& material) {
     if (mode == 2) {
         float3 tx0 = layer_maps.sample(ae_smp_layer_maps, (tri.x * s), uint(rint(layer)), gradient2d((tg.xdx * s), (tg.xdy * s))).xyz * 2.0 - float3(1.0);
         float3 ty0 = layer_maps.sample(ae_smp_layer_maps, (tri.y * s), uint(rint(layer)), gradient2d((tg.ydx * s), (tg.ydy * s))).xyz * 2.0 - float3(1.0);
         float3 tz0 = layer_maps.sample(ae_smp_layer_maps, (tri.z * s), uint(rint(layer)), gradient2d((tg.zdx * s), (tg.zdy * s))).xyz * 2.0 - float3(1.0);
-        float len = length(tx0) * tri.weights.x + length(ty0) * tri.weights.y + length(tz0) * tri.weights.z;
         float3 tx = float3(tx0.xy * strength + n.zy, abs(tx0.z) * n.x);
         float3 ty = float3(ty0.xy * strength + n.xz, abs(ty0.z) * n.y);
         float3 tz = float3(tz0.xy * strength + n.xy, abs(tz0.z) * n.z);
-        return float4(normalize(tx.zyx * tri.weights.x + ty.xzy * tri.weights.y + tz * tri.weights.z), len);
+        float2 at = tri.y;
+        float wide = ae3d_shaders_lit_pixel_side(tg.ydx, tg.ydy) * s;
+        if (tri.weights.x > max(tri.weights.y, tri.weights.z)) {
+            at = tri.x;
+            wide = ae3d_shaders_lit_pixel_side(tg.xdx, tg.xdy) * s;
+        } else if (tri.weights.z > tri.weights.y) {
+            at = tri.z;
+            wide = ae3d_shaders_lit_pixel_side(tg.zdx, tg.zdy) * s;
+        }
+        float hidden = 1.0 - layer_maps.sample(ae_smp_layer_maps, (at * s), uint(rint(layer)), gradient2d(float2(wide, 0.0), float2(0.0, wide))).w;
+        return float4(normalize(tx.zyx * tri.weights.x + ty.xzy * tri.weights.y + tz * tri.weights.z), hidden);
     }
+    float wide = ae3d_shaders_lit_pixel_side(dx, dy) * s;
+    float hidden = 1.0 - layer_maps.sample(ae_smp_layer_maps, (uv * s), uint(rint(layer)), gradient2d(float2(wide, 0.0), float2(0.0, wide))).w;
     if (mode == 1) {
         Hex hx = ae3d_shaders_lit_hex_setup_at(uv * s, dx * s, dy * s, material.tile_rotation);
         float3 hw0 = pow(hx.weights, float3(7.0));
@@ -1535,15 +1551,15 @@ static float4 ae3d_shaders_lit_layer_normal(float layer, int mode, float3 n, flo
         float3 s1 = layer_maps.sample(ae_smp_layer_maps, hx.uv1, uint(rint(layer)), gradient2d((hx.turn1 * hx.dx), (hx.turn1 * hx.dy))).xyz * 2.0 - float3(1.0);
         float3 s2 = layer_maps.sample(ae_smp_layer_maps, hx.uv2, uint(rint(layer)), gradient2d((hx.turn2 * hx.dx), (hx.turn2 * hx.dy))).xyz * 2.0 - float3(1.0);
         float3 h = float3((transpose(hx.turn0) * s0.xy), s0.z) * hw.x + float3((transpose(hx.turn1) * s1.xy), s1.z) * hw.y + float3((transpose(hx.turn2) * s2.xy), s2.z) * hw.z;
-        return float4(float3(h.xy * strength, h.z), length(h));
+        return float4(float3(h.xy * strength, h.z), hidden);
     }
     float3 t = layer_maps.sample(ae_smp_layer_maps, (uv * s), uint(rint(layer)), gradient2d((dx * s), (dy * s))).xyz * 2.0 - float3(1.0);
-    return float4(float3(t.xy * strength, t.z), length(t));
+    return float4(float3(t.xy * strength, t.z), hidden);
 }
 
-static float ae3d_shaders_lit_toksvig(float len, float strength) {
-    float l = clamp(len, 0.001, 1.0);
-    return min((1.0 - l) / l * strength * strength, 1.0);
+static float ae3d_shaders_lit_bumps_hidden(float root, float strength) {
+    float s = root * strength;
+    return min(s * s, 1.0);
 }
 
 static Ground ae3d_shaders_lit_ground_at(float4 splat, int mode, float3 n, float strength, float2 uv, float2 dx, float2 dy, Tri tri, TriGrad tg, float4 rough, constant DrawMaterial& material, texture2d_array<float> layer_maps, sampler ae_smp_layer_maps) {
@@ -1581,7 +1597,7 @@ static Ground ae3d_shaders_lit_ground_at(float4 splat, int mode, float3 n, float
         nt = nt + ae3d_shaders_lit_layer_normal(7.0, mode, n, strength, uv, dx, dy, tri, tg, s.w, layer_maps, ae_smp_layer_maps, material) * w.w;
     }
     float4 colour = a0 * w.x + a1 * w.y + a2 * w.z + a3 * w.w;
-    return Ground{float4(colour.rgb, 1.0), nt.xyz, rough.x * w.x + rough.y * w.y + rough.z * w.z + rough.w * w.w, ae3d_shaders_lit_toksvig(nt.w, strength), colour.w, w};
+    return Ground{float4(colour.rgb, 1.0), nt.xyz, rough.x * w.x + rough.y * w.y + rough.z * w.z + rough.w * w.w, ae3d_shaders_lit_bumps_hidden(nt.w, strength), colour.w, w};
 }
 
 static Ground ae3d_shaders_lit_ground(int mode, float3 n, float strength, float2 uv, float4 Splat, float2 fragTexCoord, constant DrawMaterial& material, float3 FragPos, texture2d_array<float> layer_maps, sampler ae_smp_layer_maps) {
@@ -1651,7 +1667,19 @@ static MappedNormal ae3d_shaders_lit_tri_normal(float3 n, float strength, Tri tr
     float3 tx0 = normal_map.sample(ae_smp_normal_map, tri.x).xyz * 2.0 - float3(1.0);
     float3 ty0 = normal_map.sample(ae_smp_normal_map, tri.y).xyz * 2.0 - float3(1.0);
     float3 tz0 = normal_map.sample(ae_smp_normal_map, tri.z).xyz * 2.0 - float3(1.0);
-    float variance = ae3d_shaders_lit_toksvig(length(tx0) * tri.weights.x + length(ty0) * tri.weights.y + length(tz0) * tri.weights.z, strength);
+    float wx = ae3d_shaders_lit_pixel_side(dfdx(tri.x), dfdy(tri.x));
+    float wy = ae3d_shaders_lit_pixel_side(dfdx(tri.y), dfdy(tri.y));
+    float wz = ae3d_shaders_lit_pixel_side(dfdx(tri.z), dfdy(tri.z));
+    float2 at = tri.y;
+    float wide = wy;
+    if (tri.weights.x > max(tri.weights.y, tri.weights.z)) {
+        at = tri.x;
+        wide = wx;
+    } else if (tri.weights.z > tri.weights.y) {
+        at = tri.z;
+        wide = wz;
+    }
+    float variance = ae3d_shaders_lit_bumps_hidden(1.0 - normal_map.sample(ae_smp_normal_map, at, gradient2d(float2(wide, 0.0), float2(0.0, wide))).w, strength);
     float2 txy = tx0.xy * strength;
     float2 tyy = ty0.xy * strength;
     float2 tzy = tz0.xy * strength;
@@ -1679,7 +1707,8 @@ static MappedNormal ae3d_shaders_lit_mapped_normal(float3 normal, float3 positio
         return ae3d_shaders_lit_tri_normal(normal, strength, tri, normal_map, ae_smp_normal_map);
     }
     float3 sampled0 = hex_on != 0 ? ae3d_shaders_lit_hex_normal(hx, weights, normal_map, ae_smp_normal_map) : normal_map.sample(ae_smp_normal_map, uv).xyz * 2.0 - float3(1.0);
-    float variance = ae3d_shaders_lit_toksvig(length(sampled0), strength);
+    float wide = ae3d_shaders_lit_pixel_side(dfdx(uv), dfdy(uv));
+    float variance = ae3d_shaders_lit_bumps_hidden(1.0 - normal_map.sample(ae_smp_normal_map, uv, gradient2d(float2(wide, 0.0), float2(0.0, wide))).w, strength);
     float3 sampled1 = sampled0;
     if (detail_weight > 0.0) {
         float3 fine = normal_map.sample(ae_smp_normal_map, (uv * material.detail_scale)).xyz * 2.0 - float3(1.0);
@@ -2026,6 +2055,10 @@ static Grain ae3d_shaders_lit_grain_of(float3 normal, float2 uv, float brush, fl
 
 static float3 ae3d_shaders_lit_wet_through(float3 a) {
     return float3(0.5145 * a.x / (1.0 - 0.475 * a.x), 0.5145 * a.y / (1.0 - 0.475 * a.y), 0.5145 * a.z / (1.0 - 0.475 * a.z));
+}
+
+static float ae3d_shaders_lit_film_rough(float variance) {
+    return sqrt(sqrt(0.00000625 + 2.0 * variance));
 }
 
 static float2 ae3d_shaders_lit_dry_kept(float3 b, float3 FragPos, constant WorldState& world) {
@@ -3020,6 +3053,9 @@ fragment ae_lit_frag_out ae_lit_fragment(
     Grain grain = ae3d_shaders_lit_grain_of(norm, uv, brush, aniso, way, FragPos);
     float adjusted0 = max(sqrt(rough * rough + normal_variance), 0.08);
     float adjusted = adjusted0;
+    float over = 0.0;
+    float filmy = adjusted0;
+    float stones = adjusted0;
     float level_ = clamp(norm.y, 0.0, 1.0);
     float wet = world.wetness * level_ * level_;
     if (draw.points != 0 && blend_kind != 0) {
@@ -3041,12 +3077,16 @@ fragment ae_lit_frag_out ae_lit_fragment(
         float film = wet * (1.0 - material.porosity);
         albedo = albedo6 * (1.0 - soak - 0.35 * film) + ae3d_shaders_lit_wet_through(albedo6) * soak;
         float soaked = adjusted0 * mix(1.0, 0.6, soak);
-        adjusted = max(mix(soaked, 0.05, film), 0.08);
+        over = film;
+        filmy = max(ae3d_shaders_lit_film_rough(normal_variance), 0.08);
+        stones = soaked;
+        adjusted = max(mix(soaked, ae3d_shaders_lit_film_rough(normal_variance), film), 0.08);
         if (world.rain_rate > 0.0 && film > 0.05 && ae3d_shaders_lit_in_the_open(FragPos, world)) {
             float3 rings = ae3d_shaders_lit_rain_rings(FragPos.xz, rain_dx, rain_dy, world) * film;
             norm = normalize(norm - float3(rings.x, 0.0, rings.y));
             ndotv = clamp(dot(norm, view_dir), 0.001, 1.0);
             adjusted = sqrt(sqrt(adjusted * adjusted * adjusted * adjusted + 2.0 * rings.z * film));
+            filmy = sqrt(sqrt(filmy * filmy * filmy * filmy + 2.0 * rings.z));
         }
         wet_mirror = film * 0.7;
     } else {
@@ -3055,6 +3095,7 @@ fragment ae_lit_frag_out ae_lit_fragment(
     if (damage.on == 2) {
         float sheen = max(damaged.y, damaged.z * (1.0 - damaged.w));
         adjusted = mix(adjusted, min(adjusted, 0.12), sheen);
+        stones = mix(stones, min(stones, 0.12), sheen);
         wet_mirror = max(wet_mirror, sheen * 0.45);
     }
     float f90 = 1.0 - (material.grazing_loss + (1.0 - material.grazing_loss) * (1.0 - told.w)) * (1.0 - metal_) * (1.0 - wet_mirror);

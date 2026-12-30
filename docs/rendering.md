@@ -56,7 +56,8 @@ The feature list in full, with the reasoning behind each. The [README](../README
   since [anisotropic footprints vary by implementation](https://docs.vulkan.org/spec/latest/chapters/textures.html#textures-texel-anisotropic-filtering).
   `material_set_triplanar` maps a material from the world on three planes
   (slopes and cliffs without stretch, whiteout-blended normals), and every
-  normal map's averaged-away bumps widen its roughness (Toksvig), so a
+  normal map's averaged-away bumps widen its roughness (Toksvig's idea; the
+  map's levels keep in their alpha how rough what they hide is), so a
   highlight over bumps finer than a pixel spreads instead of sparkling.
 - **Instances as matrices or as points.** An instanced model carries a
   matrix, a colour and a phase per instance, or -- `model_enable_point_instancing`
@@ -2271,6 +2272,14 @@ they are without it (left) and with `AE3D_GLOSSY=1` (right).*
 - The history is looked for where the thing in the mirror was seen, which is
   not where the surface was, and gives way where this frame's rays leave their
   mean no room for what it says.
+- A lamp far off is met by hardly any of a rough surface's rays, and what each
+  brings is so bright that it left a speck. So a pixel sends one more ray, at a
+  glowing thing it chooses by what each may give it (#2125): the 64 that give
+  the camera's place the most light, by the boxes of the models' materials that
+  have an emissive colour (`ae3d.vkglows`, `ae3d.shaders.glows`). That ray and
+  the lobe's own share the light between them, so the mean is what it was
+  (Veach and Guibas, 1995). A pixel whose lobe no lamp reaches sends none, and
+  a scene where nothing glows pays nothing.
 - Of a coat and what is under it, the one that gives the eye the more is
   filtered. The other keeps the ray down the middle of its lobe.
 - Blended things (glass, smoke, streaks) are drawn over it as ever; their own
@@ -2292,11 +2301,18 @@ they are without it (left) and with `AE3D_GLOSSY=1` (right).*
 About 1 ms in all. The images take 108 MB at that size, and are made only when
 it is asked for.
 
-What is left: bright, thin things far off, a lamp's ring in a satin floor,
-keep some grain, for few rays meet them; and a silhouette seen at a grazing
-angle is beaded, where a pixel has few beside it that face its way (#2125). A
-wet road shows things by one lobe at its whole roughness, wider than the water
-over it has (#2133).
+What is left (#2125): a silhouette seen at a grazing angle is beaded, where a
+pixel has few beside it that face its way; a bright thing that is no material's
+glow, a sunlit sign or the sun in a window, keeps its grain, for only the
+lobe's own rays meet it; and a dim lamp that is put out fades from the floor
+over a second.
+
+![Lamps along a wet road at night, by the lobe's own rays and with a ray sent at them](images/lamps-in-gloss.webp)
+
+*`benchmarks/bench_rain_rings.ae`, 16 lamps over a wet road in the rain, both
+filtered: by the lobe's own rays alone (left) and with one more sent at a lamp
+(right). At 1920x1080 on an RTX 4070 Ti it is 0.18 ms dearer with 16 lamps and
+0.23 ms with 64: a pixel looks at 8 of the list a frame and at others in the next.*
 
 ![A thin post in a wet road, four times as bright: one ray a pixel, and filtered](images/glossy-post.webp)
 
@@ -2305,8 +2321,62 @@ every frame with one ray a pixel (left), a soft streak filtered (right).*
 
 `tests/test_glossy_reflections.ae` holds the edge's width against the mean of
 256 frames of bare rays, a still frame's grain and a moving camera's, and that
-post: what it does to a pixel of the road changes by 0.62 levels of 255 from a
+post: what it does to a pixel of the road changes by 0.65 levels of 255 from a
 frame to the next, and by 2.56 with one ray down the middle.
+
+#### A wet road beside measured ones (#2133)
+
+What a post takes of the light a wet road mirrors, 0.2 to 0.5, 0.5 to 1, 1 to 2
+and 2 to 4 m before it (`tests/test_wet_road.ae`; the road black, the sky even):
+
+| | 0.2 to 0.5 | 0.5 to 1 | 1 to 2 | 2 to 4 m |
+|---|---|---|---|---|
+| **From a driver's eye** | | | | |
+| Roads as measured | 0.84 | 0.69 | 0.51 | 0.31 |
+| Ours, as rough as those, the mean of 64 frames of rays | 0.87 | 0.68 | 0.43 | 0.24 |
+| the same, filtered | 0.77 | 0.65 | 0.41 | 0.23 |
+| the same, filtered, before #2133 | 0.39 | 0.36 | 0.22 | 0.12 |
+| Ours, uneven stones under water, filtered | 0.78 | 0.67 | 0.45 | 0.24 |
+| the same before, its bumps a centimetre apart | 0.83 | 0.96 | 0.96 | 0.89 |
+| Any of them, one ray down the middle | 1.00 | 1.00 | 1.00 | 1.00 |
+| **Looked down on** | | | | |
+| Roads as measured | 0.63 | 0.37 | 0.18 | 0.06 |
+| Ours, as rough as those, the mean of 64 frames of rays | 0.56 | 0.33 | 0.16 | 0.05 |
+| the same, filtered | 0.54 | 0.30 | 0.14 | 0.04 |
+| the same, filtered, before #2133 | 0.37 | 0.21 | 0.10 | 0.03 |
+| Ours, uneven stones under water, filtered | 0.55 | 0.30 | 0.14 | 0.05 |
+| the same before, its bumps a centimetre apart | 0.91 | 0.61 | 0.31 | 0.08 |
+
+- The roads are those of K. Sorensen,
+  [Performance of road markings and road surfaces](https://nmfv.dk/wp-content/uploads/2012/03/Performance-of-road-markings-and-road-surfaces.pdf)
+  (NMF, 2011), annex C.2.2, pages 74 to 76: the mirroring of eight samples,
+  measured dry and wet, all follow facets of one shape, the upper half of an
+  ellipsoid an eighth as high as its base is wide, and differ in how much of the
+  road has them. The rest of the first row is our own working: that shape is GGX
+  with an alpha of 0.25, a roughness of 0.5, and the shares are a sum over
+  random facets of it that the eye sees, with water's Fresnel.
+- So a real road is no mirror under its water, and a post in it is a dark streak
+  from a driver's seat and nearly gone from above. What made ours paler was the
+  choice of the rays: one for each facet alike, where the facets that stand up
+  to a low eye reflect a third of what the flat ones do. A ray is now taken of
+  eight by what it brings the eye (`lobe_way`).
+- A road whose pores the rain has filled has films of water over a part of it
+  and wet stones between. The one ray a pixel sends is the film's as often as
+  the film gives the eye the more, and the stones' otherwise (`wet_lobes`), so
+  a road goes from wet stones to standing water without a step.
+- A film of water lies on the stones, so the slopes a normal map loses with
+  distance are the film's roughness (`film_rough`). It was a perfect mirror from
+  where the bumps are too small to be seen. A sealed wet road far off is
+  rougher for it, with any reflections; `core.model_set_normal_strength` says
+  how steep its bumps are.
+- How rough a level's hidden bumps are is worked out when its levels are made,
+  from the slopes themselves, and kept in the map's alpha (`steep` and `halve`
+  in `ae3d.blocks`; the slopes' second moments are those of Olano and Baker,
+  LEAN Mapping, 2010). The length of an averaged normal says it too (Toksvig,
+  2005), but one step of 255 in it is already a roughness of 0.3, and water
+  drew that as dark squares on the road.
+- Such a road is traced as before: `set_ray_reflections`'s limit asks how rough
+  its water is, not how rough the stones make it.
 
 ### Low latency
 
@@ -5266,7 +5336,8 @@ the device does the work before the first frame that reads the picture, about
   choice. BC5 takes the same 16 bytes and held the repository's normal maps to
   55 to 61 dB against BC7's 54 to 57, either under a step of 255; it keeps two
   channels, so every shader that reads a map would have to know which kind it
-  reads.
+  reads. A normal map's alpha holds how rough the bumps are that a level no
+  longer shows, 1 where it hides none; a map's own alpha is not kept.
 - **To hold every texture whole**: `engine.set_texture_blocks(e, false)`
   before the run, or `AE3D_BLOCKS=0` for any program.
   `vulkan.texture_bytes()` is what the scene's textures take.
