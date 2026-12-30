@@ -53,7 +53,7 @@ import ae3d.shaders.frame
 import ae3d.shaders.skyprobe (oct_decode)
 import ae3d.shaders.film (film_pack)
 import ae3d.shaders.glows (GLOW_LOOKS, BoxSeen, glows_first, glows_count, glows_step, glow_box, glow_way, glow_cover, glow_share, glow_near)
-import ae3d.shaders.pane (drop_over, drop_bend)
+import ae3d.shaders.pane (drop_over, marks_over)
 import ae3d.shaders.frame (Eye, ShadowCascades, Grid, Probes, Reflections, WorldLight, WorldState, Weather, Presses, Overhead, SmokeLight)
 import ae3d.shaderlib (vec2, vec3, vec4, mat2, mat4, Texture, TextureArray, texture_layer, texture_layer_grad, texture_layer_lod, Floats, Vec4s, rgb, xy, xyz, xz, zx, dot, dot_v2, min, max,
                        abs, sign, clamp, smoothstep, mix, fract, floor, min_v3, max_v3, clamp_v3, mix_v3, mix_v4,
@@ -77,6 +77,8 @@ exports (
     Blade, meadow_blade, lit_vertex, lit_plain_vertex, lit_pixel, lit_rq_pixel, lit_depth_vertex, lit_depth_plain_vertex, lit_depth_pixel, pick_vertex, pick_plain_vertex, pick_pixel, cloud_hash, cloud_noise2, wind_push, wind_sway, leaf_shake, pushed_lean, pushed_lean_at, pushed_bend, ground_cloud_shadow, AirSeen, air_between,
     // The scene's shadows, light grid and clouds, as the water reads them too (ae3d.shaders.sea).
     ClusterLamp, cluster_of, clustered_light, shadow_factor, lamp_shadow, kelvin_to_rgb, cloud_shadow, fog_height_share, fog_light, guides_wanted,
+    // What a surface leaves alone, for ae3d.vkpipes' forms.
+    HELD_KINDS, HELD_CUTS, HELD_GROUND, HELD_COAT, HELD_DAMAGE, HELD_RAYS, HELD_MIRROR, held_count, held_group, held_uniform, held_lane, held_off, HELD_COUNT,
     // A soft particle's fade at what is behind it, as tests/test_soft_fade.ae runs it.
     soft_fade,
     // What a pass of the screen's that traces needs (ae3d.shaders.hemisphere).
@@ -784,7 +786,7 @@ place(s: *GpuShader) {
 // The lit pixel shader `s` as OpenGL writes it: the textures that backend
 // never binds read through one of their type, so that they take no unit of
 // the fragment stage's own. OpenGL 4.1 guarantees 16 (macOS gives no more),
-// and the lit shader declares 17 textures: with a hook's texture beside
+// and the lit shader declares 18 textures: with a hook's texture beside
 // 16 its program did not link there (M6, 2026-12). OpenGL draws no surface
 // map (#1113), ground layers (#1114), decals (#1116) or reflection probes
 // (#1322, its count 0) -- the switches that read them are never on there --
@@ -3811,28 +3813,58 @@ struct OnGlass {
     u_way: vec3                      // along U and along V in the world
     v_way: vec3
     cover: float                     // how much of the pixel it hides
-    lets: float                      // and what of the light behind it lets through
+    face: vec3                       // the glass's normal, to the eye
+    veil: float                      // the share under droplets too fine to see
+    dirt: float                      // the share under dirt, and its colour
+    dust: vec3
 }
 
 @quotable
 dry_glass(n: vec3) -> OnGlass {
     return OnGlass { normal: n, off: vec2(0.0, 0.0), steep: 0.0, pixel: 0.0, u_way: splat3(0.0), v_way: splat3(0.0),
-                     cover: 0.0, lets: 1.0 }
+                     cover: 0.0, face: n, veil: 0.0, dirt: 0.0, dust: splat3(0.0) }
+}
+
+// The picture behind a sheet of glass as its water and its dirt leave it
+// (#2114): the light they send the eye, and in w the share of the picture they
+// let by. Each droplet of the veil shows the whole scene, so together they show
+// its mean over what they cover, `around`; the drop lies over them with
+// `through`; and the dirt over both, which scatters a share of the same mean
+// and of the sun behind it, `sun`, by Henyey and Greenstein's phase function at
+// 0.8 as the lens before the eye has it: the glare of dusty glass at a low sun.
+@quotable
+glass_wears(drop: OnGlass, through: vec3, around: vec3, sun: vec3, cosine: float) -> vec4 {
+    phase = 0.0286479 / pow(max(1.64 - 1.6 * cosine, 0.0001), 1.5)
+    water = around * (drop.veil * (1.0 - drop.cover)) + through
+    dirt = (around * 0.3 + sun * phase) * drop.dust
+    return vec4(water * (1.0 - drop.dirt) + dirt * drop.dirt, (1.0 - drop.veil) * (1.0 - drop.cover) * (1.0 - drop.dirt))
 }
 
 // Which way the eye's ray goes on through the drop, `shift` of a pixel from its
-// middle.
+// middle, in xyz, and what of the light that comes that way it lets through in
+// w. By Snell's law at the glass and at the water's own face, n = 1.333: a drop
+// below its middle leans down and sends the ray up, by 12 degrees where it
+// leans by 30 and by 34 where it leans by 48, so on glass looked down through
+// at a road it carries the sky (#2114). Past that the water's face mirrors all
+// (total reflection), which is a drop's dark rim: `lets` falls to nothing
+// towards it, by Schlick's curve of the angle outside.
 @quotable
-drop_way(drop: OnGlass, view_dir: vec3, shift: vec2) -> vec3 {
+drop_way(drop: OnGlass, view_dir: vec3, shift: vec2) -> vec4 {
     at = drop.off + shift * drop.pixel
     r = max(length_v2(at), 0.0001)
     lean = min(min(r, 1.0) * drop.steep, 0.98)
-    return normalize(-view_dir - (drop.u_way * at.x + drop.v_way * at.y) * (drop_bend(lean) / r))
+    cosi = clamp(dot(drop.face, view_dir), 0.0, 1.0)
+    water = drop.face * (cosi / 1.333 - sqrt(1.0 - (1.0 - cosi * cosi) / 1.776889)) - view_dir / 1.333
+    cap = normalize((drop.u_way * at.x + drop.v_way * at.y) * (lean / r) - drop.face * sqrt(1.0 - lean * lean))
+    c = dot(water, cap)
+    leaves = 1.0 - 1.776889 * (1.0 - c * c)
+    if c <= 0.0 || leaves <= 0.0 { return vec4(normalize(water - cap * c), 0.0) }
+    cosine = sqrt(leaves)
+    return vec4(normalize(water * 1.333 + cap * (cosine - 1.333 * c)), 0.98 * (1.0 - pow(1.0 - cosine, 5.0)))
 }
 
 // The drops on a thin sheet of glass, each one that ae3d.lens moves there: a cap
-// of water whose lean bends the eye's ray by drop_bend, as before a lens
-// (ae3d.shaders.pane). `uv` is the place on the sheet, `uv_dx` to `p_dy` how it
+// of water whose lean bends the eye's ray (drop_way). `uv` is the place on the sheet, `uv_dx` to `p_dy` how it
 // and the place in the world go from pixel to pixel, `n` the glass's normal to
 // the eye. From where a pixel is as wide as a drop the glass is dry, and
 // nothing is read: as wide by the glass it covers, which glass seen aslant has
@@ -3847,7 +3879,6 @@ drop_on_glass(drops: Texture, sheet: vec2, uv: vec2, uv_dx: vec2, uv_dy: vec2, p
               view_dir: vec3, own: vec3, faces: float, ior: float) -> OnGlass {
     dry = dry_glass(n)
     wide = sqrt(length_v3(cross(p_dx, p_dy)))
-    if wide >= 0.0015 { return dry }
     laid = uv_dx.x * uv_dy.y - uv_dx.y * uv_dy.x
     turned = if (laid < 0.0) { -1.0 } else { 1.0 }
     at = uv
@@ -3865,8 +3896,12 @@ drop_on_glass(drops: Texture, sheet: vec2, uv: vec2, uv_dx: vec2, uv_dy: vec2, p
         }
     }
     if at.x < 0.0 || at.x > 1.0 || at.y < 0.0 || at.y > 1.0 { return dry }
+    mark = marks_over(drops, at, sheet, wide)
+    marked = OnGlass { normal: n, off: vec2(0.0, 0.0), steep: 0.0, pixel: 0.0, u_way: splat3(0.0), v_way: splat3(0.0),
+                       cover: 0.0, face: n, veil: mark.veil, dirt: mark.thick, dust: mark.dust }
+    if wide >= 0.0015 { return marked }
     here = drop_over(drops, at, sheet.x / sheet.y)
-    if here.radius <= 0.0 { return dry }
+    if here.radius <= 0.0 { return marked }
     r = min(length_v2(here.off), 1.0)
     lean = min(r * here.steep, 0.98)
     u_way = normalize((p_dx * uv_dy.y - p_dy * uv_dx.y) * turned)
@@ -3877,7 +3912,7 @@ drop_on_glass(drops: Texture, sheet: vec2, uv: vec2, uv_dx: vec2, uv_dy: vec2, p
     return OnGlass { normal: normalize(n * facing + off * lean), off: here.off, steep: here.steep,
                      pixel: wide / (here.radius * sheet.y), u_way: u_way, v_way: v_way,
                      cover: here.share * edge * (1.0 - smoothstep(0.0008, 0.0015, wide)),
-                     lets: 0.98 * (1.0 - pow(1.0 - facing, 5.0)) }
+                     face: n, veil: mark.veil, dirt: mark.thick, dust: mark.dust }
 }
 
 @quotable
@@ -4781,13 +4816,29 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
         if blend_kind == 3 {
             reflected = fresnel_schlick(ndotv, f0, f90)
             opacity = max(0.0001, 1.0 - (1.0 - material.alpha) * (1.0 - reflected.x))
-            if drop.cover > 0.0 {
+            if drop.cover + drop.veil + drop.dirt > 0.0 {
                 // A drop shows what is behind it the other way up, in place of
                 // the picture there.
-                behind = scene_reflection(f.FragPos, drop_way(drop, view_dir, vec2(0.0, 0.0)), 0.1, sky_light,
-                                          reflections.count, reflections.at, reflections.low, reflections.high, reflection_maps)
-                colour4 = colour4 + behind * (drop.lets * drop.cover * (1.0 - reflected.x))
-                opacity = 1.0 - (1.0 - opacity) * (1.0 - drop.cover)
+                through_drop = splat3(0.0)
+                if drop.cover > 0.0 {
+                    through = drop_way(drop, view_dir, vec2(0.0, 0.0))
+                    through_drop = scene_reflection(f.FragPos, xyz(through), 0.1, sky_light, reflections.count, reflections.at,
+                                                    reflections.low, reflections.high, reflection_maps) * (through.w * drop.cover)
+                }
+                mean = splat3(0.0)
+                if drop.veil + drop.dirt > 0.0 {
+                    mean = scene_reflection(f.FragPos, -view_dir, 0.7, sky_light, reflections.count, reflections.at,
+                                            reflections.low, reflections.high, reflection_maps)
+                }
+                glare = splat3(0.0)
+                toward = -1.0
+                if drop.dirt > 0.0 && world.light_count > 0 && world.lights[0].kind == 1 {
+                    glare = world.lights[0].colour * kelvin_to_rgb(world.lights[0].temperature) * (world.lights[0].intensity * shaded)
+                    toward = -dot(view_dir, normalize(world.lights[0].direction))
+                }
+                wears = glass_wears(drop, through_drop, mean, glare, toward)
+                colour4 = colour4 + xyz(wears) * (1.0 - reflected.x)
+                opacity = 1.0 - (1.0 - opacity) * wears.w
             }
             colour4 = colour4 / opacity
         } else if material.glass_ior > 1.0 {
@@ -4844,6 +4895,7 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
     hand_on(s)
     gpu.part(s, "guides_wanted", 2)
     gpu.leaves(s, "blended")
+    hold(s)
     return s
 }
 
@@ -5842,9 +5894,12 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
             coat_dir = reflect(-view_dir, coat_n)
             satin = coat_rough
             around = splat3(0.0)
+            lets = 1.0
             if drop.cover > 0.0 {
                 shift = if (rays == 1) { vec2(0.0, 0.0) } else { vec2(float_of(ray & 1) * 0.5 - 0.25, float_of(ray >> 1) * 0.5 - 0.25) }
-                coat_dir = drop_way(drop, view_dir, shift)
+                through = drop_way(drop, view_dir, shift)
+                coat_dir = xyz(through)
+                lets = through.w
                 if dot(coat_face, coat_dir) < 0.0 { coat_face = -coat_face }
                 satin = 0.1
                 around = scene_reflection(f.FragPos, coat_dir, 0.1, sky_light, reflections.count, reflections.at,
@@ -5919,11 +5974,24 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
         if blend_kind == 3 {
             reflected = fresnel_schlick(ndotv, f0, f90)
             opacity = max(0.0001, 1.0 - (1.0 - material.alpha) * (1.0 - reflected.x))
-            if drop.cover > 0.0 {
+            if drop.cover + drop.veil + drop.dirt > 0.0 {
                 // A drop shows what is behind it the other way up, in place of
                 // the picture there.
-                colour4 = colour4 + through_drop * (drop.lets * drop.cover * (1.0 - reflected.x))
-                opacity = 1.0 - (1.0 - opacity) * (1.0 - drop.cover)
+                through_drop = through_drop * drop.cover
+                mean = splat3(0.0)
+                if drop.veil + drop.dirt > 0.0 {
+                    mean = scene_reflection(f.FragPos, -view_dir, 0.7, sky_light, reflections.count, reflections.at,
+                                            reflections.low, reflections.high, reflection_maps)
+                }
+                glare = splat3(0.0)
+                toward = -1.0
+                if drop.dirt > 0.0 && world.light_count > 0 && world.lights[0].kind == 1 {
+                    glare = world.lights[0].colour * kelvin_to_rgb(world.lights[0].temperature) * (world.lights[0].intensity * shaded)
+                    toward = -dot(view_dir, normalize(world.lights[0].direction))
+                }
+                wears = glass_wears(drop, through_drop, mean, glare, toward)
+                colour4 = colour4 + xyz(wears) * (1.0 - reflected.x)
+                opacity = 1.0 - (1.0 - opacity) * wears.w
             }
             colour4 = colour4 / opacity
         } else if material.glass_ior > 1.0 {
@@ -6018,10 +6086,100 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
     gpu.part(s, "guides_wanted", 2)
     gpu.leaves(s, "blended")
     gpu.or_so(s, "mirrors_apart")
+    hold(s)
     return s
 }
 
 
+
+// ── What a surface leaves alone (#2115) ────────────────────────────────
+//
+// The uniforms that switch on what most surfaces have none of, in six
+// groups. A draw all of whose switches of a group are off may be drawn by a
+// pipeline that holds them so (gpu.holds), without the code behind them: its
+// picture is the same one, and a plain plate's took a third of the time.
+//
+//   HELD_CUTS     what may leave the pixel out: a cut or sectioned model, a
+//                 fade, wounds, a texture's holes, an impostor, points, a meadow.
+//                 Without a discard its depth is tested and written early.
+//   HELD_GROUND   layers, triplanar and broken tiles, relief, detail, grain,
+//                 fire, glass
+//   HELD_COAT     a clear coat, sheen, light let through, noise, caustics
+//   HELD_DAMAGE   a mask laid over it
+//   HELD_RAYS     shadows and the sky's occlusion by ray: the scene's
+//   HELD_MIRROR   what it reflects by ray: the scene has no such reflections,
+//                 or the surface is too rough for one wherever a pixel of it is
+//                 (ae3d.vkframe, held_now)
+//
+// The last two are of the pixel shader that traces, whose code for it costs a
+// surface as much again as the whole of its light without sending a ray.
+//
+// A switch is off where its four bytes are nothing, or, read as an int, at
+// most HELD_OFF's (a float's order is its bits', of those above zero).
+const HELD_CUTS = 0
+const HELD_GROUND = 1
+const HELD_COAT = 2
+const HELD_DAMAGE = 3
+const HELD_RAYS = 4
+const HELD_MIRROR = 5
+const HELD_KINDS = 6
+
+const HELD_COUNT = 33
+const HELD_GROUP[] = [HELD_CUTS, HELD_CUTS, HELD_CUTS, HELD_CUTS, HELD_CUTS, HELD_CUTS, HELD_CUTS, HELD_CUTS, HELD_CUTS,
+                      HELD_GROUND, HELD_GROUND, HELD_GROUND, HELD_GROUND, HELD_GROUND, HELD_GROUND, HELD_GROUND,
+                      HELD_GROUND, HELD_GROUND, HELD_GROUND, HELD_GROUND, HELD_GROUND, HELD_GROUND,
+                      HELD_COAT, HELD_COAT, HELD_COAT, HELD_COAT, HELD_COAT, HELD_COAT, HELD_COAT, HELD_COAT,
+                      HELD_DAMAGE, HELD_RAYS, HELD_MIRROR]
+const HELD_READ[] = ["cut.on", "cut.fade", "cut.section_on", "wounds.count", "wounds.core", "material.cutout", "draw.impostor",
+                     "draw.points", "draw.meadow",
+                     "material.layers", "material.triplanar", "material.tile_breakup", "material.parallax.x",
+                     "material.detail_scale", "material.variation", "material.fire",
+                     "material.embers", "material.glitter", "material.brush", "material.anisotropy.x", "material.anisotropy.w",
+                     "material.glass_ior",
+                     "material.clearcoat", "shading.clearcoat", "shading.sheen", "shading.transmission", "shading.perlin",
+                     "shading.caustics", "material.diffuse_transmission", "shading.energy_conservation",
+                     "damage.on", "world.rays", "reflections.reach"]
+const HELD_VALUE[] = ["0", "0.0", "0", "0", "0.0", "0.0", "0", "0", "0",
+                      "0", "0.0", "0.0", "0.0", "0.0", "0.0", "0.0", "0.0", "0.0", "0.0", "0.0", "0.0", "0.0",
+                      "0.0", "0", "0", "0", "0", "0", "vec4(0.0)", "0",
+                      "0", "0", "0.0"]
+// Which uniform tells, and which of its four-byte lanes.
+const HELD_UNIFORM[] = ["clipOn", "fade", "sectionOn", "woundCount", "woundCount", "materialCutout", "impostor",
+                        "instancePoints", "meadowOn",
+                        "materialLayers", "materialTriplanar", "materialTileBreakup", "materialParallax",
+                        "materialDetailScale", "materialVariation", "materialFire",
+                        "materialEmbers", "materialGlitter", "materialBrush", "materialAnisotropy", "materialAnisotropy",
+                        "materialGlassIor",
+                        "materialClearcoat", "enableClearcoat", "enableSheen", "enableTransmission", "enablePerlinNoise",
+                        "enableCaustics", "materialDiffuseTransmission", "enableEnergyConservation",
+                        "damageOn", "rayShadows", "reflectionReach"]
+const HELD_LANE[] = [0, 0, 0, 0, 0, 0, 0, 0, 0,
+                     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0,
+                     0, 0, 0, 0, 0, 0, 3, 0,
+                     0, 0, 0]
+// 1065353216 is 1.0's bits: glass begins above an index of 1.
+const HELD_OFF[] = [0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1065353216,
+                    0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0]
+
+held_count() -> int { return HELD_COUNT }
+held_group(k: int) -> int
+requires k >= 0 && k < HELD_COUNT
+{ return HELD_GROUP[k] }
+held_uniform(k: int) -> string
+requires k >= 0 && k < HELD_COUNT
+{ return HELD_UNIFORM[k] }
+held_lane(k: int) -> int
+requires k >= 0 && k < HELD_COUNT
+{ return HELD_LANE[k] }
+held_off(k: int) -> int
+requires k >= 0 && k < HELD_COUNT
+{ return HELD_OFF[k] }
+
+fn hold(s: *GpuShader) {
+    for k in 0..HELD_COUNT { gpu.holds(s, HELD_GROUP[k], HELD_READ[k], HELD_VALUE[k]) }
+}
 
 // The scene's ray-query pixel shader's own bindings beside the others': the
 // structure and the probes' images and state.
