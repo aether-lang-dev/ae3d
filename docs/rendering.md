@@ -1275,8 +1275,10 @@ camera's motion alone; a crowd figure -- whose slot in the stream is not
 its own from frame to frame, since the sort reorders -- from where its
 walk puts it: `model_set_crowd_walk(m, seconds)` names the cycle, and the
 figure's previous pose is its phase a frame earlier, its previous
-position a frame's travel back along its facing, from the pose bank's own
-travel; an impostor the same; the sky from the camera's turn; a skinned
+position a frame's travel back, from the pose bank's own travel, the way
+its takes walk and as far as the figure is large: along its own +X, or as
+`model_set_crowd_forward(m, ahead)` says ((0, 0, 1) for figures that face
++Z, as glTF's do; #2135); an impostor the same; the sky from the camera's turn; a skinned
 model from its palette as last frame drew it as well as its matrix
 (#639). The skeleton keeps that palette at each frame's end
 (`skin.skeleton_frame_done`), and it goes to the shader as each bone's
