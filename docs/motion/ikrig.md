@@ -125,8 +125,8 @@ ikrig.hands_set(h, 1, grip, 1.0)                       // the right hand (1) on 
 
 <!-- example: examples/docs/ik.ae#beside -->
 ```aether
-chest = engine.object(e, "Chest", null)                // a box 0.8 m high, its side 0.65 m ahead of the figure
-behaviour.object_set_position(chest, core.v3_add(core.vec3(0.0, 0.4, 0.0), core.v3_mul(ahead, 1.05)))
+chest = engine.object(e, "Chest", null)                // a box 0.8 m high, its side 0.7 m ahead, 10 cm past the hand
+behaviour.object_set_position(chest, core.v3_add(core.vec3(0.0, 0.4, 0.0), core.v3_mul(ahead, 1.1)))
 physics.box_collider(chest, core.vec3(0.4, 0.4, 0.4), physics.material(0.8, 0.0))
 kept = beside.beside_new(r, physics.of(e))             // its flesh, off its skin
 animator.set_beside(a, kept)                           // after the body and the hands: they keep their marks
