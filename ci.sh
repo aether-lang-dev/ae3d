@@ -26,6 +26,13 @@ build tests/test_get_up_pair.ae pair && run pair pair AE3D_SU=0 &
 wait
 build tests/test_trip_kerb_character.ae trip && run trip trip &
 wait
+old="AE3D_RT_TRUNK=0 AE3D_RT_REACH=0 AE3D_RT_EASE=0"
+if build tests/test_fall_chain.ae chain; then
+    { run chain chain AE3D_SU=0 AE3D_FL=1; run chain.notrunk chain AE3D_SU=0 AE3D_FL=1 AE3D_RT_TRUNK=0; } &
+    { run chain.old chain AE3D_SU=0 AE3D_FL=1 $old; run chain.noreach chain AE3D_SU=0 AE3D_FL=1 AE3D_RT_REACH=0; run chain.noease chain AE3D_SU=0 AE3D_FL=1 AE3D_RT_EASE=0; } &
+fi
+if build tests/test_jump.ae jump; then { run jump jump AE3D_SU=0 AE3D_JUMP_TRACE=4; run jump.old jump AE3D_SU=0 AE3D_JUMP_TRACE=4 $old; } & fi
+if build tests/test_walk_round_body.ae round; then { run round round AE3D_SU=0 AE3D_SEED=1 AE3D_SEEDS=2 AE3D_ROUND_STEPS=1 AE3D_ROUND_TRACE=1; run round.old round AE3D_SU=0 AE3D_SEED=1 AE3D_SEEDS=2 AE3D_ROUND_STEPS=1 AE3D_ROUND_TRACE=1 $old; } & fi
 build tests/test_anim_pipeline.ae anim && { run anim anim & }
 build tests/test_get_up_arms_kerb.ae arms && { run arms arms & }
 build tests/test_knockdowns.ae knock && { run knock knock & }
