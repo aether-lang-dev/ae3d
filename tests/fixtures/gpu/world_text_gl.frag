@@ -25,6 +25,10 @@ vec3 ae3d_shaders_skydome_display_radiance(vec3 shown) {
     return vec3(ae3d_shaders_skydome_aces_inverse(ae3d_shaders_skydome_srgb_decode(c.x)), ae3d_shaders_skydome_aces_inverse(ae3d_shaders_skydome_srgb_decode(c.y)), ae3d_shaders_skydome_aces_inverse(ae3d_shaders_skydome_srgb_decode(c.z)));
 }
 
+vec4 ae3d_shaders_skydome_of_most(vec2 v, float cover) {
+    return vec4(vec3(v.x, v.y, 0.0), cover > 0.5 ? 1.0 : 0.0);
+}
+
 vec2 ae3d_shaders_skydome_velocity(vec4 now, vec4 prev, vec2 nudge) {
     if (now.w <= 0.0 || prev.w <= 0.0) {
         return vec2(0.0);
@@ -41,7 +45,7 @@ in vec4 clip_now;
 in vec4 clip_prev;
 flat in int edge;
 layout(location = 0) out vec4 out_colour;
-layout(location = 1) out vec2 out_velocity;
+layout(location = 1) out vec4 out_velocity;
 
 void main() {
     float d = texture(atlas, uv).x;
@@ -74,5 +78,5 @@ void main() {
     }
     vec3 light = ae3d_shaders_skydome_display_radiance(colour) * max(colour, vec3(1.0));
     out_colour = vec4(light, a);
-    out_velocity = ae3d_shaders_skydome_velocity(clip_now, clip_prev, jitter);
+    out_velocity = ae3d_shaders_skydome_of_most(ae3d_shaders_skydome_velocity(clip_now, clip_prev, jitter), a);
 }
