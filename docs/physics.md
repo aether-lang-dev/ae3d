@@ -526,7 +526,11 @@ not bodies at all but a model each, stepped with the world.
   misses. `vehicle.set_speed_limiter(v, m_s)` holds a road speed by the
   same cut, as a pit lane's limiter does with the foot flat; 0 is none. It
   cuts nothing `LIMITER_BAND` (0.5 m/s) under its speed, everything at it
-  and in proportion between, so a car comes up to it and not past it. It
+  and in proportion between, so a car comes up to it and not past it. Where
+  one step at full pull gains more than the band, the band is that gain. The
+  speed it goes by is `vehicle.rolled_speed(v)`: what the car comes to once
+  its driven wheels and engine roll with it, since wheels that slip carry
+  speed the road has not had yet. It
   cuts and never brakes: faster than its speed, or downhill, a car is
   slowed by its drag and its engine alone. `vehicle.engine_cut(v)` is the
   share that misses now, the greater of the two. With `engine_throttle`
