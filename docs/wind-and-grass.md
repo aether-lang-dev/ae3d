@@ -127,9 +127,16 @@ grass.grass_field_free(e, f)
   only the texels it covers and asks again only the cells it touched: a
   65 m by 300 m band laid as 300 quads a metre apart takes 1.6 ms, and as
   300 capsules 65 m wide 19 ms, against 36 ms when every clear rebuilt its
-  bounding box (#1451). A texel is cleared while any layer takes it;
-  a blade is gone where its root's clearing is more than half and shorter
-  toward a clearing's edge. A change uploads the map again in the frame it is
+  bounding box (#1451). Those times are from before each clear
+  also laid the points round a texel (below), and are to be taken again.
+  Ground is cleared while any layer takes it. The map holds for each texel
+  the share of 64 points round it that the clearings cover, so the lawn ends
+  where the shape does and not at the nearest texel (#2203): within 5 cm at
+  two texels a metre, whichever way the line runs, and with no seam where
+  shapes are laid side by side. Clear to the line itself, with no half texel
+  added. A path, circle or rectangle narrower than a texel takes whole texels.
+  A blade is gone where its root's clearing, read between texels, is half or
+  more, and shorter toward a clearing's edge. A change uploads the map again in the frame it is
   made (a few hundred kilobytes for a 200 m field at two texels a metre).
   `grass_field_cleared_at`, `_density_at` and `_height_at` read the map back.
 - **Colour.** The field's material colour times its texture spread over the

@@ -12,6 +12,11 @@ AE3D's Vulkan instance. A missing layer fails instance creation. The
 validation scripts check the loader log for the layer's actual insertion.
 Leave the variable unset for ordinary rendering.
 
+Set `AE3D_MEMORY_FILL=1` to have each buffer and image laid over bytes of
+0xCD, where the processor can reach its memory (all of it on a software
+device, the streams and staging on a card). A piece of a block has what was
+there before it, not zeros, and this finds what reads before it writes.
+
 With a Khronos validation layer installed, set `AE3D_VALIDATE_SYNC=1`
 to include the GPU-sorted crowd in `zombie_city`. The gate checks that
 ray shadows and the device sort ran. The full scene log is in
