@@ -1,0 +1,466 @@
+// ae3d.television: the picture as an analogue television signal of the 1950s
+// to the 1990s carried it (#2103): two fields a frame, each of its own moment,
+// a brightness held to a few megahertz, a colour held to one, both in one
+// signal or apart, and what a camera, a radio link and a tube did to them.
+// For a game set in those years, a monitor in a room, a camera on a wall.
+//
+//     tv = television.new(television.LINES_625)
+//     tv.link = 0.3                      // a poor radio link
+//     engine.set_television(e, tv)       // or engine.view_set_television
+//     ...
+//     engine.set_television(e, null)
+//     television.free(tv)
+//
+// A Television is numbers and a clock: what a field is, which are due, what
+// its filters weigh. It draws nothing; ae3d.shaders.television is its picture
+// and ae3d.vkframe draws it. Its fields may be set at any time.
+//
+// The two systems are Recommendation ITU-R BT.470-6's, tables 1 and 2: 625
+// lines and 50 fields (B, G: 64 us a line, 12 blanked; 5 MHz; the colour on
+// 4 433 618.75 Hz, 1135/4 + 1/625 cycles a line, its red signal turned over
+// every line; 3 dB down at 1.3 MHz) and 525 and 60 (M/NTSC: 63.5555 us, 10.9
+// blanked; 4.2 MHz; 455/2 cycles a line; 3 dB down at 1.3 MHz in one colour
+// signal and between 2 at 0.4 MHz and 6 at 0.6 in the other).
+//
+// The rest are a look, chosen by eye and named as such: the noise, the smear,
+// the knee, how a link fails.
+
+import std.mem
+
+exports (
+    Television, TvField, new, free, advance, field_of, fields_due, fields_drawn, response, fill_coded, fill_decoded, colour_matrix, colour_back,
+    picture_rect, sample_rate, LINES_625, LINES_525, WEIGHTS
+)
+
+extern calloc(count: int, size: int) -> ptr
+@extern("free") c_free(p: ptr)
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+extern exp(x: float) -> float
+extern sqrt(x: float) -> float
+extern floor(x: float) -> float
+extern log(x: float) -> float
+
+const LINES_625 = 0
+const LINES_525 = 1
+
+const PI = 3.141592653589793
+// A filter's weights to one side, its middle among them
+// (ae3d.shaders.television's TAPS).
+const WEIGHTS = 12
+// The low-pass half and the edge's reach that make eleven.
+const LOW_HALF = 8
+const EDGE = 3
+
+struct Television {
+    // Brightness and colour in one signal, the colour on a carrier among the
+    // fine detail: fine stripes turn to colour and edges of colour crawl with
+    // dots. False: carried apart, as inside a studio.
+    composite: bool
+    // What passes along a line, MHz, 3 dB down there: the brightness, and the
+    // two colour signals.
+    bandwidth: float
+    colour_bandwidth: float
+    second_colour_bandwidth: float
+    // How much colour the set shows, 0 none.
+    colour: float
+
+    // The camera. Its gain; the level its knee begins at, and how much of
+    // what is past it is kept; past 1 it clips. How much it sharpens what is
+    // about 3 MHz fine along a line, and from line to line. How much of a
+    // light over white runs down the column of the sensor it is in: the share
+    // a light as high as the picture would leave everywhere. Its noise in the
+    // dark, a share of white; less in the bright, as its curve has it.
+    gain: float
+    knee: float
+    knee_slope: float
+    sharpness: float
+    line_sharpness: float
+    smear: float
+    noise: float
+
+    // The radio link, 0 whole to 1 gone: noise, sparks, torn lines, then the
+    // colour and whole fields. It comes and goes about the number given, a
+    // few times a second.
+    link: float
+    // A field that is lost is the last one again, as a station's frame store
+    // shows it. False: the noise a set shows.
+    held: bool
+
+    // The picture's width over its height, in the middle of the frame; and
+    // whether the frame is left beside it, for a game to draw on, or black.
+    aspect: float
+    sides: bool
+    // The tube: how bright the lines of the last field still are when the
+    // next is drawn, 1 as bright; how wide a line's spot is, in lines.
+    persistence: float
+    spot: float
+    // The program's pictures over the frame (engine.texture_show) go through
+    // the signal. The hud's do up to hud.through_signal.
+    pictures: bool
+
+    system: int
+    rate: float                  // fields a second
+    samples: int                 // a line's, four a cycle of the carrier
+    lines: int                   // the rows a frame shows
+
+    // The clock: seconds, the fields begun, and those not drawn yet.
+    seconds: float
+    begun: int
+    due: int
+    drawn: int                   // fields drawn since it was made
+    // What the filters were worked out from, and their weights.
+    made: ptr                    // float[4]
+    low: ptr                     // float[WEIGHTS * 3]: the signal's, x y z a weight
+    set: ptr                     // float[WEIGHTS * 2]: the set's, brightness and colour
+}
+
+// One field, as its passes need it.
+struct TvField {
+    number: int
+    second: bool                 // of the raster's second set of rows
+    phase: float                 // the carrier's cycles at the first sample of its first line
+    step: float                  // and from one of its lines to the next
+    sign: float                  // the second colour signal's on the first line
+    turns: bool                  // which turns over from line to line
+    noise: float                 // the link's
+    sparks: float                // the share of the line they take
+    torn: float                  // the share of the bands of lines torn
+    reach: float                 // how far, in samples
+    colour: float                // 0 where the set lost the colour, else 1
+    lost: bool                   // no signal at all
+}
+
+new(system: int) -> *Television {
+    t = calloc(1, sizeof(Television)) as *Television
+    t.composite = true
+    t.colour = 1.0
+    t.gain = 1.0
+    t.knee = 0.85
+    t.knee_slope = 0.35
+    t.sharpness = 0.4
+    t.line_sharpness = 0.25
+    t.smear = 0.0004
+    t.noise = 0.012
+    t.held = false
+    t.aspect = 4.0 / 3.0
+    t.persistence = 0.7
+    t.spot = 0.42
+    t.system = system
+    t.colour_bandwidth = 1.3
+    t.second_colour_bandwidth = 1.3
+    if system == LINES_525 {
+        t.bandwidth = 4.2
+        // 1.9 dB down at 0.4 MHz, and 4.3 at 0.6 where the standard has 6:
+        // eleven samples to a side are too few for a steeper bell.
+        t.colour_bandwidth = 0.5
+        // The rate is 4.5 MHz / 286 / 262.5.
+        t.rate = 59.94005994
+        t.samples = 754
+        t.lines = 484
+    } else {
+        t.system = LINES_625
+        t.bandwidth = 5.0
+        t.rate = 50.0
+        t.samples = 922
+        t.lines = 576
+    }
+    // The first frame has both fields.
+    t.begun = 2
+    t.due = 2
+    t.made = calloc(4, 8)
+    t.low = calloc(WEIGHTS * 3, 8)
+    t.set = calloc(WEIGHTS * 2, 8)
+    return t
+}
+
+// Its images must have been given back (engine.set_television(e, null)).
+free(t: *Television) {
+    if t == null { return }
+    c_free(t.made)
+    c_free(t.low)
+    c_free(t.set)
+    c_free(t as ptr)
+}
+
+// Samples a second along a line, MHz: four a cycle of the colour carrier.
+sample_rate(t: *Television) -> float {
+    if t.system == LINES_525 { return 4.0 * 3.579545 }
+    return 4.0 * 4.43361875
+}
+
+// The clock `dt` seconds on. A frame that comes slower than the fields do
+// has several due, all of the moment it is drawn at: no field is of a time
+// the game never drew.
+advance(t: *Television, dt: float) {
+    if t == null || dt <= 0.0 { return }
+    t.seconds = t.seconds + dt
+    whole = 2 + (floor(t.seconds * t.rate) as int)
+    if whole > t.begun {
+        t.due = t.due + whole - t.begun
+        t.begun = whole
+    }
+    if t.due > 2 { t.due = 2 }
+}
+
+// The fields to be drawn this frame, two at the most, and that they were.
+fields_due(t: *Television) -> int { return t.due }
+fields_drawn(t: *Television) {
+    t.drawn = t.drawn + t.due
+    t.due = 0
+}
+
+fn fraction(x: float) -> float { return x - floor(x) }
+
+// An even draw of 0 to 1 from two whole numbers, the same every run.
+fn draw_of(n: int, what: int) -> float {
+    a = fraction((n as float) * 0.7548776662 + (what as float) * 0.5698402910)
+    b = fraction(a * 43.1337 + (n % 1021) as float * 0.137 + (what as float) * 0.311)
+    return fraction((a + 1.37) * (b + 2.71) * 95.4307)
+}
+
+fn ramp(from: float, to: float, x: float) -> float {
+    s = (x - from) / (to - from)
+    if s < 0.0 { return 0.0 }
+    if s > 1.0 { return 1.0 }
+    return s * s * (3.0 - 2.0 * s)
+}
+
+// How bad the link is in a field: about `link`, better and worse over a tenth
+// of a second or two, and just 0 at 0 and 1 at 1.
+fn fading(t: *Television, number: int) -> float {
+    at = (number as float) / 7.0
+    k = floor(at) as int
+    s = ramp(0.0, 1.0, at - floor(at))
+    wander = draw_of(k, 11) * (1.0 - s) + draw_of(k + 1, 11) * s - 0.5
+    link = t.link
+    if link <= 0.0 { return 0.0 }
+    if link >= 1.0 { return 1.0 }
+    bad = link + wander * 3.0 * link * (1.0 - link)
+    if bad < 0.0 { return 0.0 }
+    if bad > 1.0 { return 1.0 }
+    return bad
+}
+
+// Field `number` of the signal: the one of the raster's first rows where it
+// is even.
+field_of(t: *Television, number: int) -> TvField {
+    frame = number / 2
+    second = number % 2 == 1
+    phase = 0.0
+    step = 0.0
+    sign = 1.0
+    turns = false
+    if t.system == LINES_525 {
+        // 455/2 cycles a line, so half a cycle a line and a frame; the second
+        // field begins 263 lines on.
+        lines = frame % 2
+        if second { lines = lines + 263 }
+        phase = fraction((lines as float) * 0.5) + 33.0 / 360.0
+        step = 0.5
+    } else {
+        // 1135/4 + 1/625 a line: three quarters and a little. A frame is 625
+        // of them, 177344.75 cycles; the second field begins 313 lines on.
+        lines = 0
+        if second { lines = 313 }
+        phase = fraction((lines as float) * (0.75 + 0.0016) + ((frame % 4) as float) * 0.75)
+        step = 0.7516
+        if (frame * 625 + lines) % 2 != 0 { sign = 0.0 - 1.0 }
+        turns = true
+    }
+    bad = fading(t, number)
+    lost = draw_of(number, 3) < ramp(0.55, 1.0, bad)
+    colour = 1.0
+    if lost || draw_of(number / 5, 5) < ramp(0.5, 0.9, bad) { colour = 0.0 }
+    return TvField {
+        number: number,
+        second: second,
+        phase: phase,
+        step: step,
+        sign: sign,
+        turns: turns,
+        noise: 0.12 * bad * bad,
+        sparks: 0.25 * bad * bad * bad,
+        torn: 0.7 * ramp(0.15, 1.0, bad),
+        reach: 90.0 * bad,
+        colour: colour,
+        lost: lost
+    }
+}
+
+// The picture's part of a frame `w` by `h`, in uv: x, y, width and height.
+picture_rect(t: *Television, w: int, h: int) -> (float, float, float, float) {
+    if w < 1 || h < 1 || t.aspect <= 0.0 { return 0.0, 0.0, 1.0, 1.0 }
+    frame = (w as float) / (h as float)
+    if frame > t.aspect {
+        wide = t.aspect / frame
+        return (1.0 - wide) * 0.5, 0.0, wide, 1.0
+    }
+    tall = frame / t.aspect
+    return 0.0, (1.0 - tall) * 0.5, 1.0, tall
+}
+
+// The two colour signals from blue less brightness (the first and third) and
+// red less brightness, and back: U and V, or Q and I (BT.470-6, 2.5).
+colour_matrix(t: *Television) -> (float, float, float, float) {
+    if t.system == LINES_525 { return 0.41, 0.48, 0.0 - 0.27, 0.74 }
+    return 0.493, 0.0, 0.0, 0.877
+}
+colour_back(t: *Television) -> (float, float, float, float) {
+    a, b, c, d = colour_matrix(t)
+    over = 1.0 / (a * d - b * c)
+    return d * over, (0.0 - b) * over, (0.0 - c) * over, a * over
+}
+
+// What `stride`'s `at`th weights of `w` leave of a wave of `mhz` along a line,
+// 1 all of it.
+response(t: *Television, w: ptr, stride: int, at: int, mhz: float) -> float {
+    return passes((w as float[])[0..WEIGHTS * stride], stride, at, mhz / sample_rate(t))
+}
+
+fn passes(w: float[], stride: int, at: int, cycles: float) -> float {
+    sum = w[at]
+    k = 1
+    while k < WEIGHTS {
+        sum = sum + 2.0 * w[k * stride + at] * cos(2.0 * PI * cycles * (k as float))
+        k = k + 1
+    }
+    return sum
+}
+
+// The even weights of a colour signal's filter: a bell, which has no edges of
+// its own beside an edge, `cycles` a sample 3 dB down.
+fn bell(w: float[], stride: int, at: int, cycles: float) {
+    spread = sqrt(log(2.0)) / (2.0 * PI * cycles)
+    sum = 0.0
+    k = 0
+    while k < WEIGHTS {
+        x = (k as float) / spread
+        w[k * stride + at] = exp(0.0 - 0.5 * x * x)
+        sum = sum + w[k * stride + at]
+        if k > 0 { sum = sum + w[k * stride + at] }
+        k = k + 1
+    }
+    k = 0
+    while k < WEIGHTS {
+        w[k * stride + at] = w[k * stride + at] / sum
+        k = k + 1
+    }
+}
+
+// The brightness's: flat, then down, a windowed sinc of `cut` cycles a sample.
+fn sinc(w: float[], stride: int, at: int, cut: float) {
+    sum = 0.0
+    k = 0
+    while k < WEIGHTS {
+        x = k as float
+        v = 0.0
+        if k <= LOW_HALF {
+            v = 2.0 * cut
+            if k > 0 { v = sin(2.0 * PI * cut * x) / (PI * x) }
+            v = v * (0.54 + 0.46 * cos(PI * x / ((LOW_HALF + 1) as float)))
+        }
+        w[k * stride + at] = v
+        sum = sum + v
+        if k > 0 { sum = sum + v }
+        k = k + 1
+    }
+    k = 0
+    while k < WEIGHTS {
+        w[k * stride + at] = w[k * stride + at] / sum
+        k = k + 1
+    }
+}
+
+fn within(x: float, low: float, high: float) -> float {
+    if x < low { return low }
+    if x > high { return high }
+    return x
+}
+
+// The filters worked out again where what they are made of was changed.
+fn work_out(t: *Television) {
+    made = (t.made as float[])[0..4]
+    if made[0] == t.bandwidth && made[1] == t.colour_bandwidth && made[2] == t.second_colour_bandwidth && made[3] == t.sharpness + 1.0 { return }
+    made[0] = t.bandwidth
+    made[1] = t.colour_bandwidth
+    made[2] = t.second_colour_bandwidth
+    made[3] = t.sharpness + 1.0
+    rate = sample_rate(t)
+    low = (t.low as float[])[0..WEIGHTS * 3]
+    // The cut that leaves the wanted frequency 3 dB down.
+    wanted = within(t.bandwidth / rate, 0.03, 0.45)
+    from = 0.01
+    to = 0.5
+    k = 0
+    while k < 40 {
+        cut = (from + to) * 0.5
+        sinc(low, 3, 0, cut)
+        if passes(low, 3, 0, wanted) < 0.7071067811865476 { from = cut } else { to = cut }
+        k = k + 1
+    }
+    // Sharpened: an edge's own second difference, EDGE samples to a side,
+    // taken off it. Twice `sharpness` more at 1 / (2 EDGE) cycles a sample.
+    plain = calloc(WEIGHTS * 2, 8)
+    p = (plain as float[])[0..WEIGHTS * 2]
+    k = 0
+    while k < WEIGHTS {
+        p[k] = low[k * 3]
+        k = k + 1
+    }
+    k = 0
+    while k < WEIGHTS {
+        a = k - EDGE
+        if a < 0 { a = 0 - a }
+        low[k * 3] = p[k] * (1.0 + t.sharpness) - (p[a] + p[k + EDGE]) * t.sharpness * 0.5
+        k = k + 1
+    }
+    c_free(plain)
+    bell(low, 3, 1, within(t.colour_bandwidth / rate, 0.02, 0.45))
+    bell(low, 3, 2, within(t.second_colour_bandwidth / rate, 0.02, 0.45))
+    // The set's: the colour's own band, and for the brightness everything
+    // but a band about the carrier, which is a quarter of a cycle a sample.
+    set = (t.set as float[])[0..WEIGHTS * 2]
+    widest = t.colour_bandwidth
+    if t.second_colour_bandwidth > widest { widest = t.second_colour_bandwidth }
+    bell(set, 2, 1, within(widest / rate, 0.02, 0.45))
+    bell(set, 2, 0, 1.0 / rate)
+    // The band's skirt reaches an even brightness, and took 2 % of it with the
+    // 525 lines' lower carrier: as much is given back, low and wide.
+    skirt = 2.0 * passes(set, 2, 0, 0.25)
+    k = 0
+    while k < WEIGHTS {
+        v = skirt * set[k * 2]
+        if k % 4 == 0 { v = v - 2.0 * set[k * 2] }
+        if k % 4 == 2 { v = v + 2.0 * set[k * 2] }
+        if k == 0 { v = v + 1.0 }
+        set[k * 2] = v
+        k = k + 1
+    }
+}
+
+// The signal's filter, and the set's, as the shader's weights: four f32 each,
+// WEIGHTS of them.
+fill_coded(t: *Television, to: ptr) {
+    work_out(t)
+    low = (t.low as float[])[0..WEIGHTS * 3]
+    out = (to as f32[])[0..WEIGHTS * 4]
+    k = 0
+    while k < WEIGHTS {
+        out[k * 4] = low[k * 3] as f32
+        out[k * 4 + 1] = low[k * 3 + 1] as f32
+        out[k * 4 + 2] = low[k * 3 + 2] as f32
+        k = k + 1
+    }
+}
+fill_decoded(t: *Television, to: ptr) {
+    work_out(t)
+    set = (t.set as float[])[0..WEIGHTS * 2]
+    out = (to as f32[])[0..WEIGHTS * 4]
+    k = 0
+    while k < WEIGHTS {
+        out[k * 4] = set[k * 2] as f32
+        out[k * 4 + 1] = set[k * 2 + 1] as f32
+        k = k + 1
+    }
+}

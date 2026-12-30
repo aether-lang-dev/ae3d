@@ -2785,6 +2785,59 @@ the least of five runs taken in turns:
 `tests/test_mirror.ae` holds where things stand in the glass, flat, bulging and
 turned, and how often and how large it is drawn.
 
+### A television signal (#2103, Vulkan)
+
+`ae3d.television` shows the frame as an analogue television signal of the 1950s
+to the 1990s carried it: for a game set in those years, a monitor in a room, a
+camera on a wall. It is not a filter over a clean frame. The frame is read into
+fields, the fields into lines, and the lines go through what a signal went
+through.
+
+```aether
+import ae3d.television
+
+tv = television.new(television.LINES_625)    // or LINES_525
+tv.link = 0.3                                // a poor radio link, 0 whole to 1 gone
+engine.set_television(e, tv)                 // a view's: engine.view_set_television
+...
+engine.set_television(e, null)
+television.free(tv)
+```
+
+What it does, in the order it is done:
+
+| Step | What | Fields of the `Television` |
+|---|---|---|
+| camera | two fields a frame, each of the moment it is due at (50 or 59.94 a second), its lines two rows of the raster high; a gain, a knee and a clip at white; a light over white leaves a smear down its column | `gain`, `knee`, `knee_slope`, `smear`, `noise` |
+| signal | brightness held to 5 MHz (4.2 for 525 lines) along a line and colour to 1.3, edges sharpened, and in a composite signal the colour on its carrier among the fine detail | `composite`, `bandwidth`, `colour_bandwidth`, `sharpness`, `line_sharpness` |
+| link | noise, sparks, torn lines, then the colour and whole fields, all from one number that comes and goes about what is asked | `link`, `held` |
+| set | the colour taken off the carrier: fine stripes turn to colour, edges of colour crawl with dots | `colour` |
+| tube | both fields' lines, the older's fading; the picture 4:3 with the sides black, or the frame's own for a game to draw on | `persistence`, `spot`, `aspect`, `sides` |
+
+The systems' numbers are those of Recommendation ITU-R BT.470-6 (tables 1 and
+2): the line and its blanking, the bandwidths, the carrier and its cycles from
+line to line, the two colour signals. A line has a sample every quarter of a
+cycle of the carrier (922 and 754 across the picture). One thing is short of the
+standard: 525 lines' narrower colour signal is 4.3 dB down at 0.6 MHz where it
+asks for 6. The rest is a look, chosen by eye: the noise, the smear, the knee,
+the sharpening and how a link fails.
+
+A frame that comes slower than the fields do draws both of that moment: at 30
+frames a second there is no half frame of motion between the two fields.
+
+**The interface.** What the hud has drawn when `hud.through_signal(o)` is called
+goes through the signal, as a station's own graphics did; what it draws after
+stays sharp over the picture, as a player's menu should. Pictures shown with
+`engine.texture_show` stay over it unless `tv.pictures` is set.
+
+A `Television` is of one picture, the window's or one view's, and runs on real
+seconds: a camera goes on while a game is paused. Off, it is no pass, no
+pipeline and no image. On, it takes 0.08 ms of an RTX 4070 Ti for the 4:3
+picture of a 1920 by 1080 screen.
+
+`tests/test_television.ae` measures it on test charts. `AE3D_TELEVISION=625
+AE3D_LINK=30 ./build/race_track` is one to look at.
+
 ### Tone mapping
 
 The default ACES fit maps each channel independently. To compare bright
@@ -3539,7 +3592,7 @@ turns it off. What it does not do: particles born and moved on the device
 all of them, the rest picked evenly; the water is not in its shade; lamps shine
 through smoke as before; and OpenGL lights smoke evenly.
 
-![Smoke behind a row of cars, lit evenly and by what gets through it](images/smoke-light.webp)
+![A plume of smoke with the sun low on the right and with the sun behind it, lit evenly on the left and by what gets through it on the right](images/smoke-light.webp)
 
 `tests/test_smoke_light.ae` stands a ball of smoke over the ground under a sun at
 45 degrees: lit evenly its two sides are 76 and 79 of 255, and by what gets
