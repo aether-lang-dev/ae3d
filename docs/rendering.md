@@ -4456,7 +4456,14 @@ What is left out:
   them, each level cut by its own material;
 - the water, whose vertex shader raises its waves and whose draw is its
   own pass: the depth of its flat mesh would be the wrong surface;
-- impostors, crowds, cluster cuts and points, which draw by their own paths.
+- impostors, crowds and points, which draw by their own paths.
+
+A mesh drawn as clusters takes part, by the frame's own cut: the same commands
+over the same indices as its lit draw (#2121). Left out, the depth the
+occlusion is worked out from held what lies behind its skin, and a part 30 mm
+under a panel of 8,192 triangles or more showed through it as a dark block.
+`tests/test_cluster_prepass` holds the picture to the one of the mesh drawn
+whole, and `benchmarks/bench_cluster_prepass` times it.
 
 A masked model is still drawn on its own, not merged with others of its
 mesh and material: each has its own mask texture, read at its own place in
