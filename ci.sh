@@ -27,7 +27,10 @@ if build tests/test_beside_solids.ae beside; then
     run beside.old beside AE3D_BS_ENDS=0 AE3D_BS_SLICES=4
     run beside.ends beside AE3D_BS_SLICES=4
     run beside.slices beside AE3D_BS_ENDS=0
-    for n in 5 6 7 8 9; do run beside.n$n beside AE3D_BS_SLICES=$n; done
+    for k in a b c; do
+        for n in 4 5 6 7 8 9 10; do run beside.n$n$k beside AE3D_BS_SLICES=$n; done
+        run beside.old$k beside AE3D_BS_ENDS=0 AE3D_BS_SLICES=4
+    done
     for s in 0 1 2; do
         run beside.new.t$s beside AE3D_BESIDE_SCENE=$s AE3D_BESIDE_TRACE=1 &
         run beside.old.t$s beside AE3D_BS_ENDS=0 AE3D_BS_SLICES=4 AE3D_BESIDE_SCENE=$s AE3D_BESIDE_TRACE=1 &
@@ -39,6 +42,12 @@ for t in test_overlap test_tool_work test_hands_ring; do
     build tests/$t.ae $t && run $t $t A=1
 done
 if build examples/docs/ik.ae docs_ik; then run docs_ik docs_ik A=1; fi
+# The same test on the code before: which of its checks fail there.
+base=6e698f84bbee662f9d7c17d9d4231c4153e0aa85
+if git fetch -q --depth 1 origin $base && git checkout -q $base -- src; then
+    if build tests/test_beside_solids.ae beside_base; then run beside.base beside_base A=1; fi
+    git checkout -q HEAD -- src
+fi
 grep -aHE "FAIL|checks passed|failure\(s\)" "$out"/*.txt | sed 's/.*parity-diag.//' | cut -c1-400 | head -300
 # The artifact is kept of a leg that fails alone.
 exit 1
