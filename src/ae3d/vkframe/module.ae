@@ -129,7 +129,7 @@ exports (frames_lost, stat_cpu_ms, fence_slow, picture_update, picture_update_pa
     shelter_begin, shelter_still_begin, shelter_copy, shelter_done, set_shelter_faces,
     clusters_reserve, clusters_lights, clusters_words, set_post, set_screen_pass, set_screen_pass_rect, set_screen_pass_stage, program_reads_depth, queue_screen_draw, clear_screen_draws,
     canvas_new, canvas_free, canvas_texture, canvas_begin, canvas_draw, post_active, set_frame_exposure, frame_exposure, composited, meter_source, quoted_screen_pass,
-    set_bloom_intensity, bloom_intensity, draw_calls, instance_multi_draw, instance_draws_saved, depth_draws, pass_ms, timed_views, pipeline_binds, set_binds, scene_binds, sample_count,
+    set_bloom_intensity, bloom_intensity, draw_calls, instance_multi_draw, instance_draws_saved, depth_draws, pass_ms, timed_views, pipeline_binds, form_binds, set_binds, scene_binds, sample_count,
     set_samples, set_scene_depth, over_wanted, scene_depth_ready, resolve_scene_depth, velocity_texture, set_render_scale,
     set_refit_target, refit_budget, refit_ms, refit_begin, refit_end, refit_limit,
     stage_name, mark_grass_placed, mark_grass_drawn, STAGES,
@@ -344,6 +344,7 @@ struct Recorder {
     commands: ptr
     // What is bound in that buffer.
     bound_pipeline: ptr
+    bound_held: int                // and by which of its forms (bind_form)
     bound_cull: int
     cull_dynamic: bool
     bound_shade: int
@@ -3069,6 +3070,8 @@ frame_begin(r: float, g: float, b: float, a: float) -> bool {
     // updates used the last time it came round is free.
     vktexture.collect_slot(g_frame)
     g_frame_serial = g_frame_serial + 1
+    if g_held_at == null { held_find() }
+    vkpipes.forms_step()
     vkhost.frame_begun(g_frame_serial, g_done)
     collect_stamps()
     if g_fragments != null { collect_fragments() }
@@ -3297,13 +3300,27 @@ fn frame_sets_now() -> bool {
 
 // A pipeline bound, by the one the frame's code knows: with a denoiser's
 // guides, its twin for the pass that has them (vkpipes.twin_of).
-bind_pipeline(pipeline: @keep ptr) {
+bind_pipeline(pipeline: @keep ptr) { bind_form(pipeline, 0) }
+
+// The same, drawn by the form of it that holds the switches `held` off
+// (vkpipes.form_of).
+fn bind_form(pipeline: @keep ptr, held: int) {
     line = rec()
-    if pipeline != line.bound_pipeline {
+    if pipeline != line.bound_pipeline || held != line.bound_held {
         drawn = pipeline
         if guided_now() { drawn = vkpipes.twin_of(pipeline) }
+        if held != 0 {
+            form = vkpipes.form_of(pipeline, drawn, held, guided_now())
+            if form != drawn {
+                binds = (g_form_binds as int[])[0..vklanes.LANES * vkpipes.FORMS]
+                at = vklanes.lane() * vkpipes.FORMS + held
+                binds[at] = binds[at] + 1
+            }
+            drawn = form
+        }
         vkorder.bind(commands_now(), drawn)
         line.bound_pipeline = pipeline
+        line.bound_held = held
     }
     if pipeline != line.counted_pipeline {
         if line.first_pipeline == null { line.first_pipeline = pipeline }
@@ -3311,6 +3328,93 @@ bind_pipeline(pipeline: @keep ptr) {
         line.pipeline_binds = line.pipeline_binds + 1
     }
 }
+
+// The groups of its switches (ae3d.shaders.lit's HELD_*) that the draw whose
+// block is the program's now has off, a bit each. Asked for every draw, so it
+// is a sum of words: a group is off where all of its switches' are nothing,
+// but for the switches that are off up to a value (held_off).
+var g_form_binds: ptr = null     // int[vklanes.LANES * vkpipes.FORMS]: what each lane bound
+var g_held_at: ptr = null        // int[lit.held_count()]: the words' places in the block, a group after the other
+var g_held_to: ptr = null        // int[lit.HELD_KINDS]: where each group ends there
+var g_held_up: ptr = null        // int[lit.held_count() * 3]: a place, the most that is off, and the group's bit
+var g_held_ups = 0
+
+// How often a form was bound for draws with the groups `held` off, since the
+// program began: once more for a pass's piece that begins with it.
+form_binds(held: int) -> int {
+    if held < 0 || held >= vkpipes.FORMS || g_form_binds == null { return 0 }
+    n = 0
+    for which in 0..vklanes.LANES { n = n + (g_form_binds as int[])[0..vklanes.LANES * vkpipes.FORMS][which * vkpipes.FORMS + held] }
+    return n
+}
+
+fn held_find() {
+    n = lit.held_count()
+    g_form_binds = calloc(vklanes.LANES * vkpipes.FORMS, 4)
+    g_held_at = calloc(n, 4)
+    g_held_to = calloc(lit.HELD_KINDS, 4)
+    g_held_up = calloc(n * 3, 4)
+    at = (g_held_at as int[])[0..n]
+    ups = (g_held_up as int[])[0..n * 3]
+    m = 0
+    for g in 0..lit.HELD_KINDS {
+        for k in 0..n {
+            if lit.held_group(k) != g { continue }
+            word = vkscene.offset_of(lit.held_uniform(k)) / 4 + lit.held_lane(k)
+            if lit.held_off(k) == 0 {
+                at[m] = word
+                m = m + 1
+            } else {
+                ups[g_held_ups * 3] = word
+                ups[g_held_ups * 3 + 1] = lit.held_off(k)
+                ups[g_held_ups * 3 + 2] = 1 << g
+                g_held_ups = g_held_ups + 1
+            }
+        }
+        (g_held_to as int[])[0..lit.HELD_KINDS][g] = m
+    }
+}
+
+fn held_now() -> int {
+    at = (g_held_at as int[])[0..lit.HELD_COUNT]
+    to = (g_held_to as int[])[0..lit.HELD_KINDS]
+    words = (vkdesc.block(vkdesc.program()) as int[])[0..vkscene.SCENE_SIZE / 4]
+    on = 0
+    k = 0
+    for g in 0..lit.HELD_KINDS {
+        any = 0
+        end = to[g]
+        while k < end {
+            any = any | words[at[k]]
+            k = k + 1
+        }
+        if any != 0 { on = on | (1 << g) }
+    }
+    ups = (g_held_up as int[])[0..lit.HELD_COUNT * 3]
+    for u in 0..g_held_ups {
+        if words[ups[u * 3]] > ups[u * 3 + 1] { on = on | ups[u * 3 + 2] }
+    }
+    if (on & (1 << lit.HELD_MIRROR)) != 0 && no_mirror(on) { on = on & ~(1 << lit.HELD_MIRROR) }
+    return vkpipes.HELD_ALL & ~on
+}
+
+// Whether no pixel of the draw is smooth enough to reflect by ray, though the
+// scene does: its material's own roughness is past the limit, and nothing
+// makes a pixel of it smoother -- a map, layers, a coat, a mask, water, drops, a
+// decal or a program's surface hook. `on` is the groups that are on.
+fn no_mirror(on: int) -> bool {
+    if (on & ((1 << lit.HELD_GROUND) | (1 << lit.HELD_COAT) | (1 << lit.HELD_DAMAGE))) != 0 || rec().hook_pipes != null { return false }
+    block = vkdesc.block(vkdesc.program())
+    if word_at(block, vkscene.OFF_HASROUGHMETALMAP) != 0 || word_at(block, vkscene.OFF_DECALCOUNT) != 0 { return false }
+    if float_at(block, vkscene.OFF_WETNESS) > 0.0 || float_at(block, vkscene.OFF_MATERIALSHEET) > 0.0 { return false }
+    limit = float_at(block, vkscene.OFF_MATERIALREFLECTIONLIMIT)
+    if limit <= 0.0 { limit = float_at(block, vkscene.OFF_REFLECTIONROUGHLIMIT) }
+    // A hair past it: the shader's own is the root of its square.
+    return float_at(block, vkscene.OFF_ROUGHNESS) > limit * 1.0001
+}
+
+fn word_at(block: ptr, offset: int) -> int { return (block as int[])[0..vkscene.SCENE_SIZE / 4][offset / 4] }
+fn float_at(block: ptr, offset: int) -> float { return (block as f32[])[0..vkscene.SCENE_SIZE / 4][offset / 4] as float }
 
 // Direct, indirect and cluster-cut draws share the same scene pipelines.
 // Classify the original pipeline even when a hook supplies the bound one.
@@ -3324,7 +3428,9 @@ bind_scene_pipeline(pipeline: @keep ptr, drawn: @keep ptr) {
         line.shade_dynamic = vkpipes.uses_shade_size(pipeline)
         line.bound_shade = 0
     }
-    bind_pipeline(drawn)
+    held = 0
+    if !g_in_shadow_pass && !g_prepass_on && !g_pick_on && vkpipes.forms_wanted() { held = held_now() }
+    bind_form(drawn, held)
     if line.shade_dynamic && line.bound_shade != line.shade_size {
         vkdevice.shade_blocks(commands_now(), line.shade_size)
         line.bound_shade = line.shade_size
