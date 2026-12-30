@@ -3296,8 +3296,8 @@ or by ray.
 | The same with no shadow (`model_set_casts_shadow`) | by the faces it turns to the sky, so a dome round the scene is no roof |
 | Water (`core.DRAW_WATER`: `ae3d.water`, `ae3d.shallow`), seen through or not | yes, at its surface: a sea's with the waves of this frame, a shallow's as its heights were last sent |
 | A tree in the wind (`SWAY_TREE`) | all but a share of it, `core.set_crown_share` |
-| A figure with a skeleton | by a box about each joint, the 32 nearest the eye within 40 m |
-| Grass in the wind, a crowd (`gltf_crowd`, a pose bank), points | no |
+| A figure, with a skeleton or of a crowd (a pose bank, `core.model_crowded`) | by a box about each joint, the 32 nearest the eye within 40 m |
+| Grass in the wind, points, a crowd's pictures (`model_set_impostor`) or one on fixed routes (`crowd.device_crowd_routes`) | no |
 | Anything else seen through (`BLEND_ALPHA`) | no; `SHELTERS_YES` |
 | Anything a program says `SHELTERS_NO` of | no |
 
@@ -3314,6 +3314,15 @@ scene with none has none. What drips from the leaves later is not drawn.
 map at any size of it. They are drawn over what stands still in every frame, one
 instanced draw a tile, and nothing is skinned for them. `SHELTERS_YES` has the
 mesh itself instead, as it is posed.
+
+A crowd's copies are figures too (#2214), and share the 32. Each has its boxes
+where the bank has its joints at its own phase, the two frames beside it mixed as
+the vertex shader mixes them. Nothing is read back: the copies are the program's
+own instances, or the columns it gives a crowd sorted on the device
+(`crowd.device_crowd_update`), read once a camera a frame. A body and what it
+wears over the same copies are one figure. A crowd on fixed routes is worked out
+on the device alone, and rain still falls through it. `SHELTERS_YES` changes
+nothing for a crowd.
 
 **A sea** is drawn into the map by its own vertex shader, so a drop ends on the
 wave that is there: a draw and a copy of the tile in every frame it is over.
