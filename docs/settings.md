@@ -113,8 +113,11 @@ binds every key setting named `input.<action>` to that action of `ae3d.input`,
 in place of the key it bound before (`input.unbind_key`): a rebinding saved in
 the options menu is the game's controls at the next start, and immediately if
 called from a watcher. An action's other bindings -- a pad button, a second key
--- are kept. `key_name` and `key_from_name` turn codes into the names the file
-writes and back.
+-- are kept; `input.unbind_button`, `unbind_mouse` and `unbind_pad_axis` take one
+of those off as `unbind_key` does a key. `key_name` and `key_from_name` turn codes
+into the names the file writes and back. Those are a US keyboard's;
+`settings.key_label(code)` is what to show the player: the letter that key types
+on the layout they have.
 
 ## What it is not
 
