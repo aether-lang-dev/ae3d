@@ -28,10 +28,13 @@
 //
 // Past MOST particles within its reach, some stand for the rest. Which they
 // are goes by their places in their streams, where one that lives stays (an
-// emitter puts its last into the place of one that dies), and each few more
-// or fewer in the air change a few of them. Every particle picked is laid in
-// three grids; those not picked are not looked at, and a stream out of reach
-// is asked for its bounds alone.
+// emitter puts its last into the place of one that dies), and each few more or
+// fewer in the air change a few of them. A source far off is laid by fewer
+// than it has, with the same mass in them, once its particles are small beside
+// what a cell of the grids can show there (enough): that leaves more of MOST
+// to the near ones (#2162). Every particle picked is laid in three grids;
+// those not picked are not looked at, and a stream out of reach is asked for
+// its bounds alone.
 import std.heap
 import std.list
 import std.string
@@ -85,7 +88,20 @@ const ROOM = 5120
 const ROW = 5
 const PUFF_FLOATS = 5               // ROW
 const PROBES = 128
+// A source is laid by its own particles while they are at least as wide as what
+// they are spread over. Farther off by as many as still lie OVERLAP times as
+// deep over one another as they do themselves, but never by fewer than LEAST: a
+// grid lays no ball narrower than a cell and a half to each side (vksmoke's
+// COMPUTE_SMOKE_LAY; a cell of these here). AWAY metres off a cell is a metre at
+// the least in either's grids, twice as far two.
+const AWAY = 48.0
+const OVERLAP = 4.0
+const LEAST = 64.0
 const GOLDEN = 0.6180339887498949
+// The most a particle hides, and the parts of -ln(1 - x) from 0 to there that
+// are read between: 0.0003 off at the end, where it is 3.9, and less before.
+const FULL = 0.98
+const PARTS = 1024
 
 struct AirGrid {
     cells: ptr                     // f32[SHEET * 2]: the sheet all read, then the upper one
@@ -101,6 +117,7 @@ struct AirGrid {
     top: float
     colour: Vec3                   // of what is in it, in the mean
     covers: ptr                    // what its particles' pictures hide: list of *Cover, null before the first
+    logs: ptr                      // float[PARTS + 2]: -ln(1 - x) at each PARTSth of FULL
 }
 
 grid_new() -> *AirGrid {
@@ -118,6 +135,9 @@ grid_new() -> *AirGrid {
     g.top = 0.0
     g.colour = core.vec3(1.0, 1.0, 1.0)
     g.covers = null
+    g.logs = calloc(PARTS + 2, 8)
+    logs = (g.logs as float[])[0..PARTS + 2]
+    for k in 0..PARTS + 2 { logs[k] = 0.0 - log(1.0 - FULL * (k as float) / (PARTS as float)) }
     return g
 }
 
@@ -126,6 +146,7 @@ grid_free(g: *AirGrid) {
     free(g.cells)
     free(g.spans)
     free(g.puffs)
+    free(g.logs)
     if g.covers != null {
         i = 0
         while i < list.size(g.covers) {
@@ -230,19 +251,6 @@ fn looked_through(path: string, columns: int, rows: int) -> ptr {
     return shares
 }
 
-// How much of a particle's disc its picture hides in the mean at `life` of the
-// way through its flipbook, between two frames as it is drawn.
-fn covers(c: *Cover, life: float) -> float {
-    if c == null { return PLAIN }
-    frames = c.columns * c.rows
-    shares = (c.shares as float[])[0..frames]
-    at = core.clampf(life, 0.0, 1.0) * ((frames - 1) as float)
-    k = core.floor_of(at) as int
-    next = if k + 1 < frames { k + 1 } else { k }
-    share = shares[k] + (shares[next] - shares[k]) * (at - (k as float))
-    return core.clampf(share / DISC, 0.0, 0.98)
-}
-
 // Whether a model is a cloud of particles the grid takes.
 fn hazy(m: *Model) -> bool {
     if m == null || !m.is_instanced || m.instances == null || m.material == null || !core.model_solid_now(m) { return false }
@@ -275,6 +283,31 @@ fn about(m: *Model, x: float, z: float) -> float {
     return (shown as float) * (within as float) / (asked as float)
 }
 
+// The share of a cloud's particles that is enough to lay it by, from `eye`.
+fn enough(m: *Model, eye: Vec3) -> float {
+    far = apart(m.bounding_center.x, m.bounding_center.z, eye.x, eye.z) - m.bounding_radius
+    shown = core.model_instances_shown(m)
+    if far <= 0.0 || (shown as float) <= LEAST { return 1.0 }
+    // Their mean size, from 16 to 32 of them that stay the same as others come
+    // and go.
+    stride = 1
+    while stride * 32 < shown { stride = stride * 2 }
+    points = (geometry.inst_point_data(m.instances) as f32[])[0..shown * geometry.POINT_FLOATS]
+    sum = 0.0
+    asked = 0
+    k = 0
+    while k < shown {
+        sum = sum + (points[k * geometry.POINT_FLOATS + 3] as float)
+        asked = asked + 1
+        k = k + stride
+    }
+    radius = 0.5 * m.world_scale.y * sum / (asked as float)
+    over = radius / (1.5 * far / AWAY)
+    share = OVERLAP * over * over
+    if share < LEAST / (shown as float) { share = LEAST / (shown as float) }
+    return if share < 1.0 { share } else { 1.0 }
+}
+
 fn place(m: *Model, points: f32[], k: int, travels: bool) -> Vec3 {
     if travels { return core.model_drift_point(m, k) }
     row = points[k * geometry.POINT_FLOATS..k * geometry.POINT_FLOATS + 3]
@@ -300,28 +333,27 @@ gather(g: *AirGrid, models: ptr, eye: Vec3) -> bool {
     x = WIDEST * core.floor_of(eye.x / WIDEST + 0.5)
     z = WIDEST * core.floor_of(eye.z / WIDEST + 0.5)
     all = 0.0
+    shares_of = calloc(list.size(models) + 1, 8)
+    laid_by = (shares_of as float[])[0..list.size(models) + 1]
     i = 0
     while i < list.size(models) {
         m = list.get_raw(models, i) as *Model
-        if hazy(m) { all = all + about(m, x, z) }
+        if hazy(m) {
+            within = about(m, x, z)
+            if within > 0.0 {
+                laid_by[i] = enough(m, eye)
+                all = all + within * laid_by[i]
+            }
+        }
         i = i + 1
     }
-    if all <= 0.0 { return false }
-    // The share of them picked: every `whole`th, and of those half way
-    // between two the share `between`. As their number moves, `between` moves
-    // from 1 to 0 and `whole` doubles where it is 0, so a pick is never made
-    // again from the start.
-    whole = 1
-    while all > (MOST as float) * (whole as float) { whole = whole * 2 }
-    step = 1
-    stands_for = 1.0
-    between = 1.0
-    if whole > 1 {
-        step = whole / 2
-        stands_for = all / (MOST as float)
-        between = (whole as float) / stands_for - 1.0
+    if all <= 0.0 {
+        free(shares_of)
+        return false
     }
+    fits = if all > (MOST as float) { (MOST as float) / all } else { 1.0 }
     puffs = (g.puffs as float[])[0..ROOM * ROW]
+    logs = (g.logs as float[])[0..PARTS + 2]
     red = 0.0
     green = 0.0
     blue = 0.0
@@ -330,53 +362,96 @@ gather(g: *AirGrid, models: ptr, eye: Vec3) -> bool {
     i = 0
     while i < list.size(models) {
         m = list.get_raw(models, i) as *Model
+        share = laid_by[i] * fits
         i = i + 1
-        if !hazy(m) { continue }
+        // Not one of them, or out of reach.
+        if share <= 0.0 { continue }
         shown = core.model_instances_shown(m)
-        if shown <= 0 || apart(m.bounding_center.x, m.bounding_center.z, x, z) - m.bounding_radius > REACH { continue }
-        points = (geometry.inst_point_data(m.instances) as f32[])[0..shown * geometry.POINT_FLOATS]
-        travels = core.model_drifts(m)
-        // A disc `size` across whose picture hides `c` of it in the mean, at
-        // opacity `a`: the light it stops, by Beer and Lambert's law, is
-        // -ln(1 - a c) of what falls on its pi / 4 size2.
-        across = m.world_scale.x * m.world_scale.y * DISC * stands_for
-        cover = cover_of(g, m)
-        if across < 0.0 { across = 0.0 - across }
+        // The share of its particles picked: every `whole`th, and of those half
+        // way between two the share `between`. As the share moves, `between`
+        // moves from 1 to 0 and `whole` doubles where it is 0, so a pick is
+        // never made again from the start.
+        stands_for = 1.0 / share
+        whole = 1
+        while stands_for > (whole as float) { whole = whole * 2 }
+        step = 1
+        between = 1.0
+        if whole > 1 {
+            step = whole / 2
+            between = (whole as float) * share - 1.0
+        }
         // From a place of its own in each stream: many small ones, each of
         // them fewer than `step`, are then not all picked or all left out.
         own = m.id % step
         if own < 0 { own = own + step }
+        if own >= shown { continue }
+        travels = core.model_drifts(m)
+        points = (geometry.inst_point_data(m.instances) as f32[])[0..shown * geometry.POINT_FLOATS]
+        // A disc `size` across whose picture hides `c` of it in the mean, at
+        // opacity `a`: the light it stops, by Beer and Lambert's law, is
+        // -ln(1 - a c) of what falls on its pi / 4 size2.
+        across = m.world_scale.x * m.world_scale.y * DISC * stands_for
+        if across < 0.0 { across = 0.0 - across }
+        tallness = m.world_scale.y * m.world_scale.y / 16.0
+        most = m.material.alpha
+        cover = cover_of(g, m)
+        frames = if cover == null { 1 } else { cover.columns * cover.rows }
+        shares = (if cover == null { null } else { cover.shares } as float[])[0..if cover == null { 0 } else { frames }]
+        last = (frames - 1) as float
+        tint_red = 0.0
+        tint_green = 0.0
+        tint_blue = 0.0
         k = own
+        nth = 0
         while k < shown && g.laid < ROOM {
             here = k
+            turn = (nth as float) * GOLDEN
             k = k + step
-            if whole > 1 && (here - m.id) % whole != 0 {
-                turn = ((here / step) as float) * GOLDEN
-                if turn - core.floor_of(turn) >= between { continue }
-            }
+            nth = nth + 1
+            // `whole` and `step` are powers of two; none of the golden ratio's
+            // multiples is under 0.
+            if whole > 1 && ((here - m.id) & (whole - 1)) != 0 && turn - ((turn as int) as float) >= between { continue }
             row = points[here * geometry.POINT_FLOATS..here * geometry.POINT_FLOATS + geometry.POINT_FLOATS]
-            opacity = core.clampf((row[8] as float) * m.material.alpha, 0.0, 1.0)
+            opacity = (row[8] as float) * most
             if opacity <= 0.0 { continue }
-            at = place(m, points, here, travels)
+            if opacity > 1.0 { opacity = 1.0 }
+            at = if travels { core.model_drift_point(m, here) } else { core.vec3(row[0] as float, row[1] as float, row[2] as float) }
             if apart(at.x, at.z, x, z) > REACH { continue }
+            // How much of its disc its picture hides in the mean at `life` of the
+            // way through its flipbook, between two frames as it is drawn.
+            hides = PLAIN
+            if cover != null {
+                life = core.clampf(row[9] as float, 0.0, 1.0) * last
+                frame = life as int
+                hides = shares[frame]
+                if frame + 1 < frames { hides = hides + (shares[frame + 1] - hides) * (life - (frame as float)) }
+                hides = core.clampf(hides / DISC, 0.0, FULL)
+            }
+            // -ln(1 - a c), from the table.
+            part = opacity * hides * ((PARTS as float) / FULL)
+            entry = part as int
+            log_low = logs[entry]
             size = row[3] as float
-            stops = 0.0 - log(1.0 - opacity * covers(cover, row[9] as float)) * across * size * size
+            stops = (log_low + (logs[entry + 1] - log_low) * (part - (entry as float))) * across * size * size
             if g.laid == 0 || at.y < lowest { lowest = at.y }
-            tall = size * m.world_scale.y
             one = puffs[g.laid * ROW..g.laid * ROW + ROW]
             one[0] = at.x
             one[1] = at.y
             one[2] = at.z
             one[3] = stops
             // A disc's own spread about its middle: a quarter of its radius squared.
-            one[4] = tall * tall / 16.0
+            one[4] = size * size * tallness
             g.laid = g.laid + 1
-            red = red + stops * m.material.diffuse.x * (row[4] as float)
-            green = green + stops * m.material.diffuse.y * (row[5] as float)
-            blue = blue + stops * m.material.diffuse.z * (row[6] as float)
+            tint_red = tint_red + stops * (row[4] as float)
+            tint_green = tint_green + stops * (row[5] as float)
+            tint_blue = tint_blue + stops * (row[6] as float)
             stopped = stopped + stops
         }
+        red = red + tint_red * m.material.diffuse.x
+        green = green + tint_green * m.material.diffuse.y
+        blue = blue + tint_blue * m.material.diffuse.z
     }
+    free(shares_of)
     if g.laid == 0 || stopped <= 0.0 {
         g.laid = 0
         return false
