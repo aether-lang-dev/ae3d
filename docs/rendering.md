@@ -2769,24 +2769,29 @@ l = lens.on_glass_out(e, pane, core.vec3(0.0, 0.3, -1.0))   // roughly is enough
 ```
 
 A drop is drawn with the glass: a cap of water that leans the glass's normal,
-so it glints as the glass does, and bends the eye's ray as it does before a
-lens. What it shows is traced along that ray where the device traces rays
+so it glints as the glass does, and bends the eye's ray by Snell's law at the
+glass and at its own face: below its middle up to 41 degrees up, which on a
+screen looked down through at a road is the sky, and past that nothing leaves
+the water, a drop's dark rim (#2114). What it shows is traced along that ray where the device traces rays
 (`engine.set_ray_reflections`), so it is the scene the other way up; elsewhere
 it is the sky and the reflection probes. A pixel reads the drops only where it
-is less than 1.5 mm wide on the glass, fading from 0.8: a pane further off is
-drawn as dry glass, to the bit. A small drop, a few pixels across, takes four
+is less than 1.5 mm wide on the glass, fading from 0.8: a pane further off
+shows none. A small drop, a few pixels across, takes four
 rays a pixel, since its way turns by a good part of the scene from one to the
 next.
 
-What is too fine to be told apart, the wet veil and the dirt that a lens before
-the eye shows, is not shown on a sheet; that is #2114. At 60
-m/s a screen is near clear for it: what is left there is too small for a drop.
+What is too fine to be told apart is on the sheet as a lens before the eye has
+it (#2114): water veils up to a third of the picture behind it with the mean of
+the scene, and dirt (`add_dirt`, `set_dust`, `set_insects`, its colour by
+`set_dirt_colour`) hides it by its grains and glares against a low sun. Both are
+read at any distance, the grains as their mean where a pixel is wider than they
+are. They go to the device every fourth step.
 
 `benchmarks/bench_glass_drops` at 1920x1080 on an RTX 4070 Ti, medians, drops
-against dry glass: 0.12 ms for a screen of 0.9 by 0.1 m 0.6 m from the eye, 0.5
-for a pane that is all of the picture, nothing for one 6 m off. On the CPU the
-water steps in 0.12 ms a frame with 4096 drops at rest and in 0.5 to 0.6 at 60
-m/s. `tests/test_glass_drops.ae` holds the rest.
+against dry glass: 0.16 ms for a screen of 0.9 by 0.1 m 0.6 m from the eye, 0.63
+for a pane that is all of the picture, 0.03 for one 6 m off, and 0.17 for dirt all
+over the pane. On the CPU the water steps in 0.1 ms a frame with 4096 drops at
+rest and in 0.52 at 60 m/s. `tests/test_glass_drops.ae` holds the rest.
 
 ![Rain on a low screen at rest and on a window, a street behind](images/glass-drops.png)
 
@@ -3223,6 +3228,24 @@ core.model_set_soaks(lawn, true)              // grass, sand, gravel: no splash 
 what is under it as before; there are splashes only where something else is the
 first thing under the sky. While a scene has any such model the splashes have a
 second tile of the map, its texels the first's, drawn without them.
+
+A ground whose layers are several surfaces in one mesh says it of each (#2141):
+
+```aether
+core.model_set_layer_soaks(ground, 1, true)   // its grass takes the water in, its asphalt does not
+```
+
+A layer never told does as its model. Where layers meet, a drop splashes if those
+that shed the water have at least half of the weight there. The weights run
+evenly over a triangle, so that border is a straight line across each one it
+goes through: `ae3d.soaking` cuts the mesh along it once, and again when the mesh
+or its weights are written, and the second tile is drawn from the part that
+sheds. No shader is asked and no other pass draws it. The heights by which
+`model_set_layer_blend` sharpens a border in the picture are not in it: they move
+it by a stone or a tuft. A mesh posed by bones or by morph targets goes by its
+model alone. `tests/test_soaking.ae`, `tests/test_splashes.ae`.
+
+![Heavy rain on one ground of asphalt and grass: above, splashes on both; below, its grass told to take the water in, on the asphalt alone](images/layers-soak.webp)
 
 **Rings.** Water that lies on a surface (`engine.set_wetness`, what a
 material's porosity leaves of it) is ringed by the rain (#2012): the weather
@@ -4087,6 +4110,8 @@ in one mesh and one draw:
   `core.model_set_layer_scale(m, k, scale)` (`material_set_...`) change a
   layer's number while the game runs, for the next draw and with no map read
   again: a road that gets wet, smoother along the strips the water lies on.
+- `core.model_set_layer_soaks(m, k, on)` says that the rain goes into layer `k`
+  with no splash (*Splashes*), or that it does not, whatever its model does.
 - `core.mesh_set_splat(mesh, i, w0, w1, w2, w3)` gives a vertex its
   weights of the four, taken over their sum. They ride in the mesh's
   second stream as four bytes, beside the second UV set and the colour; a
@@ -4738,6 +4763,39 @@ frame's multisampled depth is resolved into a one-sample target between
 the two halves the scene pass is drawn in, the nearest of the samples a
 pixel. Both are the depth of what was drawn -- the near figure's real
 silhouette, the picture of a far one -- and neither draws anything twice.
+
+### What a surface leaves alone (Vulkan)
+
+One pixel shader draws every surface: cut and wounded ones, layers, tiles laid
+by the world, coats, damage. Most surfaces have none of it, and still paid for
+the code: registers held for it, and a discard somewhere in it, which puts a
+pixel's depth off until the whole of it has run (#2115). So a pipeline has
+forms. A draw's switches are in six groups (`ae3d.shaders.lit`, `HELD_CUTS`,
+`HELD_GROUND`, `HELD_COAT`, `HELD_DAMAGE`, and of the pixel shader that traces
+`HELD_RAYS` and `HELD_MIRROR`), and a draw that has a whole group off is drawn by
+the form of its pipeline that takes those switches as off, by a specialization
+constant a group (`gpu.holds`). A surface rougher than the reflections' limit
+has the last one off, where nothing makes a pixel of it smoother (a map, water,
+a decal, a coat, a program's surface hook). The driver drops the code behind them;
+the picture is the same but for rounding: 97 of the 2.07 million pixels of
+`examples/race_track.ae` are 1 of 255 off. Over 2560 by 1440 pixels at 4 samples on an RTX
+4070 Ti (`benchmarks/bench_lit_pixel`) a matte surface goes from 0.43 ms to 0.21
+and one with a coat from 0.44 to 0.27.
+
+In `examples/race_track.ae` at 1920 by 1080 the opaque draws go from 0.43 ms to
+0.33. The code that traces costs more than its own pixels: with it in the
+pipeline the card spends 1.3 ms more in the passes after the scene's, though no
+ray is sent, and with it left out it does not. Where the device traces no rays
+(`AE3D_NO_RAYS=1`) that time is not there with or without forms.
+
+A form is made when a draw could use it, one at a time beside the frames
+(`ae3d.vkorder`), from the 300th frame on, so a short program never pays for one.
+Until it is there the draw takes the form that holds the most of what it has
+off, or the whole pipeline. A switch turned on is seen the same frame: the
+draw's own uniforms are asked at every draw. `AE3D_FORMS=n`, or
+`vkpipes.set_forms_after(n)`, asks for them from frame n on, and -1 never; a
+software rasteriser has none unless asked. `tests/test_plain_pixels.ae` holds
+the pictures to each other, `benchmarks/bench_lit_pixel.ae` times them.
 
 ### The opaque depth prepass (Vulkan)
 

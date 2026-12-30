@@ -387,10 +387,10 @@ revolution: a four stroke V10 heard from one bank. A car plays the voice
 through a stream source (`audio.source_stream`), made as the game's time
 goes: each physics step makes its own length of the voice, its revs going
 from the last step's to this one's, so a slow frame's voice follows the revs
-through it rather than holding its first step's (#1325). It is kept queued
-50 ms ahead at the least, and 1.5 times the longest frame of late plus 20 ms
-(`audio.frame_seconds`), so the mixer never runs dry before the next frame
-feeds it. Its load crossfades an on-load and an off-load voice at equal power over 80 ms
+through it rather than holding its first step's (#1325). How much it makes is
+`audio.stream_owed`'s to say, below. `car.voice_late(c)` is how long after its
+throttle the engine is heard, and `car.voice_silence(c)` the seconds of
+silence a player heard in it, its queue run dry in a long frame. Its load crossfades an on-load and an off-load voice at equal power over 80 ms
 (`sound_load` says where it is). Reading the track from a recording is the
 game's tool; the engine knows no game.
 
@@ -689,6 +689,26 @@ Made at the step, Paddock's 24 cars' voices cost a frame 2.96 ms of its
 | On a pool of 4 | 1.40 ms | 1.29 ms |
 
 The mix's samples sum to exactly the same both ways.
+
+### How far ahead a stream is fed (#2189)
+
+What a game makes as its steps go waits in a queue until the mixer plays it, and
+that wait is how late it is heard. `audio.stream_owed(s, owed, dt, chunk)` says how
+many frames a step should make, for a car's voice, a synth's patch and any stream
+of a game's own:
+
+- what is played in the step, at the pitch the source plays at, its Doppler shift
+  with it, so a car going away does not fill its queue nor one coming empty it;
+- more while the queue is under its cushion: 50 ms, or 1.5 times the longest frame
+  of late plus 20 ms (`audio.frame_seconds`);
+- fewer while it stands over it, up to half less than is played, so the queue one
+  long frame filled is let down again in a second or two. The wave stays whole: no
+  part of it is left out.
+
+`audio.stream_late(s)` is the wait, in seconds. On frames of a 60th a car is heard
+34 ms after its throttle, and 34 ms again 5 s after a frame of 200 ms. While that
+frame lasts the queue still runs dry: 144 ms of silence, which `car.voice_silence(c)`
+counts.
 
 ### Levels
 
