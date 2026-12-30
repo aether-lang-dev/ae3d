@@ -132,6 +132,17 @@ pageshapes.detail(s, 8.0)                      // circles and letters cut finer,
 item, x, y = pageshapes.at(s, eye, look)       // the shape a ray meets, and where on the page
 ```
 
+A group of the picture given a name comes apart by that name with `BY_ID`: its
+shapes need no id. The same name finds it later, to move it or hide it:
+
+```aether
+cables = scene.scene_xf(sc, 0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+_id = scene.scene_name(sc, cables, "Cables")   // before the group's shapes are given
+scene.scene_use_xf(sc, cables)
+...
+scene.scene_xf_hide(sc, scene.scene_named(sc, "Cables"), 1)
+```
+
 `at` works on every one of those, and answers -1 where nothing is painted.
 
 Which to use: a texture for many pages, for pages that change every frame and
