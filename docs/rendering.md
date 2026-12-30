@@ -3630,6 +3630,39 @@ mirrors nothing, and it asks for no occlusion rays. Drops, flakes and motes
 that must keep their edges take the same light with
 `core.model_set_airborne(m, true)`; the weather's do.
 
+And by what of the sun gets through it (#1334, `ae3d.vksmoke`). Each particle
+turned to the eye is a ball, as thick at a pixel as its picture covers there: the
+sun has come through the rest of that ball, and through all the smoke between it
+and the sun, before what is seen of it. So a cloud has a bright side and a dark
+one, its near puffs stand in the shade of those before them, and the ground, the
+grass and whatever else is lit under it are in its shade. Light goes on through
+smoke mostly the way it came, so with the sun behind it a cloud glows at its thin
+edges; what is sent on again and again is taken as Wrenninge's octaves take it.
+
+What stands before a place is one read of a grid. Each frame the particles are
+shared out among three grids of 64 cells a side, one in another before the eye, of
+0.5, 2 and 8 m a cell, whose third axis is the way to the sun; then what each cell
+stops is summed down its column. A particle stops as much as its
+picture hides at that place in its flipbook, keeps all of it wherever it stands
+between the cells, and is spread over no less than a cell and a half, so
+the shade does not jump from cell to cell as smoke drifts. The cost goes by the
+particles, not by the picture or by how deep they lie over one another.
+
+It is there whenever there is such smoke and the key light is the sun, and costs
+nothing otherwise. `engine.set_smoke_light(e, false)`, or `AE3D_SMOKE_LIGHT=0`,
+turns it off. What it does not do: particles born and moved on the device
+(`gpu(true)`) are lit by it and are not in it; some 4,100 particles stand for
+all of them, the rest picked evenly; the water is not in its shade; lamps shine
+through smoke as before; and OpenGL lights smoke evenly.
+
+![A plume of smoke with the sun low on the right and with the sun behind it, lit evenly on the left and by what gets through it on the right](images/smoke-light.webp)
+
+`tests/test_smoke_light.ae` stands a ball of smoke over the ground under a sun at
+45 degrees: lit evenly its two sides are 76 and 79 of 255, and by what gets
+through 61 and 50; the ground in its shade goes from 108 to 62, and none beside it.
+From 42 m the shade is laid in cells four times as wide and has as many square
+metres of dark ground in it, 1.03 against 0.94.
+
 It is shaded once for each block of 2 by 2 pixels (#1959), where the device
 has shading rates (`VK_KHR_fragment_shading_rate`). The light, the cover the
 particle's picture gives and its fade where it meets a surface are one value a

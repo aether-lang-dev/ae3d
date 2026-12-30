@@ -833,6 +833,7 @@ void main() {
     }
     vec3 flip_next = vec3(0.0, 0.0, -1.0);
     vec2 tex_coord = inTexCoord;
+    vec4 splat = vec4(vec3(1.0, 0.0, 0.0), 0.0);
     if (draw.instanced != 0 && draw.points != 0) {
         vec4 point = ae3d_shaders_lit_drift_place(instanceModel[0]);
         particle_alpha = instanceExtras.x;
@@ -880,6 +881,7 @@ void main() {
             float sy = length(draw.model[1].xyz) * point.w;
             float sz = length(draw.model[2].xyz) * point.w;
             model_matrix = mat4(vec4(right * sx, 0.0), vec4(up * sy, 0.0), vec4(forward * sz, 0.0), vec4(point.xyz + up * (sy * draw.lift), 1.0));
+            splat = vec4(point.xyz + up * (sy * draw.lift), 0.5 * sy);
         }
         if (lands < 0.5 && draw.billboard != 3) {
             model_matrix = mat4(vec4(0.0), vec4(0.0), vec4(0.0), vec4(point.xyz, 1.0));
@@ -991,6 +993,6 @@ void main() {
     MaskUV = mask_uv;
     ParticleAlpha = particle_alpha;
     FlipNext = flip_next;
-    Splat = vec4(vec3(1.0, 0.0, 0.0), 0.0);
+    Splat = splat;
     HookData = handed;
 }

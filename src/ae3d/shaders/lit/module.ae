@@ -53,7 +53,7 @@ import ae3d.shaders.frame
 import ae3d.shaders.skyprobe (oct_decode)
 import ae3d.shaders.film (film_pack)
 import ae3d.shaders.pane (drop_over, drop_bend)
-import ae3d.shaders.frame (Eye, ShadowCascades, Grid, Probes, Reflections, WorldLight, WorldState, Weather, Presses, Overhead)
+import ae3d.shaders.frame (Eye, ShadowCascades, Grid, Probes, Reflections, WorldLight, WorldState, Weather, Presses, Overhead, SmokeLight)
 import ae3d.shaderlib (vec2, vec3, vec4, mat2, mat4, Texture, TextureArray, texture_layer, texture_layer_grad, texture_layer_lod, Floats, Vec4s, rgb, xy, xyz, xz, zx, dot, dot_v2, min, max,
                        abs, sign, clamp, smoothstep, mix, fract, floor, min_v3, max_v3, clamp_v3, mix_v3, mix_v4,
                        length_v2, length_v3, mul, normalize, normalize_v2, cross, distance, sqrt, sin, cos, tan, exp, pow,
@@ -669,12 +669,12 @@ fn surface_offset(f: string) -> int {
 const IMAGE_UNIFORMS[] = ["textureSampler", "normalMap", "sceneDepth", "damageMask", "shadowMap", "clusterLights",
                           "clusterWords", "lampShadowMap", "occlusionMap", "skyLight", "brdfLut", "skyIrradiance",
                           "skinRows", "emissiveMap", "fieldMap", "surfaceMap", "layerMaps", "decalMaps", "reflectionMaps",
-                          "shelterMap"]
+                          "shelterMap", "smokeLight"]
 const IMAGE_NAMES[] = ["colour_map", "normal_map", "scene_depth", "damage_mask", "shadow_map", "cluster_lights",
                        "cluster_words", "lamp_shadow_map", "occlusion_map", "sky_light", "brdf_lut", "sky_irradiance",
                        "skin_rows", "emissive_map", "field_map", "surface_map", "layer_maps", "decal_maps", "reflection_maps",
-                       "shelter_map"]
-const IMAGE_COUNT = 20
+                       "shelter_map", "smoke_light"]
+const IMAGE_COUNT = 21
 
 // The GLSL name the quoted scene shaders give what the hand-written ones
 // called `name`, which OpenGL sets it by: viewPos is eye.position,
@@ -766,6 +766,8 @@ place(s: *GpuShader) {
     // What stands over the falling things (#2003): the camera's 10, read by
     // the vertex stage alone.
     _sh = gpu.capture_binding(s, "shelter_map", 1, 10)
+    // What gets through the smoke (#1334, ae3d.vksmoke): the camera's 11.
+    _sl = gpu.capture_binding(s, "smoke_light", 1, 11)
     // Read by a fixed sampler on Metal where the stage is past its 16
     // samplers: the traced shader's, which Metal does not run (no ray query).
     _rf = gpu.fixed_sampler(s, "reflection_maps")
@@ -781,13 +783,16 @@ place(s: *GpuShader) {
 // (#1322, its count 0) -- the switches that read them are never on there --
 // so the surface map is read through the colour's texture, which its unset
 // sampler read until now, and the decals' pictures and the probes' maps
-// through the layers' array, all three arrays unbound. 14 of the 16 then,
+// through the layers' array, all three arrays unbound. The smoke's light
+// (#1334), a texture there as every buffer is and never on, is read through
+// the lamps'. 14 of the 16 then,
 // and two for a program's hooks (ae3d.lithooks). The Vulkan GLSL and
 // SPIR-V, and the tree's hash, are as they were.
 gl_share_textures(s: *GpuShader) {
     _u = gpu.gl_share_texture(s, "surface_map", "colour_map")
     _d = gpu.gl_share_texture(s, "decal_maps", "layer_maps")
     _r = gpu.gl_share_texture(s, "reflection_maps", "layer_maps")
+    _s = gpu.gl_share_texture(s, "smoke_light", "cluster_lights")
 }
 
 // ── The pixel shader's structs ─────────────────────────────────────────
@@ -810,7 +815,8 @@ struct LitVaryings {
     ParticleAlpha: float
     FlipNext: vec3
     // The ground's layer weights (#1114), the first layer's whole for a
-    // vertex with none.
+    // vertex with none; or, of a particle turned to the eye, the ball it stands
+    // for (#1334): its middle and its radius, metres.
     Splat: vec4
     // What the vertex hook hands the surface hook (HookVertex.data, the
     // instance's data of the program's own as given), HookSurface.data.
@@ -3221,6 +3227,94 @@ scattered_light(l: WorldLight, p: vec3) -> vec3 {
     return l.colour * kelvin_to_rgb(l.temperature) * (l.intensity * reaches * (0.5 / 3.14159265359))
 }
 
+// How thick the smoke of one grid is between a place and the key light, from
+// the cells' own (ae3d.vksmoke): `cell` counts them from the first one's middle.
+@quotable
+smoke_cell(light: Vec4s, level: int, cell: vec3) -> float {
+    kept = clamp_v3(cell, splat3(0.0), splat3(62.999))
+    low = floor_v3(kept)
+    part = kept - low
+    at = level * 262144 + (int_of(low.z) * 64 + int_of(low.y)) * 64 + int_of(low.x)
+    // A cell has its neighbour's across and the two next ones' toward the light.
+    pair = mix_v4(vec4s_at_i(light, at), vec4s_at_i(light, at + 64), part.y)
+    return mix(mix(pair.x, pair.y, part.x), mix(pair.z, pair.w, part.x), part.z)
+}
+
+// The optical depth of the smoke between `p` and the key light (#1334): the
+// finest of the three grids that has it, mixed into the next over its last six
+// cells, and gone at the edge of the widest. A particle, which is in the grids
+// itself, asks from where its own ball ends: `radius` is its, and where a cell
+// is wide beside it, further by what the cells spread it over.
+@quotable
+smoke_over(p: vec3, radius: float, across: vec4, up: vec4, toward: vec4, corners: vec4[3], light: Vec4s) -> float {
+    place = vec3(dot(p, xyz(across)), dot(p, xyz(up)), dot(p, xyz(toward)))
+    depth = 0.0
+    left = 1.0
+    for (level = 0; level < 3; level++) {
+        side = corners[level].w
+        cell = (place - xyz(corners[level])) / side - splat3(0.5)
+        within = min(min(min(cell.x, cell.y), cell.z), 63.0 - max(max(cell.x, cell.y), cell.z))
+        if within <= 0.0 {
+            continue
+        }
+        beyond = if (radius > 0.0) { max(1.5 - radius / side, 0.0) } else { 0.0 }
+        share = left * min(within / 6.0, 1.0)
+        depth = depth + share * smoke_cell(light, level, vec3(cell.x, cell.y, cell.z + beyond))
+        left = left - share
+        if left <= 0.0 {
+            break
+        }
+    }
+    return depth
+}
+
+// How much light goes on at an angle to the way it came, whose cosine is
+// `along`, beside evenly all round (Henyey and Greenstein), 1 over all angles.
+@quotable
+phase_of(g: float, along: float) -> float {
+    d = 1.0 + g * g - 2.0 * g * along
+    return (1.0 - g * g) / (d * sqrt(d))
+}
+
+// What reaches the eye of the key light through `depth` of smoke, beside what
+// scattered_light gives: light sent on once, mostly forward and some back, and
+// what is sent on again and again, each time more evenly and from deeper in
+// (Wrenninge's octaves). 1 over all angles where nothing stands before it.
+@quotable
+smoke_sent(depth: float, along: float) -> float {
+    once = 0.7 * phase_of(0.5, along) + 0.3 * phase_of(-0.3, along)
+    again = 0.7 * phase_of(0.25, along) + 0.3 * phase_of(-0.15, along)
+    often = 0.7 * phase_of(0.125, along) + 0.3 * phase_of(-0.075, along)
+    return (once * exp(-depth) + again * 0.5 * exp(-0.5 * depth) + often * 0.25 * exp(-0.25 * depth)) / 1.75
+}
+
+// The key light and the sky's on smoke at `at` (#1334), each beside its even
+// share: x the light's, y the sky's. A particle turned to the eye is a ball,
+// `ball` its middle and radius, as thick there as its picture covers: what is
+// seen of it lies as deep in it as its cover lets the eye go, and the light has
+// come through the rest of the ball and through all the smoke before it. What is
+// no ball (radius 0) only stands in the others' shadow.
+@quotable
+smoke_lit(ball: vec4, at: vec3, eye: vec3, sun: vec3, cover: float, across: vec4, up: vec4, toward: vec4,
+          corners: vec4[3], light: Vec4s) -> vec2 {
+    if ball.w <= 0.0 {
+        before = smoke_over(at, 0.0, across, up, toward, corners, light)
+        return vec2(exp(-before), 0.4 + 0.6 * exp(-0.5 * before))
+    }
+    view = normalize(at - eye)
+    beside = at - xyz(ball)
+    square = ball.w * ball.w
+    chord = sqrt(max(square - dot(beside, beside), 0.0))
+    thick = -log(1.0 - min(cover, 0.98))
+    // Halfway through where it is thin, near its face where it is thick.
+    seen = beside + view * (chord * (2.0 / (2.0 + thick) - 1.0))
+    ahead = dot(seen, sun)
+    leaving = sqrt(max(ahead * ahead - dot(seen, seen) + square, 0.0)) - ahead
+    own = thick * leaving / max(2.0 * chord, 0.6 * ball.w)
+    depth = own + smoke_over(xyz(ball) + seen + sun * leaving, ball.w, across, up, toward, corners, light)
+    return vec2(smoke_sent(depth, dot(view, sun)), 0.4 + 0.6 * exp(-0.5 * depth))
+}
+
 // One light's contribution. A face turned from it gets nothing of it but what
 // comes through (#2044): the surroundings light what the lights do not.
 @quotable
@@ -3747,6 +3841,10 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
           sky_irradiance: Texture, emissive_map: Texture, surface_map: Texture,
           layer_maps: TextureArray, decal_maps: TextureArray, reflections: Reflections,
           reflection_maps: TextureArray) -> *GpuShader {
+    // The smoke's light (#1334), of the camera's block and set as the rest are;
+    // none on the CPU.
+    smoke = SmokeLight { across: splat4(0.0) }
+    smoke_light = vec4s_of(null, 0)
     s = gpu.fragment("lit") quote | f: LitVaryings | {
         // A cut model's far side, not drawn (#545); a wound's core a hole (#543).
         if clipped_away(f.BindPos, cut.on, f.ClipLimb, cut.detached, cut.plane, cut.noise, cut.noise_scale) {
@@ -3786,6 +3884,7 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
             if mist_cover < 0.00196 {
                 discard()
             }
+            mist_dense = mist_cover
             mist_cover = mist_cover * soft_fade(material.soft, eye.depth_on, eye.screen_size, scene_depth, eye.inv_view_projection,
                                                 eye.position, f.FragPos)
             if eye.capture == 1 {
@@ -3811,13 +3910,20 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
             mist_sunlit = if (world.cloud_shadow.x > 0.0) {
                 ground_cloud_shadow(f.FragPos, world.cloud_sun, world.cloud_shadow, vec2(world.cloud_drift.x, world.cloud_drift.y))
             } else { cloud_shadow(f.FragPos, world.cloud_cover, world.cloud_sun, vec2(world.cloud_drift.z, world.cloud_drift.w)) }
+            // Its own shade and the other smoke's before the light (#1334).
+            mist_lit = vec2(1.0, 1.0)
+            if smoke.across.w > 0.5 && world.light_count > 0 && world.lights[0].kind == 1 {
+                mist_ball = if (draw.points != 0 && (draw.billboard == 1 || draw.billboard == 2)) { f.Splat } else { splat4(0.0) }
+                mist_lit = smoke_lit(mist_ball, f.FragPos, eye.position, normalize(world.lights[0].direction), mist_dense, smoke.across, smoke.up,
+                                     smoke.toward, smoke.low, smoke_light)
+            }
             mist_lo = splat3(0.0)
             for (mist_gi = 0; mist_gi < 16; mist_gi++) {
                 if mist_gi >= world.light_count {
                     break
                 }
                 mist_one = scattered_light(world.lights[mist_gi], f.FragPos)
-                mist_lo = mist_lo + (if (mist_gi == 0) { mist_one * (mist_open * mist_sunlit) } else { mist_one })
+                mist_lo = mist_lo + (if (mist_gi == 0) { mist_one * (mist_open * mist_sunlit * mist_lit.x) } else { mist_one })
             }
             if grid.dims.w > 0.5 {
                 mist_cell = cluster_of(f.FragPos, grid.view_projection, eye.depth_plane, grid.dims, grid.depth)
@@ -3841,7 +3947,7 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
             mist_glow = material.emissive
             if material.emissive_map > 1 { mist_glow = xyz(f.HookData) }
             if material.emissive_map == 1 || material.emissive_map == 3 { mist_glow = mist_glow * rgb(texture(emissive_map, f.fragTexCoord)) }
-            mist_colour = mist.albedo * (mist_lo + mist_sky * mist.occlusion / 3.14159265) * material.exposure + mist_glow + mist.emissive
+            mist_colour = mist.albedo * (mist_lo + mist_sky * (mist.occlusion * mist_lit.y) / 3.14159265) * material.exposure + mist_glow + mist.emissive
             if weather.fog != 0 {
                 mist_reach = length_v3(f.FragPos - eye.position)
                 if weather.fog_height.y > 0.0 {
@@ -3882,6 +3988,9 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
                                        lamp_shadow_map, shading.shadow_softness, shading.shadow_intensity)
             }
             blade_sunlit = cloud_shadow(f.FragPos, world.cloud_cover, world.cloud_sun, vec2(world.cloud_drift.z, world.cloud_drift.w))
+            if smoke.across.w > 0.5 && world.light_count > 0 && world.lights[0].kind == 1 {
+                blade_sunlit = blade_sunlit * exp(-0.7 * smoke_over(f.FragPos, 0.0, smoke.across, smoke.up, smoke.toward, smoke.low, smoke_light))
+            }
             blade_lo = splat3(0.0)
             for (blade_gi = 0; blade_gi < 16; blade_gi++) {
                 if blade_gi >= world.light_count {
@@ -4383,6 +4492,11 @@ lit_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wounds
         sunlit = if (world.cloud_shadow.x > 0.0) {
             ground_cloud_shadow(f.FragPos, world.cloud_sun, world.cloud_shadow, vec2(world.cloud_drift.x, world.cloud_drift.y))
         } else { cloud_shadow(f.FragPos, world.cloud_cover, world.cloud_sun, vec2(world.cloud_drift.z, world.cloud_drift.w)) }
+        // The smoke's shadow (#1334): seven tenths of what it stops, since much of
+        // what it sends on goes on nearly the way it came.
+        if smoke.across.w > 0.5 && world.light_count > 0 && world.lights[0].kind == 1 {
+            sunlit = sunlit * exp(-0.7 * smoke_over(f.FragPos, 0.0, smoke.across, smoke.up, smoke.toward, smoke.low, smoke_light))
+        }
         // The height's own shadow from the key light (#1264), where asked.
         if px_on && material.parallax_steps.z > 0.5 && world.light_count > 0 && world.lights[0].kind == 1 {
             shaded = shaded * parallax_shadow(surface_map, layer_maps, px_layered, px_w, material.layer_scale, px, uv_dx, uv_dy, normalize(f.Normal), normalize(world.lights[0].direction),
@@ -4569,6 +4683,10 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
           ddgi_state: Vec4s, emissive_map: Texture, surface_map: Texture,
           layer_maps: TextureArray, decal_maps: TextureArray, cuts: Vec4s, reflections: Reflections,
           reflection_maps: TextureArray) -> *GpuShader {
+    // The smoke's light (#1334), of the camera's block and set as the rest are;
+    // none on the CPU.
+    smoke = SmokeLight { across: splat4(0.0) }
+    smoke_light = vec4s_of(null, 0)
     s = gpu.fragment("lit_rq") quote | f: LitVaryings | {
         // A cut model's far side, not drawn (#545); a wound's core a hole (#543).
         if clipped_away(f.BindPos, cut.on, f.ClipLimb, cut.detached, cut.plane, cut.noise, cut.noise_scale) {
@@ -4606,6 +4724,7 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
             if quad_mean(mist_cover) < 0.00049 {
                 discard()
             }
+            mist_dense = mist_cover
             mist_cover = mist_cover * soft_fade(material.soft, eye.depth_on, eye.screen_size, scene_depth, eye.inv_view_projection,
                                                 eye.position, f.FragPos)
             if eye.capture == 1 {
@@ -4639,13 +4758,20 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
             mist_sunlit = if (world.cloud_shadow.x > 0.0) {
                 ground_cloud_shadow(f.FragPos, world.cloud_sun, world.cloud_shadow, vec2(world.cloud_drift.x, world.cloud_drift.y))
             } else { cloud_shadow(f.FragPos, world.cloud_cover, world.cloud_sun, vec2(world.cloud_drift.z, world.cloud_drift.w)) }
+            // Its own shade and the other smoke's before the light (#1334).
+            mist_lit = vec2(1.0, 1.0)
+            if smoke.across.w > 0.5 && world.light_count > 0 && world.lights[0].kind == 1 {
+                mist_ball = if (draw.points != 0 && (draw.billboard == 1 || draw.billboard == 2)) { f.Splat } else { splat4(0.0) }
+                mist_lit = smoke_lit(mist_ball, f.FragPos, eye.position, normalize(world.lights[0].direction), mist_dense, smoke.across, smoke.up,
+                                     smoke.toward, smoke.low, smoke_light)
+            }
             mist_lo = splat3(0.0)
             for (mist_gi = 0; mist_gi < 16; mist_gi++) {
                 if mist_gi >= world.light_count {
                     break
                 }
                 mist_one = scattered_light(world.lights[mist_gi], f.FragPos)
-                mist_lo = mist_lo + (if (mist_gi == 0) { mist_one * (mist_open * mist_sunlit) } else { mist_one })
+                mist_lo = mist_lo + (if (mist_gi == 0) { mist_one * (mist_open * mist_sunlit * mist_lit.x) } else { mist_one })
             }
             if grid.dims.w > 0.5 {
                 mist_lamps = splat3(0.0)
@@ -4697,7 +4823,7 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
             mist_glow = material.emissive
             if material.emissive_map > 1 { mist_glow = xyz(f.HookData) }
             if material.emissive_map == 1 || material.emissive_map == 3 { mist_glow = mist_glow * rgb(texture(emissive_map, f.fragTexCoord)) }
-            mist_colour = mist.albedo * (mist_lo + mist_sky * mist.occlusion / 3.14159265) * material.exposure + mist_glow + mist.emissive
+            mist_colour = mist.albedo * (mist_lo + mist_sky * (mist.occlusion * mist_lit.y) / 3.14159265) * material.exposure + mist_glow + mist.emissive
             if weather.fog != 0 {
                 mist_reach = length_v3(f.FragPos - eye.position)
                 if weather.fog_height.y > 0.0 {
@@ -4738,6 +4864,9 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
                                        lamp_shadow_map, shading.shadow_softness, shading.shadow_intensity)
             }
             blade_sunlit = cloud_shadow(f.FragPos, world.cloud_cover, world.cloud_sun, vec2(world.cloud_drift.z, world.cloud_drift.w))
+            if smoke.across.w > 0.5 && world.light_count > 0 && world.lights[0].kind == 1 {
+                blade_sunlit = blade_sunlit * exp(-0.7 * smoke_over(f.FragPos, 0.0, smoke.across, smoke.up, smoke.toward, smoke.low, smoke_light))
+            }
             blade_lo = splat3(0.0)
             for (blade_gi = 0; blade_gi < 16; blade_gi++) {
                 if blade_gi >= world.light_count {
@@ -5259,6 +5388,11 @@ lit_rq_pixel(draw: Draw, material: DrawMaterial, shading: Surface, cut: Cut, wou
         sunlit = if (world.cloud_shadow.x > 0.0) {
             ground_cloud_shadow(f.FragPos, world.cloud_sun, world.cloud_shadow, vec2(world.cloud_drift.x, world.cloud_drift.y))
         } else { cloud_shadow(f.FragPos, world.cloud_cover, world.cloud_sun, vec2(world.cloud_drift.z, world.cloud_drift.w)) }
+        // The smoke's shadow (#1334): seven tenths of what it stops, since much of
+        // what it sends on goes on nearly the way it came.
+        if smoke.across.w > 0.5 && world.light_count > 0 && world.lights[0].kind == 1 {
+            sunlit = sunlit * exp(-0.7 * smoke_over(f.FragPos, 0.0, smoke.across, smoke.up, smoke.toward, smoke.low, smoke_light))
+        }
         // The height's own shadow from the key light (#1264), where asked.
         if px_on && material.parallax_steps.z > 0.5 && world.light_count > 0 && world.lights[0].kind == 1 {
             shaded = shaded * parallax_shadow(surface_map, layer_maps, px_layered, px_w, material.layer_scale, px, uv_dx, uv_dy, normalize(f.Normal), normalize(world.lights[0].direction),
@@ -7198,6 +7332,7 @@ lit_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: DrawMaterial, w
         if draw.instanced != 0 && draw.points == 0 && draw.instance_colour > 1 { particle_alpha = instance_opacity(v.instance_extras.w, v.uv.y) }
         flip_next = vec3(0.0, 0.0, -1.0)
         tex_coord = v.uv
+        splat = v.splat
         if draw.instanced != 0 && draw.points != 0 {
             point = drift_place(m4_col(v.instance_model, 0), draw.drift_low, draw.drift_size, draw.drift_way)
             particle_alpha = v.instance_extras.x
@@ -7257,6 +7392,7 @@ lit_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: DrawMaterial, w
                 sz = length_v3(xyz(m4_col(draw.model, 2))) * point.w
                 model_matrix = mat4_cols(vec4(right * sx, 0.0), vec4(up * sy, 0.0), vec4(forward * sz, 0.0),
                                          vec4(xyz(point) + up * (sy * draw.lift), 1.0))
+                splat = vec4(xyz(point) + up * (sy * draw.lift), 0.5 * sy)
             }
             if lands < 0.5 && draw.billboard != 3 {
                 // Under something: a point, which draws nothing.
@@ -7388,7 +7524,7 @@ lit_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: DrawMaterial, w
         return LitVaryings { position: clip_now, fragTexCoord: tex_coord, Normal: normal_out, FragPos: frag_pos,
                              InstanceColor: instance_colour, FragPosLightSpace: light_space, Occlusion: v.occlusion,
                              ClipNow: clip_now, ClipPrev: clip_prev, BindPos: v.position, ClipLimb: clip_limb,
-                             MaskUV: mask_uv, ParticleAlpha: particle_alpha, FlipNext: flip_next, Splat: v.splat,
+                             MaskUV: mask_uv, ParticleAlpha: particle_alpha, FlipNext: flip_next, Splat: splat,
                              HookData: handed }
     }
     place(s)
@@ -7415,6 +7551,7 @@ lit_plain_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: DrawMater
         if draw.instanced != 0 && draw.points == 0 && draw.instance_colour > 1 { particle_alpha = instance_opacity(v.instance_extras.w, v.uv.y) }
         flip_next = vec3(0.0, 0.0, -1.0)
         tex_coord = v.uv
+        splat = vec4(vec3(1.0, 0.0, 0.0), 0.0)
         if draw.instanced != 0 && draw.points != 0 {
             point = drift_place(m4_col(v.instance_model, 0), draw.drift_low, draw.drift_size, draw.drift_way)
             particle_alpha = v.instance_extras.x
@@ -7474,6 +7611,7 @@ lit_plain_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: DrawMater
                 sz = length_v3(xyz(m4_col(draw.model, 2))) * point.w
                 model_matrix = mat4_cols(vec4(right * sx, 0.0), vec4(up * sy, 0.0), vec4(forward * sz, 0.0),
                                          vec4(xyz(point) + up * (sy * draw.lift), 1.0))
+                splat = vec4(xyz(point) + up * (sy * draw.lift), 0.5 * sy)
             }
             if lands < 0.5 && draw.billboard != 3 {
                 // Under something: a point, which draws nothing.
@@ -7602,7 +7740,7 @@ lit_plain_vertex(draw: Draw, cut: Cut, skin: Skin, eye: Eye, material: DrawMater
                              InstanceColor: instance_colour, FragPosLightSpace: light_space, Occlusion: v.occlusion,
                              ClipNow: clip_now, ClipPrev: clip_prev, BindPos: v.position, ClipLimb: clip_limb,
                              MaskUV: mask_uv, ParticleAlpha: particle_alpha, FlipNext: flip_next,
-                             Splat: vec4(vec3(1.0, 0.0, 0.0), 0.0), HookData: handed }
+                             Splat: splat, HookData: handed }
     }
     place(s)
     vertex_hand_on(s)
