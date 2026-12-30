@@ -4736,10 +4736,16 @@ the form of its pipeline that takes those switches as off, by a specialization
 constant a group (`gpu.holds`). A surface rougher than the reflections' limit
 has the last one off, where nothing makes a pixel of it smoother (a map, water,
 a decal, a coat, a program's surface hook). The driver drops the code behind them;
-the picture is the same one, but for a pixel in some hundreds of thousands that
-rounds to the next step of 255. Over 2560 by 1440 pixels at 4 samples on an RTX
+the picture is the same but for rounding: 97 of the 2.07 million pixels of
+`examples/race_track.ae` are 1 of 255 off. Over 2560 by 1440 pixels at 4 samples on an RTX
 4070 Ti (`benchmarks/bench_lit_pixel`) a matte surface goes from 0.43 ms to 0.21
 and one with a coat from 0.44 to 0.27.
+
+In `examples/race_track.ae` at 1920 by 1080 the opaque draws go from 0.43 ms to
+0.33. The code that traces costs more than its own pixels: with it in the
+pipeline the card spends 1.3 ms more in the passes after the scene's, though no
+ray is sent, and with it left out it does not. Where the device traces no rays
+(`AE3D_NO_RAYS=1`) that time is not there with or without forms.
 
 A form is made when a draw could use it, one at a time beside the frames
 (`ae3d.vkorder`), from the 300th frame on, so a short program never pays for one.
