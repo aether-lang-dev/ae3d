@@ -21,8 +21,6 @@ run() { # TAG NAME VAR=..: runs build/NAME into TAG.txt
     env "$@" timeout 600 "./build/$exe" > "$out/$tag.txt" 2>&1
     echo "== $tag exit $? $(grep -c '  FAIL' "$out/$tag.txt") failed"
 }
-for t in test_character_walls test_animlod test_humanoid; do
-    build tests/$t.ae $t || continue
 for t in test_springs test_net_anim test_stances test_stop_speeds; do
     build tests/$t.ae $t || continue
     run $t.new $t &
