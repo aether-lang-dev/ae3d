@@ -2294,17 +2294,19 @@ and 2 to 4 m before it (`tests/test_wet_road.ae`; the road black, the sky even):
 |---|---|---|---|---|
 | **From a driver's eye** | | | | |
 | Roads as measured | 0.84 | 0.69 | 0.51 | 0.31 |
-| Ours, as rough as those, filtered | 0.81 | 0.70 | 0.48 | 0.27 |
-| the same before #2133 | 0.39 | 0.36 | 0.22 | 0.12 |
-| Ours, uneven stones under water, filtered | 0.80 | 0.70 | 0.48 | 0.29 |
-| the same before | 0.83 | 0.96 | 0.96 | 0.89 |
+| Ours, as rough as those, the mean of 64 frames of rays | 0.86 | 0.67 | 0.44 | 0.25 |
+| the same, filtered | 0.73 | 0.63 | 0.44 | 0.23 |
+| the same, filtered, before #2133 | 0.39 | 0.36 | 0.22 | 0.12 |
+| Ours, uneven stones under water, filtered | 0.78 | 0.67 | 0.44 | 0.23 |
+| the same before, its bumps a centimetre apart | 0.83 | 0.96 | 0.96 | 0.89 |
 | Any of them, one ray down the middle | 1.00 | 1.00 | 0.99 | 1.00 |
 | **Looked down on** | | | | |
 | Roads as measured | 0.63 | 0.37 | 0.18 | 0.06 |
-| Ours, as rough as those, filtered | 0.58 | 0.32 | 0.15 | 0.05 |
-| the same before | 0.37 | 0.21 | 0.10 | 0.03 |
-| Ours, uneven stones under water, filtered | 0.59 | 0.32 | 0.15 | 0.05 |
-| the same before | 0.91 | 0.61 | 0.31 | 0.08 |
+| Ours, as rough as those, the mean of 64 frames of rays | 0.57 | 0.33 | 0.16 | 0.05 |
+| the same, filtered | 0.53 | 0.30 | 0.14 | 0.04 |
+| the same, filtered, before #2133 | 0.37 | 0.21 | 0.10 | 0.03 |
+| Ours, uneven stones under water, filtered | 0.57 | 0.30 | 0.14 | 0.04 |
+| the same before, its bumps a centimetre apart | 0.91 | 0.61 | 0.31 | 0.08 |
 
 - The roads are those of K. Sorensen,
   [Performance of road markings and road surfaces](https://nmfv.dk/wp-content/uploads/2012/03/Performance-of-road-markings-and-road-surfaces.pdf)
