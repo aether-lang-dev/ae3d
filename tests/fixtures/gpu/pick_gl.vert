@@ -177,6 +177,8 @@ struct DrawMaterial {
     float grazing_loss;
     vec2 sheet;
     float sheet_faces;
+    float wet_roughness;
+    float water_depth;
 };
 uniform Draw draw;
 uniform DrawMaterial material;
