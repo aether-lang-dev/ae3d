@@ -3917,10 +3917,14 @@ particles, not by the picture or by how deep they lie over one another.
 
 It is there whenever there is such smoke and the key light is the sun, and costs
 nothing otherwise. `engine.set_smoke_light(e, false)`, or `AE3D_SMOKE_LIGHT=0`,
-turns it off. What it does not do: particles born and moved on the device
-(`gpu(true)`) are lit by it and are not in it; some 4,100 particles stand for
-all of them, the rest picked evenly; the water is not in its shade; a lamp is not
-dimmed by the smoke before a puff; and OpenGL lights smoke evenly.
+turns it off. Water is in its shade as the ground is. Particles born and moved on
+the device (`gpu(true)`) are in it too, read where they are drawn from: up to 16
+such clouds a frame, and up to 5,120 points of each, picked evenly, where there are
+more. Of the processor's own, some 4,100 stand for all of them.
+
+What it does not do: a cloud the device moves is in no mirror's rays; a lamp is not
+dimmed by the smoke before a puff; past the widest grid, 512 m a side, there is no
+shade; and OpenGL lights smoke evenly.
 
 ![A plume of smoke with the sun low on the right and with the sun behind it, lit evenly on the left and by what gets through it on the right](images/smoke-light.webp)
 
