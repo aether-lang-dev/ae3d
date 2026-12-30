@@ -30,7 +30,7 @@ for tool in generate_shaders impostor_spirv lit_hooks_test_spirv wheat_field_spi
         status=1
     fi
 done
-for suite in test_gpu_lit test_gpu_depth test_gpu_pick test_gpu_crowd; do
+for suite in test_gpu_lit test_gpu_depth test_gpu_pick test_gpu_crowd test_gpu_ssr test_gpu_resolve; do
     if ./build.sh "tests/$suite.ae" "fresh_$suite" >"$out/$suite.log" 2>&1; then
         AE3D_GPU_WRITE_GOLDEN=1 "./build/fresh_$suite" >>"$out/$suite.log" 2>&1
         rm -f "$out/$suite.log"
