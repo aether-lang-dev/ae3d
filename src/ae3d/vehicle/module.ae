@@ -1755,6 +1755,7 @@ step_own(v: *Vehicle, dt: float) {
     // Each ray's ground, m below the mount along the up (past its reach if
     // none), and each mount's speed along the up: a riding wheel's road
     // and the strut's other end (ride).
+    rides = false
     grounds = [0.0, 0.0, 0.0, 0.0]
     mounts = [0.0, 0.0, 0.0, 0.0]
     k = 0
@@ -1790,7 +1791,11 @@ step_own(v: *Vehicle, dt: float) {
         grounds[k] = ground
         mounts[k] = math.dot(dynamics.body_get_world_point_velocity(body, origin), up)
         // A riding wheel is where its own motion left it (ride).
-        if riding_at(v, k, c) { length = w.last_length }
+        if riding_at(v, k, c) {
+            rides = true
+            w.mount_at = origin
+            length = w.last_length
+        }
         lengths[k] = length
         w.reading.length = length
         w.reading.point = hit.point
@@ -1829,8 +1834,6 @@ step_own(v: *Vehicle, dt: float) {
         k = k + 1
     }
     steps = s.sub_steps
-    rides = ride_start(v, xf, grounds, mounts, up, dt)
-    if rides { steps = ride_steps(v, xf, dt) }
 
     // Aero, at the air's speed along the car and the ride height, each
     // share kept in the air it moves through.
@@ -1914,12 +1917,15 @@ step_own(v: *Vehicle, dt: float) {
     if rides {
         response.right = math.cross(ahead, up)
         response.gravity = math.mul_sv(scale, gravity)
+        coupling = 1.0
         if answer.inv_mass > 0.0 {
             // Every mass falls alike. Solve the coupled response to the
             // non-gravitational loads, then integrate free fall once.
             answer.force = math.sub(answer.force, weight)
-            response.reaction = ride_response(v, &answer, response.right, ahead)
+            response.reaction, coupling = ride_response(v, &answer, response.right, ahead)
         }
+        steps = ride_steps(v, dt, coupling)
+        ride_start(v, grounds, mounts, up, ahead, dt, steps)
     }
     h = dt / (steps as float)
     spin_before = v.engine_spin
@@ -2048,27 +2054,21 @@ step_own(v: *Vehicle, dt: float) {
 // only the change in the struts' pushes, the chassis's own roll was still a
 // step late, and spec_formula's rocked at 0.32 rad/s standing at 60 Hz.
 //
-// ride_start: what each starts the step from; whether any wheel rides.
-ride_start(v: *Vehicle, xf: Transform, grounds: float[], mounts: float[], up: Vec3, dt: float) -> bool {
+// Sample the road once for each substep of the coupled solve.
+ride_start(v: *Vehicle, grounds: float[], mounts: float[], up: Vec3, ahead: Vec3, dt: float, n: int) {
     s = v.spec
-    any = false
     rows = v.road_rows
-    n = 0
-    ahead = math.rotate_vector(xf.q, math.vec3(0.0, 0.0, 0.0 - 1.0))
     k = 0
     while k < WHEELS {
         c = spec_corner(s, k)
         if riding_at(v, k, c) {
-            if !any { n = ride_steps(v, xf, dt) }
-            any = true
             w = wheel_of(v, k)
             w.mount_first = mounts[k]
             w.mount_speed = mounts[k]
             w.went = 0.0
             h = dt / (n as float)
-            origin = math.transform_point(xf, c.mount)
+            origin = w.mount_at
             // Past the ground, which may be moving too.
-            w.mount_at = origin
             speed = math.sub(dynamics.body_get_world_point_velocity(v.body, origin), ground_velocity(w, origin))
             rows[k * (RIDE_MOST + 1)] = grounds[k]
             i = 1
@@ -2079,7 +2079,6 @@ ride_start(v: *Vehicle, xf: Transform, grounds: float[], mounts: float[], up: Ve
         }
         k = k + 1
     }
-    return any
 }
 
 // Riding wheel k's strut's push and its tyre's load (N) at sub-step `i` of
@@ -2119,7 +2118,7 @@ ride_push(v: *Vehicle, k: int, i: int, h: float) -> (float, float) {
 // Compute the matrix once per pose. This retains the off-diagonal
 // heave/rotation terms for unequal corners, including a missing wheel.
 // A hub's distance along the strut drops out of its moment arm.
-ride_response(v: *Vehicle, a: *Answer, right: Vec3, nose: Vec3) -> Matrix3 {
+ride_response(v: *Vehicle, a: *Answer, right: Vec3, nose: Vec3) -> (Matrix3, float) {
     held = math.mat3_zero()
     for k in 0..WHEELS {
         c = spec_corner(v.spec, k)
@@ -2139,7 +2138,15 @@ ride_response(v: *Vehicle, a: *Answer, right: Vec3, nose: Vec3) -> Matrix3 {
         cy: math.vec3(0.0, math.dot(right, pitch), math.dot(nose, pitch)),
         cz: math.vec3(0.0, math.dot(right, roll), math.dot(nose, roll))
     }
-    return math.mul_mm(held, math.invert_matrix(math.sub_mm(math.mat3_identity(), math.mul_mm(gives, held))))
+    response = math.invert_matrix(math.sub_mm(math.mat3_identity(), math.mul_mm(gives, held)))
+    // The largest absolute column sum bounds the fastest mode's
+    // amplification of the relative inverse mass at a strut.
+    bound = math.max_float(column_sum(response.cx), math.max_float(column_sum(response.cy), column_sum(response.cz)))
+    return math.mul_mm(held, response), math.max_float(1.0, bound)
+}
+
+column_sum(v: Vec3) -> float {
+    return math.abs_float(v.x) + math.abs_float(v.y) + math.abs_float(v.z)
 }
 
 // Riding wheel k moved over a sub-step of `h` by its strut's push and its
@@ -2194,16 +2201,27 @@ ride_end(v: *Vehicle, dt: float, n: int) {
 // The riding wheels' sub-steps over a step of `dt`: the spec's, or more
 // for the road under the fastest mount to pass no more than RIDE_PATCH
 // between two, or for the stiffest corner's hop to turn no more than
-// RIDE_HOP a sub-step; at most RIDE_MOST.
-ride_steps(v: *Vehicle, xf: Transform, dt: float) -> int {
+// RIDE_HOP a sub-step. Also bound the coupled dampers. For a mode
+// with stiffness K and damping C per unit mass, semi-implicit Euler
+// needs K h^2 + 2 C h < 4. Relative strut motion includes the sprung
+// body's response, whereas tyre deflection moves only the wheel.
+// Ignoring that distinction excited roll at rest at 60 Hz (#2233).
+ride_steps(v: *Vehicle, dt: float, coupling: float) -> int {
     s = v.spec
     n = s.sub_steps
     if n < 1 { n = 1 }
+    stiff = 0.0
+    damping = 0.0
     k = 0
     while k < WHEELS {
         c = spec_corner(s, k)
         if riding_at(v, k, c) {
-            origin = math.transform_point(xf, c.mount)
+            bar = if k < 2 { s.anti_roll_front } else { s.anti_roll_rear }
+            spring = c.spring + 2.0 * bar + 2.0 * c.bump_stop * c.bump_gap
+            damper = math.max_float(math.max_float(c.bump, c.rebound), math.max_float(c.bump_fast, c.rebound_fast))
+            stiff = math.max_float(stiff, (c.tyre_stiffness + coupling * spring) / c.unsprung)
+            damping = math.max_float(damping, (c.tyre_damping + coupling * damper) / c.unsprung)
+            origin = wheel_of(v, k).mount_at
             speed = math.sub(dynamics.body_get_world_point_velocity(v.body, origin), ground_velocity(wheel_of(v, k), origin))
             road = math.length(speed) * dt / RIDE_PATCH
             hop = sqrt((c.tyre_stiffness + c.spring) / c.unsprung) * dt / RIDE_HOP
@@ -2215,6 +2233,8 @@ ride_steps(v: *Vehicle, xf: Transform, dt: float) -> int {
         }
         k = k + 1
     }
+    stable = 1 + (dt * (damping + sqrt(damping * damping + 4.0 * stiff)) * 0.25) as int
+    if stable > n { n = stable }
     if n > RIDE_MOST { n = RIDE_MOST }
     return n
 }
