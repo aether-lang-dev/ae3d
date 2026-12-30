@@ -384,6 +384,20 @@ validation_targets() {
         echo "$name"
     done
 }
+# A throwaway: a ground's layers (#2036), one Linux leg.
+case "$(uname -s) $TIER:$SHARD" in
+    Linux*" suites:0/6") ;;
+    *) echo "nothing to do on this runner"; exit 0 ;;
+esac
+suite_sources() { for t in test_ground_layers test_topcoat test_parallax test_tile_breakup test_material_key test_mesh_materials test_terrain test_anisotropy test_grain test_surface_maps test_decals test_soaking test_gpu_lit test_lit_hooks test_lit_hooks_drawn test_backend_parity test_texture_swap test_texture_release; do echo "tests/$t.ae"; done; }
+validation_targets() { for t in test_ground_layers test_topcoat; do echo $t; done; }
+benchmark_sources() { :; }
+step "the generated shaders made as the sources call for them"
+DUMP="${AE3D_PARITY_DUMP_FAILED:-build/dump}"
+PATH="$(sh scripts/glslang.sh):$PATH" ./scripts/fresh_shaders.sh "$DUMP"
+ls -la "$DUMP"; for l in "$DUMP"/*.log; do [ -f "$l" ] && { echo "-- $l"; tail -n 25 "$l"; }; done
+git diff --stat | cat
+
 
 if [ "${1:-}" = --list-validation ]; then
     if in_tier suites; then validation_targets "$(suite_sources)"; fi
@@ -1396,6 +1410,31 @@ if [ -s "$BUILD_DIR/runs" ]; then
 fi
 
 fi
+
+step "what the suite said"
+./build/test_ground_layers | tee build/new_layers.txt
+step "a file held for each layer that names it"
+V=src/ae3d/vulkan/module.ae
+cp $V build/kept.txt
+sed -i '/^layers_placed(/,/^}/s/^            at = 0$/            at = n/' $V
+cmp -s $V build/kept.txt && fail "nothing changed"
+if ./build.sh tests/test_ground_layers.ae each_held >build/each_held.log 2>&1; then
+    if ./build/each_held >build/each_held.txt 2>&1; then fail "each_held passed: its checks prove nothing"; else pass "each_held fails, as it has to"; fi
+    grep -E "FAIL|bytes" build/each_held.txt
+else fail "each_held (build)"; tail -n 20 build/each_held.log; fi
+cp build/kept.txt $V
+step "the code before it, with the new test"
+git fetch -q --depth 1 origin 87430c0c91cbf58d53e78c3f2bdfa1d405d24fdd && git worktree add -q build/old FETCH_HEAD && cp -r deps/. build/old/deps/ && cp tests/test_ground_layers.ae build/old/tests/
+if (cd build/old && ./build.sh tests/test_ground_layers.ae old_layers) >build/old.log 2>&1; then
+    if (cd build/old && ./build/old_layers) >build/old_layers.txt 2>&1; then fail "the old code passes the new test"; else pass "the old code fails, as it has to"; fi
+    grep -E "FAIL|bytes" build/old_layers.txt
+    was="$(grep "frame's sum" build/old_layers.txt | sed 's/.*sum //')"; is="$(grep "frame's sum" build/new_layers.txt | sed 's/.*sum //')"
+    if [ -n "$was" ] && [ "$was" = "$is" ]; then pass "four layers with all their maps draw the same frame, $is"; else fail "the frame's sum was $was and is $is"; fi
+else fail "the old code (build)"; tail -n 30 build/old.log; fi
+printf 'ci: %d failure(s)\n' "$failures"
+[ "$failures" -eq 0 ]
+exit
+
 
 if in_tier suites; then
 step "Vulkan under the validation layer, synchronization included"
