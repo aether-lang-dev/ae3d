@@ -2692,10 +2692,31 @@ height, as a view camera's lens is.
 
 ![A flat mirror and one that bulges, in a room](images/mirrors.webp)
 
-*`examples/mirrors.ae`. `examples/race_track.ae` has three in the car, seen from
-the driver's helmet (`AE3D_HELMET=1`).*
+*`examples/mirrors.ae`.*
 
-COSTTABLE
+![Three mirrors in an open car, seen by its driver](images/mirrors-car.webp)
+
+*`AE3D_CAR=formula AE3D_HELMET=1 ./build/race_track`: a flat one on a stalk and
+one at each side that bulges, aimed for the eyes in the helmet.*
+
+The card's ms for the whole frame of that drive at 1920x1080, on an RTX 4070 Ti,
+the least of five runs taken in turns:
+
+| | None | One | Three |
+|---|---|---|---|
+| `mirror.LOW` | 1.14 | 1.18 | 1.23 |
+| `mirror.MEDIUM` | 1.14 | 1.24 | 1.31 |
+| `mirror.HIGH` | 1.14 | 1.58 | 1.70 |
+
+- They are means over the frames, so one drawn every third frame counts a third.
+- It is a small scene. What a mirror costs follows what its reach has in it, and
+  most of what HIGH adds is its own shadows and levels.
+- The processor's frame was 2.1 ms with none and between 1.9 and 2.1 with them,
+  which is what one run differs from the next by. The mirrors' own part is 0.03
+  ms for the three.
+- With no glass in the picture, `examples/mirrors.ae` looking the other way
+  (`AE3D_AWAY=1`): 0.44 ms on the card and 1.2 on the processor, with two and
+  with none.
 
 `tests/test_mirror.ae` holds where things stand in the glass, flat, bulging and
 turned, and how often and how large it is drawn.
