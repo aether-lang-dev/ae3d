@@ -1,0 +1,263 @@
+// ae3d.shaders.march: a ray followed over what the screen shows, from any
+// surface and not from a level plane (#1926), written with `quote`.
+//
+// A straight line in the world is one on the screen, and one over the view's
+// depth changes evenly along both. So the ray is worked out at its two ends
+// (walk_of) and a step between them is a look at the depth and a few sums: no
+// matrix, no point put back into the world. The surface it leaves is a plane
+// about its start, and how high over it a pixel's thing stands is even along
+// the line as well, times how far off the thing is.
+//
+//   walk_of     the part of a ray, from so many metres on to so many, that
+//               the picture has room for
+//   march       what it meets there: where on the screen, how many metres
+//               along, and how sure (0: nothing that can be told)
+//   lobe_facet_way   a way out of a rough surface's lobe
+//
+// and past the reach of a device's own rays (ae3d.shaders.lit's mirror_light),
+// for the reflections ae3d.shaders.glossy makes a picture of:
+//
+//   beyond      each pixel whose ray met nothing within its reach has it
+//               followed on over the screen
+//   fill        what was met there, in place of the sky a miss shows
+//
+// What the picture does not show, behind a nearer thing or past its edge, is
+// not met: there it stays what a miss gives.
+
+import std.quote
+import ae3d.gpu (GpuShader, fragment)
+import ae3d.shaders.depth (camera_sky)
+import ae3d.shaders.signal (facing_of)
+import ae3d.shaders.skyprobe (oct_decode)
+import ae3d.shaders.ssao (world_at, dither)
+import ae3d.shaders.upscaletime (view_z)
+import ae3d.shaderlib (vec2, vec3, vec4, mat4, Texture, texture_size, texel_fetch, rgb, xyz, mul, min, max, abs, clamp, sqrt, sin, cos, fract,
+                       floor_v2, clamp_v2, normalize, cross, dot, distance, reflect, smoothstep, min_v3)
+
+exports (Walk, walk_of, march, stands_behind, lobe_facet_way, past_reach, beyond, fill, STEPS_BEYOND, FARTHEST_MET, FADES_FROM, NOTHING_MET)
+
+// How many looks a ray gets past its reach. The eye and the mirror see what
+// stands that far off nearly the same way, so the line is short: 60 m on from
+// a road 10 m before an eye 1 m up, to the horizon, it is some 60 pixels of
+// 1440, and two are 4 apart.
+const STEPS_BEYOND = 16.0
+// How far a ray is followed, metres.
+const FARTHEST_MET = 4000.0
+// From which part of its reach a device's ray gives way (mirror_light's own).
+const FADES_FROM = 0.85
+// What `ends` holds where a ray met nothing: the most a half float does.
+const NOTHING_MET = 65000.0
+
+// A ray on the screen, by how far along the line there: 0 its near end, 1 its
+// far one.
+struct Walk {
+    near_at: vec2       // where the ends are on the screen, 0 to 1
+    far_at: vec2
+    near_by: float      // one over how far off they are along the view
+    far_by: float
+    near_rise: float    // how fast a line of sight there leaves the surface, a metre of view depth
+    far_rise: float
+    high: float         // how high the eye is over the surface
+    enters: float       // the part of the line the picture holds
+    leaves: float       // (nothing where it is not past `enters`)
+}
+
+// The part of a line from `a` to `b`, on one axis, that lies in 0 to 1.
+@quotable
+within(a: float, b: float, so_far: vec2) -> vec2 {
+    along = b - a
+    if abs(along) < 0.0000001 {
+        if a < 0.0 || a > 1.0 { return vec2(1.0, 0.0) }
+        return so_far
+    }
+    first = (0.0 - a) / along
+    last = (1.0 - a) / along
+    return vec2(max(so_far.x, min(first, last)), min(so_far.y, max(first, last)))
+}
+
+// The ray from `p` along `way`, of which `from` metres to `to` count, leaving a
+// surface that faces `n`.
+@quotable
+walk_of(view_projection: mat4, eye: vec3, p: vec3, n: vec3, way: vec3, from: float, to: float) -> Walk {
+    a = p + way * from
+    b = p + way * to
+    ca = mul(view_projection, vec4(a, 1.0))
+    cb = mul(view_projection, vec4(b, 1.0))
+    // One that begins behind the eye is not in the picture; one that ends
+    // there does so just before it.
+    if ca.w < 0.05 {
+        return Walk { near_at: vec2(0.0, 0.0), far_at: vec2(0.0, 0.0), near_by: 1.0, far_by: 1.0, near_rise: 0.0, far_rise: 0.0, high: 0.0,
+                      enters: 1.0, leaves: 0.0 }
+    }
+    if cb.w < 0.05 {
+        part = (ca.w - 0.05) / (ca.w - cb.w)
+        b = a + (b - a) * part
+        cb = ca + (cb - ca) * part
+    }
+    near_at = vec2(ca.x / ca.w * 0.5 + 0.5, ca.y / ca.w * 0.5 + 0.5)
+    far_at = vec2(cb.x / cb.w * 0.5 + 0.5, cb.y / cb.w * 0.5 + 0.5)
+    held = within(near_at.y, far_at.y, within(near_at.x, far_at.x, vec2(0.0, 1.0)))
+    return Walk { near_at: near_at, far_at: far_at, near_by: 1.0 / ca.w, far_by: 1.0 / cb.w, near_rise: dot(a - eye, n) / ca.w,
+                  far_rise: dot(b - eye, n) / cb.w, high: dot(eye - p, n), enters: held.x, leaves: held.y }
+}
+
+// How far the ray is behind what the picture shows at `s` of its line, metres
+// along the view; under 0 before it. The surface it left is not in its way:
+// what stands less than a pixel and a half over that is the surface (#1944).
+@quotable
+stands_behind(depth: Texture, depth_w: vec2, size: vec2, walk: Walk, pixel_angle: float, s: float) -> float {
+    at = walk.near_at + (walk.far_at - walk.near_at) * s
+    d = texel_fetch(depth, clamp_v2(floor_v2(at * size), vec2(0.0, 0.0), size - vec2(1.0, 1.0))).x
+    if camera_sky(d) { return -1.0 }
+    shown = view_z(d, depth_w)
+    stands = walk.high + shown * (walk.near_rise + (walk.far_rise - walk.near_rise) * s)
+    if stands < 1.5 * pixel_angle * shown { return -1.0 }
+    return 1.0 / (walk.near_by + (walk.far_by - walk.near_by) * s) - shown
+}
+
+// Looks along the walk, `steps` of them, `seed` (0 to 1) how far into each,
+// close together where it begins with `bend` 1 and evenly with 0. Where the ray
+// goes behind something, the place is halved down to: at a surface it met, it
+// is then hardly behind it, and at the outline of a nearer thing as far behind
+// as before, and goes on. Without that every thing drew a streak of itself down
+// to the picture's edge.
+//
+// In x and y where on the screen, in z how many metres of `from` to `to` along,
+// in w how sure: 0 for nothing met, and less toward the picture's edge, past
+// which nothing is known.
+@quotable
+march(depth: Texture, depth_w: vec2, size: vec2, walk: Walk, pixel_angle: float, from: float, to: float, steps: float, bend: float,
+      seed: float) -> vec4 {
+    if walk.leaves <= walk.enters { return vec4(vec3(0.0, 0.0, to), 0.0) }
+    before = walk.enters
+    k = 0.0
+    while k < steps {
+        f = (k + seed) / steps
+        k = k + 1.0
+        s = walk.enters + (walk.leaves - walk.enters) * (f * (1.0 - bend) + f * f * bend)
+        behind = stands_behind(depth, depth_w, size, walk, pixel_angle, s)
+        if behind <= 0.0 {
+            before = s
+            continue
+        }
+        lo = before
+        hi = s
+        j = 0
+        while j < 5 {
+            mid = (lo + hi) * 0.5
+            gap = stands_behind(depth, depth_w, size, walk, pixel_angle, mid)
+            if gap > 0.0 {
+                hi = mid
+                behind = gap
+            } else {
+                lo = mid
+            }
+            j = j + 1
+        }
+        before = s
+        // As deep as a thing may be taken to be: the picture does not say.
+        // A pixel of a wall beside the eye spans more of it the further it
+        // is: at `away`, an eye's height or so to the side, away * away *
+        // pixel_angle metres.
+        away = 1.0 / (walk.near_by + (walk.far_by - walk.near_by) * hi)
+        deep = 0.3 + 0.02 * away + 0.5 * away * away * pixel_angle
+        sure = 1.0 - smoothstep(deep * 0.5, deep, behind)
+        if sure <= 0.0 { continue }
+        at = walk.near_at + (walk.far_at - walk.near_at) * hi
+        edge = min(min(at.x, 1.0 - at.x), min(at.y, 1.0 - at.y))
+        // Even on the screen is not even in the world.
+        along = hi * walk.far_by / max((1.0 - hi) * walk.near_by + hi * walk.far_by, 0.0000001)
+        return vec4(vec3(at.x, at.y, from + (to - from) * along), sure * smoothstep(0.0, 0.08, edge))
+    }
+    return vec4(vec3(0.0, 0.0, to), 0.0)
+}
+
+// A way out of the lobe of a surface `rough` rough about `n`, for the eye along
+// `v`: the reflection off one of the facets the eye sees (Heitz, "Sampling the
+// GGX Distribution of Visible Normals", JCGT 2018, on Dupuy and Benyoub's
+// spherical caps, 2023), by two numbers of 0 to 1. One that goes under the
+// surface (`face`) is turned back over it.
+@quotable
+lobe_facet_way(n: vec3, v: vec3, rough: float, face: vec3, one: float, two: float) -> vec3 {
+    side = normalize(cross(n, if (abs(n.y) < 0.9) { vec3(0.0, 1.0, 0.0) } else { vec3(1.0, 0.0, 0.0) }))
+    up = cross(side, n)
+    a = rough * rough
+    eye_at = normalize(vec3(a * dot(v, side), a * dot(v, up), max(dot(v, n), 0.001)))
+    turn = 6.2831853 * one
+    z = (1.0 - two) * (1.0 + eye_at.z) - eye_at.z
+    ring = sqrt(clamp(1.0 - z * z, 0.0, 1.0))
+    tilted = vec3(ring * cos(turn), ring * sin(turn), z) + eye_at
+    facet = normalize(side * (a * tilted.x) + up * (a * tilted.y) + n * max(tilted.z, 0.0001))
+    way = reflect(-v, facet)
+    under = dot(way, face)
+    if under < 0.0 { way = way - face * (2.0 * under) }
+    return way
+}
+
+// How much of a pixel is left to the screen, whose ray ended `end` metres off:
+// none within its reach, all where it met nothing. Over the last of its reach
+// the light it brought gives way to the sky's (mirror_light); what the screen
+// shows there is the same thing, so it takes over four times as fast, and what
+// is left of the sky between the two is a sixteenth at the most.
+@quotable
+past_reach(end: float, reach: float) -> float {
+    if end >= NOTHING_MET { return 1.0 }
+    return min(4.0 * smoothstep(reach * FADES_FROM, reach, end), 1.0)
+}
+
+// The rays that met nothing, followed on. In x how far off each ended, for
+// ae3d.shaders.glossy; in y and z where it met something on the screen, off the
+// middle (a half float is finest about 0); in w how much that counts.
+//
+//   found, told, ends   the scene's guides (ae3d.shaders.glossy)
+//   weight              how much of its mirror each pixel sends the eye
+//   reach               how far the device's rays went, metres
+//   focal               how many pixels a metre is at a metre off
+//   turn                0 to 1, another each frame; 0 where none are folded
+beyond(found: Texture, told: Texture, weight: Texture, ends: Texture, depth: Texture, size: vec2, depth_w: vec2, inv_view_projection: mat4,
+       view_projection: mat4, eye: vec3, focal: float, reach: float, turn: float) -> *GpuShader {
+    return fragment("march_beyond") quote | uv: vec2 | {
+        last = size - vec2(1.0, 1.0)
+        here = clamp_v2(floor_v2(uv * size), vec2(0.0, 0.0), last)
+        end = texel_fetch(ends, here).x
+        left = past_reach(end, reach)
+        if left <= 0.0 { return vec4(vec3(end, 0.0, 0.0), 0.0) }
+        root = rgb(texel_fetch(weight, here))
+        d = texel_fetch(depth, here).x
+        if max(root.x, max(root.y, root.z)) <= 0.0 || camera_sky(d) { return vec4(vec3(end, 0.0, 0.0), 0.0) }
+        // Drawn over since by something that says nothing of its mirror.
+        z = view_z(d, depth_w)
+        if abs(texel_fetch(found, here).w - z) > z * 0.03125 { return vec4(vec3(end, 0.0, 0.0), 0.0) }
+        p = world_at(inv_view_projection, vec2((here.x + 0.5) / size.x, (here.y + 0.5) / size.y), d)
+        surface = rgb(texel_fetch(told, here))
+        n = oct_decode(vec2(surface.x * 2.0 - 1.0, surface.y * 2.0 - 1.0))
+        face = facing_of(depth, inv_view_projection, here, size, d, p)
+        v = normalize(eye - p)
+        if dot(face, v) < 0.0 { face = -face }
+        one = fract(dither(here) + turn)
+        two = fract(dither(here + vec2(47.0, 17.0)) + turn * 1.3247179572)
+        way = lobe_facet_way(n, v, surface.z, face, one, two)
+        from = reach * FADES_FROM
+        walk = walk_of(view_projection, eye, p, face, way, from, FARTHEST_MET)
+        met = march(depth, depth_w, size, walk, 1.0 / focal, from, FARTHEST_MET, STEPS_BEYOND, 0.0, fract(dither(here + vec2(11.0, 83.0)) + turn))
+        if met.w <= 0.0 { return vec4(vec3(end, 0.0, 0.0), 0.0) }
+        // Of the two, the end of the one that counts for more.
+        if met.w * left > 0.5 { end = met.z }
+        return vec4(vec3(end, met.x - 0.5, met.y - 0.5), met.w * left)
+    }
+}
+
+// What each ray showed, `found`, with what the screen shows where it was
+// followed to (beyond's `marched`). `top` is the most a ray may bring.
+fill(scene: Texture, found: Texture, marched: Texture, size: vec2, top: float) -> *GpuShader {
+    return fragment("march_fill") quote | uv: vec2 | {
+        last = size - vec2(1.0, 1.0)
+        here = clamp_v2(floor_v2(uv * size), vec2(0.0, 0.0), last)
+        own = texel_fetch(found, here)
+        met = texel_fetch(marched, here)
+        if met.w <= 0.0 { return own }
+        at = clamp_v2(floor_v2(vec2((met.y + 0.5) * size.x, (met.z + 0.5) * size.y)), vec2(0.0, 0.0), last)
+        light = min_v3(rgb(texel_fetch(scene, at)), vec3(top, top, top))
+        return vec4(rgb(own) * (1.0 - met.w) + light * met.w, own.w)
+    }
+}
