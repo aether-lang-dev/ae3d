@@ -34,8 +34,10 @@
 // is asked for its bounds alone.
 import std.heap
 import std.list
+import std.string
 import ae3d.core
 import ae3d.geometry
+import ae3d.picture
 
 exports (
     AirGrid, grid_new, grid_free, lay, gather, spread_out, puffs, PUFF_FLOATS, holds, data, floats, low, cell, colour, laid, stacked,
@@ -47,6 +49,20 @@ extern free(p: ptr)
 extern memset(p: ptr, value: int, n: long) -> ptr
 extern log(x: float) -> float
 extern sqrt(x: float) -> float
+
+// How much of its square each frame of a picture hides in the mean, the picture
+// looked through once (cover_of): a puff of a flipbook that thins as it ages
+// stops as much less as it is drawn thinner.
+struct Cover {
+    path: string
+    columns: int
+    rows: int
+    shares: ptr      // float[columns * rows], null where there is no such picture
+}
+// A disc's share of the square round it, and what of its light one stops in the
+// mean where it is opaque in the middle and thins toward its rim (1 - r2).
+const DISC = 0.7853981634
+const PLAIN = 0.5
 
 const COLUMNS = 48
 const LEVELS = 3
@@ -84,6 +100,7 @@ struct AirGrid {
     bottom: float                  // where what is in it starts and ends, from that height
     top: float
     colour: Vec3                   // of what is in it, in the mean
+    covers: ptr                    // what its particles' pictures hide: list of *Cover, null before the first
 }
 
 grid_new() -> *AirGrid {
@@ -100,6 +117,7 @@ grid_new() -> *AirGrid {
     g.bottom = 0.0
     g.top = 0.0
     g.colour = core.vec3(1.0, 1.0, 1.0)
+    g.covers = null
     return g
 }
 
@@ -108,6 +126,17 @@ grid_free(g: *AirGrid) {
     free(g.cells)
     free(g.spans)
     free(g.puffs)
+    if g.covers != null {
+        i = 0
+        while i < list.size(g.covers) {
+            c = list.get_raw(g.covers, i) as *Cover
+            c.path = ""
+            free(c.shares)
+            heap.free(c)
+            i = i + 1
+        }
+        list.free(g.covers)
+    }
     heap.free(g)
 }
 
@@ -136,6 +165,82 @@ laid(g: *AirGrid) -> int { return g.laid }
 // was laid round.
 holds(g: *AirGrid, eye: Vec3) -> bool {
     return apart(eye.x, eye.z, g.eye.x, g.eye.z) <= BESIDE
+}
+
+// How much of each frame of its picture hides what is behind it, for a model's
+// particles; null where it has none to look through, which are taken as discs.
+fn cover_of(g: *AirGrid, m: *Model) -> *Cover {
+    path = core.text(m.material.texture_path)
+    if path == "" { return null }
+    columns = m.flipbook_columns
+    rows = m.flipbook_rows
+    if columns < 1 || rows < 1 {
+        columns = 1
+        rows = 1
+    }
+    if g.covers == null { g.covers = list.new() }
+    i = 0
+    while i < list.size(g.covers) {
+        c = list.get_raw(g.covers, i) as *Cover
+        if c.columns == columns && c.rows == rows && string.equals(c.path, path) == 1 { return if c.shares == null { null } else { c } }
+        i = i + 1
+    }
+    c = heap.new(Cover)
+    c.path = string.copy(path)
+    c.columns = columns
+    c.rows = rows
+    c.shares = looked_through(path, columns, rows)
+    list.add_raw(g.covers, c as ptr)
+    return if c.shares == null { null } else { c }
+}
+
+// The mean alpha of each frame of the picture at `path`, as float[], or null.
+fn looked_through(path: string, columns: int, rows: int) -> ptr {
+    image = picture.load(path)
+    if image == null { return null }
+    w = picture.width(image)
+    h = picture.height(image)
+    if w < columns || h < rows {
+        picture.dispose(image)
+        return null
+    }
+    px = (picture.pixels(image) as byte[])[0..w * h * 4]
+    shares = calloc(columns * rows, 8)
+    sums = (shares as float[])[0..columns * rows]
+    counts = calloc(columns * rows, 8)
+    seen = (counts as float[])[0..columns * rows]
+    y = 0
+    while y < h {
+        // The picture's rows are from the bottom up, a flipbook's from the top.
+        first = (rows - 1 - y * rows / h) * columns
+        x = 0
+        while x < w {
+            at = first + x * columns / w
+            sums[at] = sums[at] + ((px[(y * w + x) * 4 + 3] as int) as float) / 255.0
+            seen[at] = seen[at] + 1.0
+            x = x + 1
+        }
+        y = y + 1
+    }
+    for k in 0..sums.len {
+        sums[k] = sums[k] / seen[k]
+    }
+    free(counts)
+    picture.dispose(image)
+    return shares
+}
+
+// How much of a particle's disc its picture hides in the mean at `life` of the
+// way through its flipbook, between two frames as it is drawn.
+fn covers(c: *Cover, life: float) -> float {
+    if c == null { return PLAIN }
+    frames = c.columns * c.rows
+    shares = (c.shares as float[])[0..frames]
+    at = core.clampf(life, 0.0, 1.0) * ((frames - 1) as float)
+    k = core.floor_of(at) as int
+    next = if k + 1 < frames { k + 1 } else { k }
+    share = shares[k] + (shares[next] - shares[k]) * (at - (k as float))
+    return core.clampf(share / DISC, 0.0, 0.98)
 }
 
 // Whether a model is a cloud of particles the grid takes.
@@ -231,11 +336,11 @@ gather(g: *AirGrid, models: ptr, eye: Vec3) -> bool {
         if shown <= 0 || apart(m.bounding_center.x, m.bounding_center.z, x, z) - m.bounding_radius > REACH { continue }
         points = (geometry.inst_point_data(m.instances) as f32[])[0..shown * geometry.POINT_FLOATS]
         travels = core.model_drifts(m)
-        // A disc `size` across of opacity `a` in the middle, thinner toward
-        // its rim, is half that in the mean (1 - r2 over a disc): the light
-        // it stops, by Beer and Lambert's law, is -ln(1 - a / 2) of what
-        // falls on its pi / 4 size2.
-        across = m.world_scale.x * m.world_scale.y * 0.7853981634 * stands_for
+        // A disc `size` across whose picture hides `c` of it in the mean, at
+        // opacity `a`: the light it stops, by Beer and Lambert's law, is
+        // -ln(1 - a c) of what falls on its pi / 4 size2.
+        across = m.world_scale.x * m.world_scale.y * DISC * stands_for
+        cover = cover_of(g, m)
         if across < 0.0 { across = 0.0 - across }
         // From a place of its own in each stream: many small ones, each of
         // them fewer than `step`, are then not all picked or all left out.
@@ -255,7 +360,7 @@ gather(g: *AirGrid, models: ptr, eye: Vec3) -> bool {
             at = place(m, points, here, travels)
             if apart(at.x, at.z, x, z) > REACH { continue }
             size = row[3] as float
-            stops = 0.0 - log(1.0 - 0.5 * opacity) * across * size * size
+            stops = 0.0 - log(1.0 - opacity * covers(cover, row[9] as float)) * across * size * size
             if g.laid == 0 || at.y < lowest { lowest = at.y }
             tall = size * m.world_scale.y
             one = puffs[g.laid * ROW..g.laid * ROW + ROW]

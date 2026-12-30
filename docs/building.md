@@ -366,6 +366,7 @@ to read them.
 | `AE3D_RAY_REFLECTIONS=32` | Vulkan ray-query reflection reach in world units. Zero disables local hits (engine default). |
 | `AE3D_REFLECTION_ROUGHNESS=0.4` | Perceptual roughness cutoff. The local hit fades into the probe or sky over the upper half of the range. |
 | `AE3D_RAY_AO=1` | ambient occlusion by ray in the screen-space pass's place |
+| `AE3D_SMOKE_LIGHT=0` | smoke lit evenly, without its own shade and its shadow on the ground |
 | `AE3D_GI=auto\|rt\|sky\|off` | the global illumination: the probes' (`rt`, where the GPU traces), the sky's light alone, none; `auto` the most the device does |
 | `AE3D_CLUSTERS=auto\|on\|off` | a big mesh drawn at the detail its distance needs, chosen on the device each frame ([rendering.md](rendering.md#the-cluster-cut)); `auto` wherever the device can |
 | `AE3D_DLSS=n` | DLSS at mode `n` (1 performance, 2 balanced, 3 quality, 4 ultra performance, 6 DLAA) |

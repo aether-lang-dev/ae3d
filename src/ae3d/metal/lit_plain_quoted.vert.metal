@@ -1070,6 +1070,7 @@ vertex ae_lit_plain_vertex_out ae_lit_plain_vertex_vertex(
     }
     float3 flip_next = float3(0.0, 0.0, -1.0);
     float2 tex_coord = inTexCoord;
+    float4 splat = float4(float3(1.0, 0.0, 0.0), 0.0);
     if (draw.instanced != 0 && draw.points != 0) {
         float4 point = ae3d_shaders_lit_drift_place(instanceModel[0], draw);
         particle_alpha = instanceExtras.x;
@@ -1117,6 +1118,7 @@ vertex ae_lit_plain_vertex_out ae_lit_plain_vertex_vertex(
             float sy = length(draw.model[1].xyz) * point.w;
             float sz = length(draw.model[2].xyz) * point.w;
             model_matrix = float4x4(float4(right * sx, 0.0), float4(up * sy, 0.0), float4(forward * sz, 0.0), float4(point.xyz + up * (sy * draw.lift), 1.0));
+            splat = float4(point.xyz + up * (sy * draw.lift), 0.5 * sy);
         }
         if (lands < 0.5 && draw.billboard != 3) {
             model_matrix = float4x4(float4(0.0), float4(0.0), float4(0.0), float4(point.xyz, 1.0));
@@ -1228,7 +1230,7 @@ vertex ae_lit_plain_vertex_out ae_lit_plain_vertex_vertex(
     ae_out.MaskUV = mask_uv;
     ae_out.ParticleAlpha = particle_alpha;
     ae_out.FlipNext = flip_next;
-    ae_out.Splat = float4(float3(1.0, 0.0, 0.0), 0.0);
+    ae_out.Splat = splat;
     ae_out.HookData = handed;
     ae_out.ae_position.y = -ae_out.ae_position.y;
     return ae_out;

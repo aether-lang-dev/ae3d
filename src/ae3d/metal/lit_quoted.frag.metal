@@ -391,22 +391,17 @@ static_assert(__builtin_offsetof(Grid, decals) == 104, "Grid.decals: std140");
 static_assert(__builtin_offsetof(Grid, decal_base) == 108, "Grid.decal_base: std140");
 static_assert(__builtin_offsetof(Grid, decal_words) == 112, "Grid.decal_words: std140");
 
-struct Weather {
-    int fog;
-    float fog_start;
-    float fog_end;
-    char ae_pad0[4];
-    packed_float3 fog_radiance;
-    float fog_intensity;
-    float4 fog_height;
+struct SmokeLight {
+    float4 across;
+    float4 up;
+    float4 toward;
+    float4 low[3];
 };
-static_assert(sizeof(Weather) == 48, "Weather: std140");
-static_assert(__builtin_offsetof(Weather, fog) == 0, "Weather.fog: std140");
-static_assert(__builtin_offsetof(Weather, fog_start) == 4, "Weather.fog_start: std140");
-static_assert(__builtin_offsetof(Weather, fog_end) == 8, "Weather.fog_end: std140");
-static_assert(__builtin_offsetof(Weather, fog_radiance) == 16, "Weather.fog_radiance: std140");
-static_assert(__builtin_offsetof(Weather, fog_intensity) == 28, "Weather.fog_intensity: std140");
-static_assert(__builtin_offsetof(Weather, fog_height) == 32, "Weather.fog_height: std140");
+static_assert(sizeof(SmokeLight) == 96, "SmokeLight: std140");
+static_assert(__builtin_offsetof(SmokeLight, across) == 0, "SmokeLight.across: std140");
+static_assert(__builtin_offsetof(SmokeLight, up) == 16, "SmokeLight.up: std140");
+static_assert(__builtin_offsetof(SmokeLight, toward) == 32, "SmokeLight.toward: std140");
+static_assert(__builtin_offsetof(SmokeLight, low) == 48, "SmokeLight.low: std140");
 
 struct Draw {
     float4x4 model;
@@ -485,6 +480,23 @@ static_assert(__builtin_offsetof(Draw, meadow_fade) == 432, "Draw.meadow_fade: s
 static_assert(__builtin_offsetof(Draw, meadow_root) == 448, "Draw.meadow_root: std140");
 static_assert(__builtin_offsetof(Draw, meadow_tip) == 464, "Draw.meadow_tip: std140");
 
+struct Weather {
+    int fog;
+    float fog_start;
+    float fog_end;
+    char ae_pad0[4];
+    packed_float3 fog_radiance;
+    float fog_intensity;
+    float4 fog_height;
+};
+static_assert(sizeof(Weather) == 48, "Weather: std140");
+static_assert(__builtin_offsetof(Weather, fog) == 0, "Weather.fog: std140");
+static_assert(__builtin_offsetof(Weather, fog_start) == 4, "Weather.fog_start: std140");
+static_assert(__builtin_offsetof(Weather, fog_end) == 8, "Weather.fog_end: std140");
+static_assert(__builtin_offsetof(Weather, fog_radiance) == 16, "Weather.fog_radiance: std140");
+static_assert(__builtin_offsetof(Weather, fog_intensity) == 28, "Weather.fog_intensity: std140");
+static_assert(__builtin_offsetof(Weather, fog_height) == 32, "Weather.fog_height: std140");
+
 struct Damage {
     int on;
     char ae_pad0[12];
@@ -545,12 +557,14 @@ struct CameraBlock {
     Grid grid;
     char ae_pad0[96];
     Reflections reflections;
+    SmokeLight smoke;
 };
-static_assert(sizeof(CameraBlock) == 1280, "CameraBlock: std140");
+static_assert(sizeof(CameraBlock) == 1376, "CameraBlock: std140");
 static_assert(__builtin_offsetof(CameraBlock, eye) == 0, "CameraBlock.eye: std140");
 static_assert(__builtin_offsetof(CameraBlock, cascades) == 288, "CameraBlock.cascades: std140");
 static_assert(__builtin_offsetof(CameraBlock, grid) == 608, "CameraBlock.grid: std140");
 static_assert(__builtin_offsetof(CameraBlock, reflections) == 832, "CameraBlock.reflections: std140");
+static_assert(__builtin_offsetof(CameraBlock, smoke) == 1280, "CameraBlock.smoke: std140");
 
 struct WorldBlock {
     WorldState world;
@@ -1122,6 +1136,67 @@ static float ae3d_shaders_lit_cloud_shadow(float3 world_pos, float2 drift, const
     float up = (1400.0 + (2600.0 - 1400.0) * 0.35 - world_pos.y) / max(sun.y, 0.05);
     float2 at = world_pos.xz + sun.xz * up;
     return 1.0 - 0.65 * ae3d_shaders_lit_cloud_coverage(at, world.cloud_cover, drift);
+}
+
+static float ae3d_shaders_lit_smoke_cell(int level_, float3 cell, const device float4* smoke_light) {
+    float3 kept = clamp(cell, float3(0.0), float3(62.999));
+    float3 low = floor(kept);
+    float3 part = kept - low;
+    int at = level_ * 262144 + (int(low.z) * 64 + int(low.y)) * 64 + int(low.x);
+    float4 pair = mix(smoke_light[at], smoke_light[(at + 64)], part.y);
+    return mix(mix(pair.x, pair.y, part.x), mix(pair.z, pair.w, part.x), part.z);
+}
+
+static float ae3d_shaders_lit_smoke_over(float3 p, float radius, constant SmokeLight& smoke, const device float4* smoke_light) {
+    float3 place = float3(dot(p, smoke.across.xyz), dot(p, smoke.up.xyz), dot(p, smoke.toward.xyz));
+    float depth = 0.0;
+    float left = 1.0;
+    for (int level_ = 0; level_ < 3; level_ += 1) {
+        float side = smoke.low[level_].w;
+        float3 cell = (place - smoke.low[level_].xyz) / side - float3(0.5);
+        float within = min(min(min(cell.x, cell.y), cell.z), 63.0 - max(max(cell.x, cell.y), cell.z));
+        if (within <= 0.0) {
+            continue;
+        }
+        float beyond = radius > 0.0 ? max(1.5 - radius / side, 0.0) : 0.0;
+        float share = left * min(within / 6.0, 1.0);
+        depth = depth + share * ae3d_shaders_lit_smoke_cell(level_, float3(cell.x, cell.y, cell.z + beyond), smoke_light);
+        left = left - share;
+        if (left <= 0.0) {
+            break;
+        }
+    }
+    return depth;
+}
+
+static float ae3d_shaders_lit_phase_of(float g, float along) {
+    float d = 1.0 + g * g - 2.0 * g * along;
+    return (1.0 - g * g) / (d * sqrt(d));
+}
+
+static float ae3d_shaders_lit_smoke_sent(float depth, float along) {
+    float once = 0.7 * ae3d_shaders_lit_phase_of(0.5, along) + 0.3 * ae3d_shaders_lit_phase_of(-0.3, along);
+    float again = 0.7 * ae3d_shaders_lit_phase_of(0.25, along) + 0.3 * ae3d_shaders_lit_phase_of(-0.15, along);
+    float often = 0.7 * ae3d_shaders_lit_phase_of(0.125, along) + 0.3 * ae3d_shaders_lit_phase_of(-0.075, along);
+    return (once * exp(-depth) + again * 0.5 * exp(-0.5 * depth) + often * 0.25 * exp(-0.25 * depth)) / 1.75;
+}
+
+static float2 ae3d_shaders_lit_smoke_lit(float4 ball, float3 sun, float cover, float3 FragPos, constant Eye& eye, constant SmokeLight& smoke, const device float4* smoke_light) {
+    if (ball.w <= 0.0) {
+        float before = ae3d_shaders_lit_smoke_over(FragPos, 0.0, smoke, smoke_light);
+        return float2(exp(-before), 0.4 + 0.6 * exp(-0.5 * before));
+    }
+    float3 view = normalize(FragPos - eye.position);
+    float3 beside = FragPos - ball.xyz;
+    float square = ball.w * ball.w;
+    float chord = sqrt(max(square - dot(beside, beside), 0.0));
+    float thick = -log(1.0 - min(cover, 0.98));
+    float3 seen = beside + view * (chord * (2.0 / (2.0 + thick) - 1.0));
+    float ahead = dot(seen, sun);
+    float leaving = sqrt(max(ahead * ahead - dot(seen, seen) + square, 0.0)) - ahead;
+    float own = thick * leaving / max(2.0 * chord, 0.6 * ball.w);
+    float depth = own + ae3d_shaders_lit_smoke_over(ball.xyz + seen + sun * leaving, ball.w, smoke, smoke_light);
+    return float2(ae3d_shaders_lit_smoke_sent(depth, dot(view, sun)), 0.4 + 0.6 * exp(-0.5 * depth));
 }
 
 static float3 ae3d_shaders_lit_kelvin_to_rgb(float kelvin_in) {
@@ -2310,7 +2385,7 @@ fragment ae_lit_frag_out ae_lit_fragment(
     ae_lit_in ae_in [[stage_in]],
     constant DrawBlock& ae_set0 [[buffer(0)]],
     constant CameraBlock& ae_set1 [[buffer(1)]],
-    constant WorldBlock& ae_set2 [[buffer(4)]],
+    constant WorldBlock& ae_set2 [[buffer(5)]],
     texture2d<float> colour_map [[texture(0)]], sampler ae_smp_colour_map [[sampler(0)]],
     texture2d<float> scene_depth [[texture(2)]], sampler ae_smp_scene_depth [[sampler(2)]],
     texture2d<float> shadow_map [[texture(7)]], sampler ae_smp_shadow_map [[sampler(7)]],
@@ -2327,6 +2402,7 @@ fragment ae_lit_frag_out ae_lit_fragment(
     texture2d<float> occlusion_map [[texture(9)]], sampler ae_smp_occlusion_map [[sampler(9)]],
     texture2d_array<float> reflection_maps [[texture(14)]], sampler ae_smp_reflection_maps [[sampler(14)]],
     const device float4* cluster_lights [[buffer(2)]],
+    const device float4* smoke_light [[buffer(4)]],
     const device float* cluster_words [[buffer(3)]]) {
     ae_lit_frag_out ae_out;
     float4 ae_frag_coord = ae_in.ae_frag_coord;
@@ -2354,6 +2430,7 @@ fragment ae_lit_frag_out ae_lit_fragment(
     constant ShadowCascades& cascades = ae_set1.cascades;
     constant Grid& grid = ae_set1.grid;
     constant Reflections& reflections = ae_set1.reflections;
+    constant SmokeLight& smoke = ae_set1.smoke;
     constant WorldState& world = ae_set2.world;
     constant Weather& weather = ae_set2.weather;
     if (ae3d_shaders_lit_clipped_away(BindPos, cut, ClipLimb)) {
@@ -2379,6 +2456,7 @@ fragment ae_lit_frag_out ae_lit_fragment(
         if (mist_cover < 0.00196) {
             discard_fragment();
         }
+        float mist_dense = mist_cover;
         mist_cover = mist_cover * ae3d_shaders_lit_soft_fade(material, eye, scene_depth, ae_smp_scene_depth, FragPos, ae_frag_coord);
         if (eye.capture == 1) {
             ae_out.out_colour = float4(mist.albedo, mist_cover);
@@ -2404,13 +2482,18 @@ fragment ae_lit_frag_out ae_lit_fragment(
             mist_open = ae3d_shaders_lit_lamp_shadow(grid.key_lamp, mist_up, FragPos, grid, cluster_lights, lamp_shadow_map, ae_smp_lamp_shadow_map, shading);
         }
         float mist_sunlit = world.cloud_shadow.x > 0.0 ? ae3d_shaders_lit_ground_cloud_shadow(FragPos, float2(world.cloud_drift.x, world.cloud_drift.y), world) : ae3d_shaders_lit_cloud_shadow(FragPos, float2(world.cloud_drift.z, world.cloud_drift.w), world);
+        float2 mist_lit = float2(1.0, 1.0);
+        if (smoke.across.w > 0.5 && world.light_count > 0 && world.lights[0].kind == 1) {
+            float4 mist_ball = draw.points != 0 && (draw.billboard == 1 || draw.billboard == 2) ? Splat : float4(0.0);
+            mist_lit = ae3d_shaders_lit_smoke_lit(mist_ball, normalize(world.lights[0].direction), mist_dense, FragPos, eye, smoke, smoke_light);
+        }
         float3 mist_lo = float3(0.0);
         for (int mist_gi = 0; mist_gi < 16; mist_gi += 1) {
             if (mist_gi >= world.light_count) {
                 break;
             }
             float3 mist_one = ae3d_shaders_lit_scattered_light(world.lights[mist_gi], FragPos);
-            mist_lo = mist_lo + (mist_gi == 0 ? mist_one * (mist_open * mist_sunlit) : mist_one);
+            mist_lo = mist_lo + (mist_gi == 0 ? mist_one * (mist_open * mist_sunlit * mist_lit.x) : mist_one);
         }
         if (grid.dims.w > 0.5) {
             int mist_cell = ae3d_shaders_lit_cluster_of(FragPos, grid, eye);
@@ -2437,7 +2520,7 @@ fragment ae_lit_frag_out ae_lit_fragment(
         if (material.emissive_map == 1 || material.emissive_map == 3) {
             mist_glow = mist_glow * emissive_map.sample(ae_smp_emissive_map, fragTexCoord).rgb;
         }
-        float3 mist_colour = mist.albedo * (mist_lo + mist_sky * mist.occlusion / 3.14159265) * material.exposure + mist_glow + mist.emissive;
+        float3 mist_colour = mist.albedo * (mist_lo + mist_sky * (mist.occlusion * mist_lit.y) / 3.14159265) * material.exposure + mist_glow + mist.emissive;
         if (weather.fog != 0) {
             float mist_reach = length(FragPos - eye.position);
             if (weather.fog_height.y > 0.0) {
@@ -2472,6 +2555,9 @@ fragment ae_lit_frag_out ae_lit_fragment(
             blade_shaded = ae3d_shaders_lit_lamp_shadow(grid.key_lamp, float3(0.0, 1.0, 0.0), FragPos, grid, cluster_lights, lamp_shadow_map, ae_smp_lamp_shadow_map, shading);
         }
         float blade_sunlit = ae3d_shaders_lit_cloud_shadow(FragPos, float2(world.cloud_drift.z, world.cloud_drift.w), world);
+        if (smoke.across.w > 0.5 && world.light_count > 0 && world.lights[0].kind == 1) {
+            blade_sunlit = blade_sunlit * exp(-0.7 * ae3d_shaders_lit_smoke_over(FragPos, 0.0, smoke, smoke_light));
+        }
         float3 blade_lo = float3(0.0);
         for (int blade_gi = 0; blade_gi < 16; blade_gi += 1) {
             if (blade_gi >= world.light_count) {
@@ -2854,6 +2940,9 @@ fragment ae_lit_frag_out ae_lit_fragment(
         }
     }
     float sunlit = world.cloud_shadow.x > 0.0 ? ae3d_shaders_lit_ground_cloud_shadow(FragPos, float2(world.cloud_drift.x, world.cloud_drift.y), world) : ae3d_shaders_lit_cloud_shadow(FragPos, float2(world.cloud_drift.z, world.cloud_drift.w), world);
+    if (smoke.across.w > 0.5 && world.light_count > 0 && world.lights[0].kind == 1) {
+        sunlit = sunlit * exp(-0.7 * ae3d_shaders_lit_smoke_over(FragPos, 0.0, smoke, smoke_light));
+    }
     if (px_on && material.parallax_steps.z > 0.5 && world.light_count > 0 && world.lights[0].kind == 1) {
         shaded = shaded * ae3d_shaders_lit_parallax_shadow(px_layered, px_w, px, uv_dx, uv_dy, normalize(Normal), normalize(world.lights[0].direction), pos_dx, pos_dy, surface_map, ae_smp_surface_map, layer_maps, ae_smp_layer_maps, material);
     }
