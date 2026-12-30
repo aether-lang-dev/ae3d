@@ -50,6 +50,7 @@ typedef struct {
 } shim_calls;
 
 static shim_calls g_shim;
+static int (*g_latency_message)(void);  /* a shim built before it was there is as good without */
 static int g_here;                 /* the shim is loaded and whole */
 static const char *g_why = NOT_BUILT;
 
@@ -116,6 +117,8 @@ static int shim(void) {
         }
     }
     memcpy(&g_shim, calls, sizeof(g_shim));
+    calls[0] = GetProcAddress(found, "ae3d_dlss_latency_message");
+    memcpy(&g_latency_message, calls, sizeof(g_latency_message));
     g_here = 1;
     return 1;
 }
@@ -159,6 +162,7 @@ int ae3d_dlss_latency_installed(const char *directory) { return shim() ? g_shim.
 int ae3d_dlss_latency_supported(void *vk_physical_device) { return g_here ? g_shim.latency_supported(vk_physical_device) : 0; }
 int ae3d_dlss_latency_options(int level, unsigned limit_us) { return g_here ? g_shim.latency_options(level, limit_us) : 0; }
 int ae3d_dlss_latency_sleep(void) { return g_here ? g_shim.latency_sleep() : 0; }
+int ae3d_dlss_latency_message(void) { return g_here && g_latency_message ? g_latency_message() : 0; }
 int ae3d_dlss_latency_mark(int marker) { return g_here ? g_shim.latency_mark(marker) : 0; }
 double ae3d_dlss_latency_ms(void) { return g_here ? g_shim.latency_ms() : 0.0; }
 int ae3d_dlss_frames_installed(const char *directory) { return shim() ? g_shim.frames_installed(directory) : 0; }

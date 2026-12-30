@@ -174,7 +174,8 @@ enum {
     AE3D_DLSS_MARK_SUBMIT_START = 2,
     AE3D_DLSS_MARK_SUBMIT_END = 3,
     AE3D_DLSS_MARK_PRESENT_START = 4,
-    AE3D_DLSS_MARK_PRESENT_END = 5
+    AE3D_DLSS_MARK_PRESENT_END = 5,
+    AE3D_DLSS_MARK_PING = 8
 };
 
 /* 1 when its files are beside the runtime's. Loads nothing. */
@@ -193,6 +194,12 @@ int ae3d_dlss_latency_options(int level, unsigned limit_us);
    ae3d_dlss_begin_frame, each frame, at level 0 too. */
 int ae3d_dlss_latency_sleep(void);
 int ae3d_dlss_latency_mark(int marker);
+
+/* The number of the Windows message the driver's own overlay sends the program
+   now and then, to be answered with AE3D_DLSS_MARK_PING in the frame that read
+   it: what it times a click by. 0 where there is none, which an ae3d_dlss.dll
+   from before this call has too. */
+int ae3d_dlss_latency_message(void);
 
 /* The last frames' mean from the start of their simulation to the end of the
    device's work on them, in milliseconds; 0 where there is none to tell. */

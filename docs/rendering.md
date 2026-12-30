@@ -2434,6 +2434,14 @@ to show it is not in it. `AE3D_LOW_LATENCY=0` times a run without holding
 anything back, for the other half of a comparison; a profiled run prints
 `profile input_age_ms` at its end.
 
+The driver's own overlay also shows how long a click takes to be a picture. It
+sends the program a Windows message now and then, and the frame that reads it
+answers (#2015): with a level in force the engine waits for that message, and
+with none it hooks nothing. An `ae3d_dlss.dll` built before this works as it
+did, with no answer. Any part of a program can wait for a message of Windows'
+by its number: `platform.on_message(number, heard, context)` is called as
+`platform.poll_events` comes to it.
+
 ### Frame generation
 
 Two frames that were drawn, their depth and how each pixel moved between them

@@ -57,6 +57,7 @@ static PFun_slReflexGetState *p_slReflexGetState;
 static PFun_slReflexSleep *p_slReflexSleep;
 static PFun_slReflexSetOptions *p_slReflexSetOptions;
 static PFun_slPCLSetMarker *p_slPCLSetMarker;
+static PFun_slPCLGetState *p_slPCLGetState;
 static int g_wanted;                /* AE3D_DLSS_WANT_*, before the load */
 static bool g_latency_asked;        /* its plugins were asked for with the runtime */
 static PFun_slSetFeatureLoaded *p_slSetFeatureLoaded;
@@ -628,6 +629,18 @@ extern "C" int ae3d_dlss_latency_mark(int marker) {
     return 1;
 }
 
+extern "C" int ae3d_dlss_latency_message(void) {
+    sl::PCLState state{};
+    if (!g_ready || !g_latency_asked) return 0;
+    if (!p_slPCLGetState &&
+        p_slGetFeatureFunction(sl::kFeaturePCL, "slPCLGetState", (void *&)p_slPCLGetState) != sl::Result::eOk) {
+        p_slPCLGetState = NULL;
+        return 0;
+    }
+    state.statsWindowMessage = 0;
+    return p_slPCLGetState(state) == sl::Result::eOk ? (int)state.statsWindowMessage : 0;
+}
+
 extern "C" double ae3d_dlss_latency_ms(void) {
     static sl::ReflexState state;
     double total = 0.0;
@@ -799,6 +812,7 @@ extern "C" void ae3d_dlss_shutdown(void) {
     p_slReflexSleep = NULL;
     p_slReflexSetOptions = NULL;
     p_slPCLSetMarker = NULL;
+    p_slPCLGetState = NULL;
     g_latency_asked = false;
     p_slDLSSGSetOptions = NULL;
     p_slDLSSGGetState = NULL;
