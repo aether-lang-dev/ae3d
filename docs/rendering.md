@@ -459,18 +459,22 @@ oak does. One atlas holds the colour and the share of the texel covered, the
 other the normal and the depth. Texels nothing covers carry what is nearest
 them, so no filter or mip brings a foreign colour into an edge.
 
-**Light and roughness by texel.** A third atlas is made only for a model that
-needs one: its colour is the light the surface gives of itself (`emissive` and
-its map) over the brightest there is, its alpha the roughness, the map's
-counted. A block with lit windows has it as fine as the others; a model that
-gives no light, and whose surfaces are 0.1 apart in roughness or have a map of
-it, at half the texels each way; any other has none, and one roughness, the
-mean. `impostor.matter_size` is its texels a side, 0 for none.
+**Light, roughness and metallic by texel.** A third atlas is made only for a
+model that needs one: its colour is the light the surface gives of itself
+(`emissive` and its map) over the brightest there is, its alpha the roughness,
+the map's counted. A block with lit windows has it as fine as the others. A
+model that gives no light, and whose surfaces are 0.1 apart in roughness or in
+metallic or have a map of them, has it at half the texels each way, with the
+metallic in its red. Any other has none. What no atlas holds is one mean over
+the whole, by the area of each surface and through the maps of roughness and
+metallic: both of them where there is no third atlas, the metallic where there
+is light in it, and always the specular, the porosity and the light that comes
+through. `impostor.matter_size` is its texels a side, 0 for none.
 
 **The budget.** A kind of model is 1536 by 1536 texels twice, 6.3 MB on the
 device in blocks with their mips (`impostor.bytes`); a wood of eight kinds is
 50 MB however many trees it has. The third atlas adds 0.8 MB for roughness
-and 3.1 MB for light. `--views` and `--cell` trade it: the size
+and metallic and 3.1 MB for light. `--views` and `--cell` trade it: the size
 goes with the square of each, the error in metres with one over the cell.
 
 **Drawn.** The sheet is turned to the eye and pushed in and out by the depth
@@ -483,7 +487,7 @@ as the camera goes round. This is the octahedral impostor
 describe, with four things of its own:
 
 - **The light is the scene's.** The hook gives the lit shader an albedo, a
-  normal, a roughness and a place, and the shader does the rest, so the sun,
+  normal, a roughness, a metallic and a place, and the shader does the rest, so the sun,
   the sky, wetness, clouds, fog and the shadows of other things fall on it by
   the same code as on the model. The key light's shadow is looked up where
   the model's surface is, not on the sheet
