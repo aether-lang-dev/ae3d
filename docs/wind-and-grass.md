@@ -140,7 +140,12 @@ grass.grass_field_free(e, f)
   by default. The sun on a blade's far side comes out on the near one, 0.67 of
   what it would reflect, as measured in grass (Sellers, 1985), so a field looked
   at toward the sun glows where it was black;
-  `grass_field_set_translucency(f, share)` sets another, 0 for none.
+  `grass_field_set_translucency(f, share)` sets another, 0 for none. Toward a
+  sun 40 degrees up the darkest tenth of a lawn's blades stands at 92 of 255 in
+  green against a median of 115, where without it it was 48 against 75; from the
+  sun's side, 128 against 151, the lawn stays as it was:
+
+  ![A lawn looked at toward the sun, without and with the light through its blades](images/grass-toward-sun.webp)
 - **Levels of detail.** Cells of 2 m, 4 m and 8 m, each of 128 blades: four
   times fewer a square metre at each step out, each four times wider, so the
   clumps far off cover the ground the blades near do. A cell is drawn at the
