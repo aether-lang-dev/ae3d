@@ -153,6 +153,9 @@ grass.grass_field_free(e, f)
   the ground seen from above, and the coarsest level is what a builder's
   camera sees of the whole field. Past `fade_start` the blades shorten into the
   ground, gone by `fade_end` (240 m and 300 m, `grass_field_set_fade`).
+  Both are for a lens of 45 degrees up and down, or a wider one. A longer lens
+  puts them as many times as far as it magnifies, so the grass ends where a
+  blade is as small in the picture, not across the middle of it.
 - **The budget.** `grass_field_set_budget(f, blades)`, 64,000 by default:
   past it the levels are coarsened, never within 12 m of the camera, and with
   every cell at the coarsest that level is thinned at random until the
@@ -188,7 +191,8 @@ the eye and a few numbers, and nothing of a blade comes back. OpenGL 4.1 has
 no compute and keeps the cells.
 
 - **Placement.** A workgroup a 4 m tile of the square round the eye the fade
-  reaches; a tile out of the view is dropped whole. A tile's blades are
+  reaches, in the strips of it the view crosses; a tile out of the view is
+  dropped whole. A tile's blades are
   `grass_field_set_blades_per_metre` (48 by default) a square metre at
   their densest, each from its hash and the map under it: its root and
   ground, the density's share and the clearings as the cells had them.

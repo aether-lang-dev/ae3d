@@ -837,6 +837,10 @@ static float3 ae3d_shaders_lit_fog_light(float3 toward, constant Weather& climat
     return mix(climate.fog_radiance, ae3d_shaders_lit_sky_reflection(normalize(float3(ahead.x, height, ahead.z)), wide, sky_light_map, ae_smp_sky_light_map), climate.fog_height.w);
 }
 
+static float4 ae3d_shaders_skydome_of_most(float2 v, float cover) {
+    return float4(float3(v.x, v.y, 0.0), cover > 0.5 ? 1.0 : 0.0);
+}
+
 static float2 ae3d_shaders_skydome_velocity(float4 now, float4 prev, float2 nudge) {
     if (now.w <= 0.0 || prev.w <= 0.0) {
         return float2(0.0);
@@ -1125,6 +1129,6 @@ fragment ae_sea_frag_out ae_sea_fragment(
     }
     float alpha = clamp(cover, 0.001, 0.98);
     ae_out.out_colour = float4(lit / alpha, alpha * visibility);
-    ae_out.out_velocity = float4(ae3d_shaders_skydome_velocity(clip_now, clip_prev, eye.jitter), 0.0, 0.0);
+    ae_out.out_velocity = ae3d_shaders_skydome_of_most(ae3d_shaders_skydome_velocity(clip_now, clip_prev, eye.jitter), alpha * visibility);
     return ae_out;
 }

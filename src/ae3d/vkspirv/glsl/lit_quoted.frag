@@ -652,6 +652,10 @@ float ae3d_shaders_lit_soft_fade() {
     return clamp(min(gap, out_ * 3.0) / material.soft, 0.0, 1.0);
 }
 
+vec4 ae3d_shaders_lit_of_most(vec2 v, float cover) {
+    return vec4(vec3(v.x, v.y, 0.0), cover > 0.5 ? 1.0 : 0.0);
+}
+
 float ae3d_shaders_lit_cascade_lit(int c, vec3 surface, vec3 to_light, float slope, vec3 frag_pos) {
     float texel_metres = cascades.texel_world[c];
     float radius = max(shading.shadow_softness, 1.0);
@@ -2239,7 +2243,7 @@ vec4 ae3d_shaders_lit_guide_facing(vec3 n, float rough, vec3 f0, float f90, floa
     return vec4(n, rough);
 }
 layout(location = 0) out vec4 out_colour;
-layout(location = 1) out vec2 out_velocity;
+layout(location = 1) out vec4 out_velocity;
 layout(location = 2) out vec4 out_diffuse_of;
 layout(location = 3) out vec4 out_mirror_of;
 layout(location = 4) out vec4 out_facing;
@@ -2273,7 +2277,7 @@ void main() {
         mist_cover = mist_cover * ae3d_shaders_lit_soft_fade();
         if (eye.capture == 1) {
             out_colour = vec4(mist.albedo, mist_cover);
-            out_velocity = moved;
+            out_velocity = ae3d_shaders_lit_of_most(moved, mist_cover);
             out_diffuse_of = vec4(0.0);
             out_mirror_of = vec4(0.0);
             out_facing = vec4(0.0);
@@ -2282,7 +2286,7 @@ void main() {
         }
         if (eye.capture == 2) {
             out_colour = vec4(mist_up * 0.5 + vec3(0.5), 1.0);
-            out_velocity = moved;
+            out_velocity = ae3d_shaders_lit_of_most(moved, 1.0);
             out_diffuse_of = vec4(0.0);
             out_mirror_of = vec4(0.0);
             out_facing = vec4(0.0);
@@ -2292,7 +2296,7 @@ void main() {
         if (eye.capture == 3) {
             vec2 mist_shown = moved * eye.screen_size / 200.0 + vec2(0.5);
             out_colour = vec4(vec3(mist_shown.x, mist_shown.y, 0.0), 1.0);
-            out_velocity = moved;
+            out_velocity = ae3d_shaders_lit_of_most(moved, 1.0);
             out_diffuse_of = vec4(0.0);
             out_mirror_of = vec4(0.0);
             out_facing = vec4(0.0);
@@ -2363,7 +2367,7 @@ void main() {
             mist_colour = mix(mist_colour, ae3d_shaders_lit_fog_light(FragPos - eye.position), clamp(mist_haze, 0.0, 1.0));
         }
         out_colour = vec4(mist_colour, mist_cover);
-        out_velocity = moved;
+        out_velocity = ae3d_shaders_lit_of_most(moved, mist_cover);
         out_diffuse_of = vec4(0.0);
         out_mirror_of = vec4(0.0);
         out_facing = vec4(0.0);
@@ -2376,7 +2380,7 @@ void main() {
         vec3 blade_albedo = material.diffuse * texture(colour_map, fragTexCoord).rgb * InstanceColor;
         if (eye.capture == 1) {
             out_colour = vec4(blade_albedo, 1.0);
-            out_velocity = moved;
+            out_velocity = ae3d_shaders_lit_of_most(moved, 1.0);
             out_diffuse_of = vec4(0.0);
             out_mirror_of = vec4(0.0);
             out_facing = vec4(0.0);
@@ -2385,7 +2389,7 @@ void main() {
         }
         if (eye.capture == 2) {
             out_colour = vec4(blade_n * 0.5 + vec3(0.5), 1.0);
-            out_velocity = moved;
+            out_velocity = ae3d_shaders_lit_of_most(moved, 1.0);
             out_diffuse_of = vec4(0.0);
             out_mirror_of = vec4(0.0);
             out_facing = vec4(0.0);
@@ -2447,7 +2451,7 @@ void main() {
         }
         float blade_film = eye.film != 0 ? 0.0 : 1.0;
         out_colour = vec4(blade_colour, blade_film);
-        out_velocity = moved;
+        out_velocity = ae3d_shaders_lit_of_most(moved, 1.0);
         out_diffuse_of = vec4(blade_albedo, 1.0);
         out_mirror_of = vec4(0.0);
         out_facing = vec4(blade_n, 1.0);
@@ -2511,7 +2515,7 @@ void main() {
         float heat = clamp(tex_colour.x * InstanceColor.x, 0.0, 1.0);
         vec3 glowing = ae3d_shaders_lit_black_body(heat * material.fire) * (heat * heat * heat * heat) * max(material.exposure * 0.1, 1.0);
         out_colour = vec4(glowing * material.diffuse, tex_colour.w * material.alpha * ParticleAlpha * ae3d_shaders_lit_soft_fade());
-        out_velocity = moved;
+        out_velocity = ae3d_shaders_lit_of_most(moved, 1.0);
         out_diffuse_of = vec4(vec3(0.5), 1.0);
         out_mirror_of = vec4(0.0);
         out_facing = vec4(0.0);
@@ -2521,7 +2525,7 @@ void main() {
     if (material.exposure > 10.0) {
         float glow_alpha = blend_kind != 0 ? tex_colour.w * material.alpha * ParticleAlpha * ae3d_shaders_lit_soft_fade() : 1.0;
         out_colour = vec4(material.diffuse * tex_colour.rgb * InstanceColor * (material.exposure * 0.1), glow_alpha);
-        out_velocity = moved;
+        out_velocity = ae3d_shaders_lit_of_most(moved, 1.0);
         out_diffuse_of = vec4(vec3(0.5), 1.0);
         out_mirror_of = vec4(0.0);
         out_facing = vec4(0.0);
@@ -2578,7 +2582,7 @@ void main() {
     }
     if (eye.capture == 1) {
         out_colour = vec4(mix(material.diffuse * tex_colour.rgb * InstanceColor, second.colour, second.share), tex_colour.w);
-        out_velocity = moved;
+        out_velocity = ae3d_shaders_lit_of_most(moved, 1.0);
         out_diffuse_of = vec4(0.0);
         out_mirror_of = vec4(0.0);
         out_facing = vec4(0.0);
@@ -2587,7 +2591,7 @@ void main() {
     }
     if (eye.capture == 2) {
         out_colour = vec4(norm * 0.5 + vec3(0.5), 1.0);
-        out_velocity = moved;
+        out_velocity = ae3d_shaders_lit_of_most(moved, 1.0);
         out_diffuse_of = vec4(0.0);
         out_mirror_of = vec4(0.0);
         out_facing = vec4(0.0);
@@ -2597,7 +2601,7 @@ void main() {
     if (eye.capture == 3) {
         vec2 shown = moved * eye.screen_size / 200.0 + vec2(0.5);
         out_colour = vec4(vec3(shown.x, shown.y, 0.0), 1.0);
-        out_velocity = moved;
+        out_velocity = ae3d_shaders_lit_of_most(moved, 1.0);
         out_diffuse_of = vec4(0.0);
         out_mirror_of = vec4(0.0);
         out_facing = vec4(0.0);
@@ -2937,7 +2941,7 @@ void main() {
         final_alpha = ae3d_shaders_film_film_pack((1.0 - material.porosity) * level * level, mirrored / max(ae3d_shaders_lit_luminance(colour), 0.000001));
     }
     out_colour = vec4(min(colour, vec3(65504.0)), final_alpha);
-    out_velocity = moved;
+    out_velocity = ae3d_shaders_lit_of_most(moved, final_alpha);
     out_diffuse_of = vec4(albedo * (1.0 - metal), 1.0);
     out_mirror_of = vec4(ae3d_shaders_lit_guide_mirror(f0, f90, adjusted, ndotv, coat, coat_rough, coat_n, view_dir), 1.0);
     out_facing = ae3d_shaders_lit_guide_facing(norm, adjusted, f0, f90, ndotv, coat, coat_rough, coat_n, view_dir);
