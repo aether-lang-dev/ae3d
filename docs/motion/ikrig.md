@@ -137,7 +137,17 @@ animator.set_beside(a, kept)                           // after the body and the
 - **What gives.** The trunk bends and turns, the hips go over the feet, the neck turns, an arm on its mark swivels round the line from its shoulder to its wrist, a thigh round its leg's. A hand on a mark of the world stays on it and a foot where it stands, both to their turn. Of all the ways out it takes the one that moves the least mass the least, each turn weighed by the inertia it carries, so an elbow gives before the trunk and the trunk before the hips.
 - **Step to step** it starts from the last answer drawn back toward the pose asked, on the hands' spring, and goes only as far as the solids ask. A way out is kept while it serves, and gone, the figure eases back.
 - **What the game says**: `beside_ignore(b, o)` passes a thing over (a stool it sits on, a thing it holds), `beside_name(b, o)` reads only what is named, `beside_seen(b)` is an overlap query's settings (layers, still or moving), `beside_set_on(b, false)` eases it off.
-- **What the game reads**: `beside_depth` (metres still in after all it could do, 0 clear), `beside_part` and `beside_part_name`, `beside_part_depth`, `beside_point`, `beside_way`, `beside_object`. A depth left means no pose does it from there: only another place to work from does.
+- **What the game reads**: `beside_depth` (metres still in after all it could do, 0 clear), `beside_part` and `beside_part_name`, `beside_part_depth`, `beside_point`, `beside_way`, `beside_object`, `beside_hand_short`. A depth left means no pose does it from there: only another place to work from does.
+- **A hand whose arm cannot be there** stops where the arm meets the solid, and no touch of it pushes the body by more than 3 cm. `beside_hand_short(b, side)` is how far it is off its mark, and it goes back once it can.
+- **Measured** (`test_beside_solids`, the UE5 mannequin, 60 Hz, 2026-12-29; the most over each scene; the costs on a busy machine, the arm's push at 0.1 and the ring 15 cm off):
+
+| | flesh in, off and on | drawn skin in | palms off, on | fastest joint, no solid and on | cost |
+|---|---|---|---|---|---|
+| kneeling, hands on a ring 10 cm off a box's side | 34.9, 0 mm | 35.4, 1.7 mm | 0.00006 mm | 22.9, 22.9 rad/s | 23.3 µs |
+| bent over a box's edge, hands 0.5 m in | 131.5, 1.9 mm | 59.8, 8.5 mm | 2.3 mm | 26.4, 37.8 rad/s | 31.8 µs |
+| that box moved 0.2 m at it at 0.3 m/s | 177.3, 5.9 mm | 59.9, 14 mm | 1.6 mm | 188, 188 rad/s | |
+
+  Beside one body of 101 hulls, 18 of them near, 27 µs; with only the ground near, 12 µs. The bent and the moved scenes are over what is asked of them (#2142, #2143), and the 188 rad/s is there with no solid (#2144).
 - **What bears it** (the ground under a knee, a seat under its thighs) is not taken out of it and not told of; it only goes no deeper.
 
 ## What it is held to
