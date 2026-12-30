@@ -47,6 +47,20 @@ static inline WorldLight ae_make_WorldLight(float3 position, float3 colour, floa
     return ae_r;
 }
 
+struct Wounds {
+    int count;
+    char ae_pad0[12];
+    float4 data[96];
+    float4 layers[4];
+    float core;
+    char ae_pad1[12];
+};
+static_assert(sizeof(Wounds) == 1632, "Wounds: std140");
+static_assert(__builtin_offsetof(Wounds, count) == 0, "Wounds.count: std140");
+static_assert(__builtin_offsetof(Wounds, data) == 16, "Wounds.data: std140");
+static_assert(__builtin_offsetof(Wounds, layers) == 1552, "Wounds.layers: std140");
+static_assert(__builtin_offsetof(Wounds, core) == 1616, "Wounds.core: std140");
+
 struct Cut {
     int on;
     char ae_pad0[12];
@@ -88,20 +102,6 @@ static_assert(__builtin_offsetof(Cut, fade_turn) == 80, "Cut.fade_turn: std140")
 static_assert(__builtin_offsetof(Cut, section_on) == 84, "Cut.section_on: std140");
 static_assert(__builtin_offsetof(Cut, section_plane) == 96, "Cut.section_plane: std140");
 static_assert(__builtin_offsetof(Cut, section_cap) == 112, "Cut.section_cap: std140");
-
-struct Wounds {
-    int count;
-    char ae_pad0[12];
-    float4 data[96];
-    float4 layers[4];
-    float core;
-    char ae_pad1[12];
-};
-static_assert(sizeof(Wounds) == 1632, "Wounds: std140");
-static_assert(__builtin_offsetof(Wounds, count) == 0, "Wounds.count: std140");
-static_assert(__builtin_offsetof(Wounds, data) == 16, "Wounds.data: std140");
-static_assert(__builtin_offsetof(Wounds, layers) == 1552, "Wounds.layers: std140");
-static_assert(__builtin_offsetof(Wounds, core) == 1616, "Wounds.core: std140");
 
 struct Eye {
     float4x4 view_projection;
@@ -764,6 +764,38 @@ struct ae_lit_frag_out {
     float4 out_velocity [[color(1)]];
 };
 
+static float3 ae3d_shaders_lit_wound_unturn(float4 q, float3 v) {
+    float3 u = -q.xyz;
+    float3 t = cross(u, v) * 2.0;
+    return v + t * q.w + cross(u, t);
+}
+
+static float ae3d_shaders_lit_wound_depth(float3 p, constant Wounds& wounds) {
+    float best = 2.0;
+    for (int i = 0; i < 32; i += 1) {
+        if (i >= wounds.count) {
+            break;
+        }
+        if (wounds.data[i * 3].w > 0.5) {
+            continue;
+        }
+        float3 r = max(wounds.data[i * 3 + 1].xyz, float3(0.0001));
+        float3 local = ae3d_shaders_lit_wound_unturn(wounds.data[i * 3 + 2], p - wounds.data[i * 3].xyz) / r;
+        best = min(best, length(local));
+    }
+    return best;
+}
+
+static bool ae3d_shaders_lit_left_out(bool gone) {
+    if (((gone ? 0.0 : 1.0) + abs(dfdx(gone ? 0.0 : 1.0)) + abs(dfdy((gone ? 0.0 : 1.0) + abs(dfdx(gone ? 0.0 : 1.0)))) == 0.0)) {
+        discard_fragment();
+    }
+    if (gone) {
+        discard_fragment();
+    }
+    return gone;
+}
+
 static float ae3d_shaders_lit_clip_hash(float3 p_in) {
     float3 p0 = fract(p_in * 0.3183099 + float3(0.71, 0.113, 0.419));
     float3 p = p0 * 17.0;
@@ -809,28 +841,6 @@ static bool ae3d_shaders_lit_sectioned_away(float3 FragPos, constant Cut& cut) {
         return false;
     }
     return dot(cut.section_plane.xyz, FragPos) > cut.section_plane.w;
-}
-
-static float3 ae3d_shaders_lit_wound_unturn(float4 q, float3 v) {
-    float3 u = -q.xyz;
-    float3 t = cross(u, v) * 2.0;
-    return v + t * q.w + cross(u, t);
-}
-
-static float ae3d_shaders_lit_wound_depth(float3 p, constant Wounds& wounds) {
-    float best = 2.0;
-    for (int i = 0; i < 32; i += 1) {
-        if (i >= wounds.count) {
-            break;
-        }
-        if (wounds.data[i * 3].w > 0.5) {
-            continue;
-        }
-        float3 r = max(wounds.data[i * 3 + 1].xyz, float3(0.0001));
-        float3 local = ae3d_shaders_lit_wound_unturn(wounds.data[i * 3 + 2], p - wounds.data[i * 3].xyz) / r;
-        best = min(best, length(local));
-    }
-    return best;
 }
 
 static float2 ae3d_shaders_lit_velocity(float4 now, float4 prev, float2 nudge) {
@@ -2791,16 +2801,8 @@ fragment ae_lit_frag_out ae_lit_fragment(
     constant SmokeLight& smoke = ae_set1.smoke;
     constant WorldState& world = ae_set2.world;
     constant Weather& weather = ae_set2.weather;
-    if (ae3d_shaders_lit_clipped_away(BindPos, cut, ClipLimb)) {
-        discard_fragment();
-    }
-    if (ae3d_shaders_lit_faded_out(ae_frag_coord.xy, cut) || ae3d_shaders_lit_sectioned_away(FragPos, cut)) {
-        discard_fragment();
-    }
     float wound_at = wounds.count > 0 ? ae3d_shaders_lit_wound_depth(BindPos, wounds) : 2.0;
-    if (wound_at < wounds.core) {
-        discard_fragment();
-    }
+    bool gone = ae3d_shaders_lit_left_out(ae3d_shaders_lit_clipped_away(BindPos, cut, ClipLimb) || ae3d_shaders_lit_faded_out(ae_frag_coord.xy, cut) || ae3d_shaders_lit_sectioned_away(FragPos, cut) || wound_at < wounds.core);
     float2 moved = ae3d_shaders_lit_velocity(ClipNow, ClipPrev, eye.jitter);
     int blend_kind = ae3d_shaders_lit_blended() ? material.blend : 0;
     if (blend_kind != 0 && material.soft != 0.0 && material.fire <= 0.0 && material.exposure <= 10.0) {
@@ -3051,8 +3053,8 @@ fragment ae_lit_frag_out ae_lit_fragment(
             tex_colour = mix(tex_colour, colour_map.sample(ae_smp_colour_map, FlipNext.xy), FlipNext.z);
         }
     }
-    if (material.cutout > 0.0 && ae3d_shaders_lit_cut_away(tex_colour.w, blend_kind, uv, float2(float(colour_map.get_width()), float(colour_map.get_height())), ae_frag_coord.xy, material, BindPos, cut)) {
-        discard_fragment();
+    if (material.cutout > 0.0) {
+        gone = ae3d_shaders_lit_left_out(ae3d_shaders_lit_cut_away(tex_colour.w, blend_kind, uv, float2(float(colour_map.get_width()), float(colour_map.get_height())), ae_frag_coord.xy, material, BindPos, cut) || gone);
     }
     float detail_weight = 0.0;
     if (material.detail_scale > 0.0 && tri_on == 0 && (material.layers == 0 || material.triplanar <= 0.0)) {
@@ -3083,9 +3085,7 @@ fragment ae_lit_frag_out ae_lit_fragment(
     coat_rough = clamp(coat_rough, 0.03, 1.0);
     float normal_variance = 0.0;
     if (draw.impostor != 0) {
-        if (tex_colour.w < 0.5) {
-            discard_fragment();
-        }
+        gone = ae3d_shaders_lit_left_out(gone || tex_colour.w < 0.5);
         float3 facing = normalize(Normal);
         float3 baked = normal_map.sample(ae_smp_normal_map, uv).xyz * 2.0 - float3(1.0);
         norm = normalize(facing * baked.x + float3(0.0, baked.y, 0.0) + float3(-facing.z, 0.0, facing.x) * baked.z);
@@ -3249,8 +3249,8 @@ fragment ae_lit_frag_out ae_lit_fragment(
         shadow_at = looked_up.position;
         shadow_face = looked_up.face;
     }
-    if (draw.points != 0 && blend_kind == 1 && own_alpha * material.alpha * ParticleAlpha < 0.00196) {
-        discard_fragment();
+    if (draw.points != 0 && blend_kind == 1) {
+        gone = ae3d_shaders_lit_left_out(gone || own_alpha * material.alpha * ParticleAlpha < 0.00196);
     }
     float4 told = float4(float3(1.0), 1.0);
     float own_layer = material.anisotropy.w > 7.5 ? 8.0 : 0.0;

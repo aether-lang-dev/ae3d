@@ -14,6 +14,12 @@ struct WorldLight {
     float cos_outer;
     float cos_inner;
 };
+struct Wounds {
+    int count;
+    vec4 data[96];
+    vec4 layers[4];
+    float core;
+};
 struct Cut {
     int on;
     vec4 plane;
@@ -33,12 +39,6 @@ struct Cut {
     int section_on;
     vec4 section_plane;
     vec4 section_cap;
-};
-struct Wounds {
-    int count;
-    vec4 data[96];
-    vec4 layers[4];
-    float core;
 };
 struct Eye {
     mat4 view_projection;
@@ -470,6 +470,40 @@ layout(location = 12) in vec3 FlipNext;
 layout(location = 13) in vec4 Splat;
 layout(location = 14) in vec4 HookData;
 
+bool ae_gone = false;
+
+vec3 ae3d_shaders_lit_wound_unturn(vec4 q, vec3 v) {
+    vec3 u = -q.xyz;
+    vec3 t = cross(u, v) * 2.0;
+    return v + t * q.w + cross(u, t);
+}
+
+float ae3d_shaders_lit_wound_depth(vec3 p) {
+    float best = 2.0;
+    for (int i = 0; i < 32; i += 1) {
+        if (i >= (ae_held0 ? 0 : wounds.count)) {
+            break;
+        }
+        if (wounds.data[i * 3].w > 0.5) {
+            continue;
+        }
+        vec3 r = max(wounds.data[i * 3 + 1].xyz, vec3(0.0001));
+        vec3 local = ae3d_shaders_lit_wound_unturn(wounds.data[i * 3 + 2], p - wounds.data[i * 3].xyz) / r;
+        best = min(best, length(local));
+    }
+    return best;
+}
+
+bool ae3d_shaders_lit_left_out(bool gone) {
+    if (((gone ? 0.0 : 1.0) + abs(dFdxFine(gone ? 0.0 : 1.0)) + abs(dFdyFine((gone ? 0.0 : 1.0) + abs(dFdxFine(gone ? 0.0 : 1.0)))) == 0.0)) {
+        discard;
+    }
+    if (gone) {
+        ae_gone = true;
+    }
+    return gone;
+}
+
 float ae3d_shaders_lit_clip_hash(vec3 p_in) {
     vec3 p0 = fract(p_in * 0.3183099 + vec3(0.71, 0.113, 0.419));
     vec3 p = p0 * 17.0;
@@ -515,28 +549,6 @@ bool ae3d_shaders_lit_sectioned_away() {
         return false;
     }
     return dot(cut.section_plane.xyz, FragPos) > cut.section_plane.w;
-}
-
-vec3 ae3d_shaders_lit_wound_unturn(vec4 q, vec3 v) {
-    vec3 u = -q.xyz;
-    vec3 t = cross(u, v) * 2.0;
-    return v + t * q.w + cross(u, t);
-}
-
-float ae3d_shaders_lit_wound_depth(vec3 p) {
-    float best = 2.0;
-    for (int i = 0; i < 32; i += 1) {
-        if (i >= (ae_held0 ? 0 : wounds.count)) {
-            break;
-        }
-        if (wounds.data[i * 3].w > 0.5) {
-            continue;
-        }
-        vec3 r = max(wounds.data[i * 3 + 1].xyz, vec3(0.0001));
-        vec3 local = ae3d_shaders_lit_wound_unturn(wounds.data[i * 3 + 2], p - wounds.data[i * 3].xyz) / r;
-        best = min(best, length(local));
-    }
-    return best;
 }
 
 vec2 ae3d_shaders_lit_velocity(vec4 now, vec4 prev, vec2 nudge) {
@@ -2485,16 +2497,8 @@ layout(location = 4) out vec4 out_facing;
 layout(location = 5) out float out_reach;
 
 void main() {
-    if (ae3d_shaders_lit_clipped_away(BindPos)) {
-        discard;
-    }
-    if (ae3d_shaders_lit_faded_out(gl_FragCoord.xy) || ae3d_shaders_lit_sectioned_away()) {
-        discard;
-    }
     float wound_at = (ae_held0 ? 0 : wounds.count) > 0 ? ae3d_shaders_lit_wound_depth(BindPos) : 2.0;
-    if (wound_at < (ae_held0 ? 0.0 : wounds.core)) {
-        discard;
-    }
+    bool gone = ae3d_shaders_lit_left_out(ae3d_shaders_lit_clipped_away(BindPos) || ae3d_shaders_lit_faded_out(gl_FragCoord.xy) || ae3d_shaders_lit_sectioned_away() || wound_at < (ae_held0 ? 0.0 : wounds.core));
     vec2 moved = ae3d_shaders_lit_velocity(ClipNow, ClipPrev, eye.jitter);
     int blend_kind = ae3d_shaders_lit_blended() ? material.blend : 0;
     if (blend_kind != 0 && material.soft != 0.0 && (ae_held1 ? 0.0 : material.fire) <= 0.0 && material.exposure <= 10.0) {
@@ -2517,6 +2521,7 @@ void main() {
             out_mirror_of = vec4(0.0);
             out_facing = vec4(0.0);
             out_reach = float(0.0);
+            if (ae_gone) { discard; }
             return;
         }
         if (eye.capture == 2) {
@@ -2526,6 +2531,7 @@ void main() {
             out_mirror_of = vec4(0.0);
             out_facing = vec4(0.0);
             out_reach = float(0.0);
+            if (ae_gone) { discard; }
             return;
         }
         if (eye.capture == 3) {
@@ -2536,6 +2542,7 @@ void main() {
             out_mirror_of = vec4(0.0);
             out_facing = vec4(0.0);
             out_reach = float(0.0);
+            if (ae_gone) { discard; }
             return;
         }
         float mist_open = 1.0;
@@ -2618,6 +2625,7 @@ void main() {
         out_mirror_of = vec4(0.0);
         out_facing = vec4(0.0);
         out_reach = float(0.0);
+        if (ae_gone) { discard; }
         return;
     }
     if ((ae_held0 ? 0 : draw.meadow) != 0) {
@@ -2631,6 +2639,7 @@ void main() {
             out_mirror_of = vec4(0.0);
             out_facing = vec4(0.0);
             out_reach = float(0.0);
+            if (ae_gone) { discard; }
             return;
         }
         if (eye.capture == 2) {
@@ -2640,6 +2649,7 @@ void main() {
             out_mirror_of = vec4(0.0);
             out_facing = vec4(0.0);
             out_reach = float(0.0);
+            if (ae_gone) { discard; }
             return;
         }
         float blade_water = 0.0;
@@ -2726,6 +2736,7 @@ void main() {
         out_mirror_of = vec4(0.0);
         out_facing = vec4(blade_n, 1.0);
         out_reach = 65504.0;
+        if (ae_gone) { discard; }
         return;
     }
     vec2 uv_dx = dFdx(fragTexCoord);
@@ -2773,8 +2784,8 @@ void main() {
             tex_colour = mix(tex_colour, texture(colour_map, FlipNext.xy), FlipNext.z);
         }
     }
-    if ((ae_held0 ? 0.0 : material.cutout) > 0.0 && ae3d_shaders_lit_cut_away(tex_colour.w, blend_kind, uv, vec2(textureSize(colour_map, 0)), gl_FragCoord.xy)) {
-        discard;
+    if ((ae_held0 ? 0.0 : material.cutout) > 0.0) {
+        gone = ae3d_shaders_lit_left_out(ae3d_shaders_lit_cut_away(tex_colour.w, blend_kind, uv, vec2(textureSize(colour_map, 0)), gl_FragCoord.xy) || gone);
     }
     float detail_weight = 0.0;
     if ((ae_held1 ? 0.0 : material.detail_scale) > 0.0 && tri_on == 0 && ((ae_held1 ? 0 : material.layers) == 0 || (ae_held1 ? 0.0 : material.triplanar) <= 0.0)) {
@@ -2790,6 +2801,7 @@ void main() {
         out_mirror_of = vec4(0.0);
         out_facing = vec4(0.0);
         out_reach = 65504.0;
+        if (ae_gone) { discard; }
         return;
     }
     if (material.exposure > 10.0) {
@@ -2800,6 +2812,7 @@ void main() {
         out_mirror_of = vec4(0.0);
         out_facing = vec4(0.0);
         out_reach = 65504.0;
+        if (ae_gone) { discard; }
         return;
     }
     vec3 norm = normalize(Normal);
@@ -2813,9 +2826,7 @@ void main() {
     coat_rough = clamp(coat_rough, 0.03, 1.0);
     float normal_variance = 0.0;
     if ((ae_held0 ? 0 : draw.impostor) != 0) {
-        if (tex_colour.w < 0.5) {
-            discard;
-        }
+        gone = ae3d_shaders_lit_left_out(gone || tex_colour.w < 0.5);
         vec3 facing = normalize(Normal);
         vec3 baked = texture(normal_map, uv).xyz * 2.0 - vec3(1.0);
         norm = normalize(facing * baked.x + vec3(0.0, baked.y, 0.0) + vec3(-facing.z, 0.0, facing.x) * baked.z);
@@ -2857,6 +2868,7 @@ void main() {
         out_mirror_of = vec4(0.0);
         out_facing = vec4(0.0);
         out_reach = float(0.0);
+        if (ae_gone) { discard; }
         return;
     }
     if (eye.capture == 2) {
@@ -2866,6 +2878,7 @@ void main() {
         out_mirror_of = vec4(0.0);
         out_facing = vec4(0.0);
         out_reach = float(0.0);
+        if (ae_gone) { discard; }
         return;
     }
     if (eye.capture == 3) {
@@ -2876,6 +2889,7 @@ void main() {
         out_mirror_of = vec4(0.0);
         out_facing = vec4(0.0);
         out_reach = float(0.0);
+        if (ae_gone) { discard; }
         return;
     }
     vec3 view_dir = normalize(eye.position - FragPos);
@@ -2991,8 +3005,8 @@ void main() {
         shadow_at = looked_up.position;
         shadow_face = looked_up.face;
     }
-    if ((ae_held0 ? 0 : draw.points) != 0 && blend_kind == 1 && own_alpha * material.alpha * ParticleAlpha < 0.00196) {
-        discard;
+    if ((ae_held0 ? 0 : draw.points) != 0 && blend_kind == 1) {
+        gone = ae3d_shaders_lit_left_out(gone || own_alpha * material.alpha * ParticleAlpha < 0.00196);
     }
     vec4 told = vec4(vec3(1.0), 1.0);
     float own_layer = (ae_held1 ? 0.0 : material.anisotropy.w) > 7.5 ? 8.0 : 0.0;
@@ -3242,4 +3256,5 @@ void main() {
     out_mirror_of = vec4(ae3d_shaders_lit_guide_mirror(f0, f90, adjusted, ndotv, coat, coat_rough, coat_n, view_dir), 1.0);
     out_facing = ae3d_shaders_lit_guide_facing(norm, adjusted, f0, f90, ndotv, coat, coat_rough, coat_n, view_dir);
     out_reach = 65504.0;
+    if (ae_gone) { discard; }
 }

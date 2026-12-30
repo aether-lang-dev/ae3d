@@ -1,6 +1,12 @@
 #version 450
 // pick: written by ae3d.gpu from its quote.
 
+struct Wounds {
+    int count;
+    vec4 data[96];
+    vec4 layers[4];
+    float core;
+};
 struct Cut {
     int on;
     vec4 plane;
@@ -20,12 +26,6 @@ struct Cut {
     int section_on;
     vec4 section_plane;
     vec4 section_cap;
-};
-struct Wounds {
-    int count;
-    vec4 data[96];
-    vec4 layers[4];
-    float core;
 };
 struct DrawMaterial {
     vec3 diffuse;
@@ -180,6 +180,40 @@ layout(location = 3) in vec3 BindPos;
 layout(location = 4) in float ClipLimb;
 layout(location = 5) in float Instance;
 
+bool ae_gone = false;
+
+vec3 ae3d_shaders_lit_wound_unturn(vec4 q, vec3 v) {
+    vec3 u = -q.xyz;
+    vec3 t = cross(u, v) * 2.0;
+    return v + t * q.w + cross(u, t);
+}
+
+float ae3d_shaders_lit_wound_depth(vec3 p) {
+    float best = 2.0;
+    for (int i = 0; i < 32; i += 1) {
+        if (i >= wounds.count) {
+            break;
+        }
+        if (wounds.data[i * 3].w > 0.5) {
+            continue;
+        }
+        vec3 r = max(wounds.data[i * 3 + 1].xyz, vec3(0.0001));
+        vec3 local = ae3d_shaders_lit_wound_unturn(wounds.data[i * 3 + 2], p - wounds.data[i * 3].xyz) / r;
+        best = min(best, length(local));
+    }
+    return best;
+}
+
+bool ae3d_shaders_lit_left_out(bool gone) {
+    if (((gone ? 0.0 : 1.0) + abs(dFdxFine(gone ? 0.0 : 1.0)) + abs(dFdyFine((gone ? 0.0 : 1.0) + abs(dFdxFine(gone ? 0.0 : 1.0)))) == 0.0)) {
+        discard;
+    }
+    if (gone) {
+        ae_gone = true;
+    }
+    return gone;
+}
+
 float ae3d_shaders_lit_clip_hash(vec3 p_in) {
     vec3 p0 = fract(p_in * 0.3183099 + vec3(0.71, 0.113, 0.419));
     vec3 p = p0 * 17.0;
@@ -225,28 +259,6 @@ bool ae3d_shaders_lit_sectioned_away() {
         return false;
     }
     return dot(cut.section_plane.xyz, FragPos) > cut.section_plane.w;
-}
-
-vec3 ae3d_shaders_lit_wound_unturn(vec4 q, vec3 v) {
-    vec3 u = -q.xyz;
-    vec3 t = cross(u, v) * 2.0;
-    return v + t * q.w + cross(u, t);
-}
-
-float ae3d_shaders_lit_wound_depth(vec3 p) {
-    float best = 2.0;
-    for (int i = 0; i < 32; i += 1) {
-        if (i >= wounds.count) {
-            break;
-        }
-        if (wounds.data[i * 3].w > 0.5) {
-            continue;
-        }
-        vec3 r = max(wounds.data[i * 3 + 1].xyz, vec3(0.0001));
-        vec3 local = ae3d_shaders_lit_wound_unturn(wounds.data[i * 3 + 2], p - wounds.data[i * 3].xyz) / r;
-        best = min(best, length(local));
-    }
-    return best;
 }
 
 Tri ae3d_shaders_lit_tri_setup(vec3 n, vec3 position, float metres) {
@@ -353,16 +365,8 @@ bool ae3d_shaders_lit_cut_away(float alpha, vec2 texels, vec2 pixel) {
 layout(location = 0) out vec4 FragColor;
 
 void main() {
-    if (ae3d_shaders_lit_clipped_away(BindPos)) {
-        discard;
-    }
-    if (ae3d_shaders_lit_faded_out(gl_FragCoord.xy) || ae3d_shaders_lit_sectioned_away()) {
-        discard;
-    }
     float wound_at = wounds.count > 0 ? ae3d_shaders_lit_wound_depth(BindPos) : 2.0;
-    if (wound_at < wounds.core) {
-        discard;
-    }
+    bool gone = ae3d_shaders_lit_left_out(ae3d_shaders_lit_clipped_away(BindPos) || ae3d_shaders_lit_faded_out(gl_FragCoord.xy) || ae3d_shaders_lit_sectioned_away() || wound_at < wounds.core);
     Tri tri = Tri(vec3(0.0, 1.0, 0.0), vec2(0.0), vec2(0.0), vec2(0.0));
     Hex hx = Hex(vec2(0.0), vec2(0.0), vec2(0.0), mat2(1.0, 0.0, 0.0, 1.0), mat2(1.0, 0.0, 0.0, 1.0), mat2(1.0, 0.0, 0.0, 1.0), vec2(0.0), vec2(0.0), vec3(1.0, 0.0, 0.0));
     vec4 tex_colour = vec4(0.0);
@@ -375,7 +379,10 @@ void main() {
     } else {
         tex_colour = texture(colour_map, fragTexCoord);
     }
-    if (material.cutout > 0.0 && ae3d_shaders_lit_cut_away(tex_colour.w, vec2(textureSize(colour_map, 0)), gl_FragCoord.xy)) {
+    if (material.cutout > 0.0) {
+        gone = ae3d_shaders_lit_cut_away(tex_colour.w, vec2(textureSize(colour_map, 0)), gl_FragCoord.xy) || gone;
+    }
+    if (gone) {
         discard;
     }
     if (material.blend != 0 && tex_colour.w * material.alpha < 0.5) {
@@ -383,4 +390,5 @@ void main() {
     }
     vec4 ndc = (eye.view_projection * vec4(FragPos, 1.0));
     FragColor = vec4(vec3(float(draw.pick), Instance, (ndc.z / ndc.w)), 1.0);
+    if (ae_gone) { discard; }
 }

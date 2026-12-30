@@ -277,16 +277,11 @@ fragment void ae_lit_depth_fragment(
     constant DrawMaterial& material = ae_set0.material;
     constant Cut& cut = ae_set0.cut;
     constant Wounds& wounds = ae_set0.wounds;
-    if (ae3d_shaders_lit_faded_out(ae_frag_coord.xy, cut)) {
-        discard_fragment();
+    bool gone = ae3d_shaders_lit_faded_out(ae_frag_coord.xy, cut) || ae3d_shaders_lit_clipped_away(BindPos, cut, ClipLimb) || wounds.count > 0 && ae3d_shaders_lit_wound_depth(BindPos, wounds) < wounds.core;
+    if (material.cutout > 0.0) {
+        gone = ae3d_shaders_lit_cut_away(colour_map.sample(ae_smp_colour_map, fragTexCoord).w, 0, float2(float(colour_map.get_width()), float(colour_map.get_height())), ae_frag_coord.xy, material, fragTexCoord, BindPos, cut) || gone;
     }
-    if (ae3d_shaders_lit_clipped_away(BindPos, cut, ClipLimb)) {
-        discard_fragment();
-    }
-    if (wounds.count > 0 && ae3d_shaders_lit_wound_depth(BindPos, wounds) < wounds.core) {
-        discard_fragment();
-    }
-    if (material.cutout > 0.0 && ae3d_shaders_lit_cut_away(colour_map.sample(ae_smp_colour_map, fragTexCoord).w, 0, float2(float(colour_map.get_width()), float(colour_map.get_height())), ae_frag_coord.xy, material, fragTexCoord, BindPos, cut)) {
+    if (gone) {
         discard_fragment();
     }
     // kept

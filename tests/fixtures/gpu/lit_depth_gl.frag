@@ -168,16 +168,11 @@ bool ae3d_shaders_lit_cut_away(float alpha, int blend, vec2 texels, vec2 pixel) 
 }
 
 void main() {
-    if (ae3d_shaders_lit_faded_out(gl_FragCoord.xy)) {
-        discard;
+    bool gone = ae3d_shaders_lit_faded_out(gl_FragCoord.xy) || ae3d_shaders_lit_clipped_away(BindPos) || wounds.count > 0 && ae3d_shaders_lit_wound_depth(BindPos) < wounds.core;
+    if (material.cutout > 0.0) {
+        gone = ae3d_shaders_lit_cut_away(texture(colour_map, fragTexCoord).w, 0, vec2(textureSize(colour_map, 0)), gl_FragCoord.xy) || gone;
     }
-    if (ae3d_shaders_lit_clipped_away(BindPos)) {
-        discard;
-    }
-    if (wounds.count > 0 && ae3d_shaders_lit_wound_depth(BindPos) < wounds.core) {
-        discard;
-    }
-    if (material.cutout > 0.0 && ae3d_shaders_lit_cut_away(texture(colour_map, fragTexCoord).w, 0, vec2(textureSize(colour_map, 0)), gl_FragCoord.xy)) {
+    if (gone) {
         discard;
     }
     // kept
