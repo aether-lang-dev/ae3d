@@ -1,0 +1,246 @@
+// ae3d.vkglows -- the glowing things of the scene, by their boxes, for a
+// ray that is sent at one (#2125), on the Vulkan backend where the device
+// traces rays.
+//
+// A lamp of 0.3 m at 40 m takes a hundred thousandth of what is around a wet
+// road. The rays of the road's lobe meet it once in hundreds, and what each
+// brings then is so bright that no filter hides it: the lamp's reflection
+// stood in a cloud of pale specks. So the lit shader sends one more ray at a
+// glow it chooses from this list (ae3d.shaders.lit's glow_light), and takes
+// as much of that glow's light from what the lobe's own rays bring.
+//
+// A glow is one group of one model or copy whose material gives light, as the
+// box round its triangles stands in the world. The list is made again every
+// frame, beside the entries of the rays' table, and laid in that table
+// (ae3d.vkcuts), before the surfaces:
+//   - a vec4 with how many there are;
+//   - then ROWS_EACH for each: its middle and how far its corners are from it;
+//     its area as seen from around it, its light, and its material's vec4 in
+//     the table, which a ray that meets it reads there too; and the box's
+//     three half sides.
+// Of more than GLOWS_MOST, those that give the camera's place the most light
+// are taken. What is left out loses nothing: the lobe's own rays bring all of
+// its light, with the grain they always had.
+
+import ae3d.core
+
+exports (GLOWS_MOST, ROWS, begin, clear, wanted, group, held, place, place_one, count, lay, reset)
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern memcpy(dst: ptr, src: ptr, n: long) -> ptr
+
+const GLOWS_MOST = 64
+const ROWS_EACH = 5
+// The rows of the table the list takes, full or empty: 1 + GLOWS_MOST * ROWS_EACH.
+const ROWS = 321
+const FLOATS_EACH = 20
+
+// A record's group that gives light: its material's place among the frame's,
+// and its box in its mesh's own space.
+struct Group {
+    record: int
+    material: int
+    light: float
+    low: Vec3
+    high: Vec3
+}
+
+var g_groups: ptr = null             // Group[g_group_room]
+var g_group_count = 0
+var g_group_room = 0
+var g_rows: ptr = null               // f32[GLOWS_MOST * FLOATS_EACH], as they go into the table
+var g_weights: ptr = null            // float[GLOWS_MOST]: what each gives the camera's place
+var g_count = 0
+var g_least = 0                      // of a full list, the one that gives the least
+var g_wanted = false
+var g_eye_x = 0.0
+var g_eye_y = 0.0
+var g_eye_z = 0.0
+var g_matrix: ptr = null             // f32[16]: a model's own, from its doubles
+
+// A frame's list, empty, for a camera at `eye`; none is kept where nothing
+// is to read it.
+begin(on: bool, eye: Vec3) {
+    g_wanted = on
+    g_eye_x = eye.x
+    g_eye_y = eye.y
+    g_eye_z = eye.z
+    clear()
+}
+
+// Nothing in this frame's list.
+clear() {
+    g_group_count = 0
+    g_count = 0
+    g_least = 0
+}
+
+wanted() -> bool { return g_wanted }
+count() -> int { return g_count }
+
+group_at(i: int) -> *Group { return (g_groups + i * sizeof(Group)) as *Group }
+
+// Record `record` has a group that gives `light`, whose material is the
+// frame's `material`th (vkcuts), in the box from `low` to `high`.
+group(record: int, material: int, light: float, low: Vec3, high: Vec3) {
+    if !g_wanted || light <= 0.0 { return }
+    if g_group_count == g_group_room {
+        room = g_group_room * 2
+        if room == 0 { room = 32 }
+        grown = calloc(room, sizeof(Group))
+        if g_groups != null {
+            memcpy(grown, g_groups, (g_group_count * sizeof(Group)) as long)
+            free(g_groups)
+        }
+        g_groups = grown
+        g_group_room = room
+    }
+    g = group_at(g_group_count)
+    g.record = record
+    g.material = material
+    g.light = light
+    g.low = low
+    g.high = high
+    g_group_count = g_group_count + 1
+}
+
+// Whether any group of `record` gives light. A model's records are asked for
+// right after they were made, so the newest are looked at first.
+held(record: int) -> bool {
+    i = g_group_count - 1
+    while i >= 0 {
+        r = group_at(i).record
+        if r == record { return true }
+        if r < record { return false }
+        i = i - 1
+    }
+    return false
+}
+
+// The copies of `record` that `order` names (null: the first `count`), each at
+// a column-major matrix of 16 floats in `matrices`.
+place(record: int, matrices: ptr, order: ptr, copies: int) {
+    if !g_wanted || matrices == null || !held(record) { return }
+    i = g_group_count - 1
+    while i >= 0 && group_at(i).record >= record {
+        g = group_at(i)
+        if g.record == record {
+            k = 0
+            while k < copies {
+                copy = k
+                if order != null { copy = (order as int[])[0..copies][k] }
+                stand(g, (matrices as f32[])[copy * 16..copy * 16 + 16])
+                k = k + 1
+            }
+        }
+        i = i - 1
+    }
+}
+
+// The one of `record`, at a matrix of doubles, as a model keeps its own.
+place_one(record: int, matrix: ptr) {
+    if !g_wanted || matrix == null || !held(record) { return }
+    if g_matrix == null { g_matrix = calloc(16, 4) }
+    floats = (g_matrix as f32[])[0..16]
+    doubles = (matrix as float[])[0..16]
+    for i in 0..16 { floats[i] = doubles[i] as f32 }
+    place(record, g_matrix, null, 1)
+}
+
+larger(a: float, b: float) -> float {
+    if a > b { return a }
+    return b
+}
+
+// Group `g` at matrix `m` into the list, if it gives the camera's place more
+// than one that is there or there is room.
+stand(g: *Group, m: f32[]) {
+    mx = (g.low.x + g.high.x) * 0.5
+    my = (g.low.y + g.high.y) * 0.5
+    mz = (g.low.z + g.high.z) * 0.5
+    hx = (g.high.x - g.low.x) * 0.5
+    hy = (g.high.y - g.low.y) * 0.5
+    hz = (g.high.z - g.low.z) * 0.5
+    // A flat one has a hair of depth, so that it is a box still.
+    hair = larger(larger(hx, hy), hz) / 512.0
+    hx = larger(hx, hair)
+    hy = larger(hy, hair)
+    hz = larger(hz, hair)
+    x = core.vec3((m[0] as float) * hx, (m[1] as float) * hx, (m[2] as float) * hx)
+    y = core.vec3((m[4] as float) * hy, (m[5] as float) * hy, (m[6] as float) * hy)
+    z = core.vec3((m[8] as float) * hz, (m[9] as float) * hz, (m[10] as float) * hz)
+    middle = core.vec3((m[0] as float) * mx + (m[4] as float) * my + (m[8] as float) * mz + (m[12] as float),
+                       (m[1] as float) * mx + (m[5] as float) * my + (m[9] as float) * mz + (m[13] as float),
+                       (m[2] as float) * mx + (m[6] as float) * my + (m[10] as float) * mz + (m[14] as float))
+    far = core.sqrt_of(core.v3_dot(x, x) + core.v3_dot(y, y) + core.v3_dot(z, z))
+    if far <= 0.0 { return }
+    // A closed convex thing shows a quarter of its surface on the mean
+    // (Cauchy), and a side is four times its two half sides' cross product.
+    area = 2.0 * (core.v3_len(core.v3_cross(x, y)) + core.v3_len(core.v3_cross(y, z)) + core.v3_len(core.v3_cross(z, x)))
+    dx = middle.x - g_eye_x
+    dy = middle.y - g_eye_y
+    dz = middle.z - g_eye_z
+    weight = g.light * area / larger(dx * dx + dy * dy + dz * dz, far * far)
+    if g_rows == null {
+        g_rows = calloc(GLOWS_MOST * FLOATS_EACH, 4)
+        g_weights = calloc(GLOWS_MOST, 8)
+    }
+    weights = (g_weights as float[])[0..GLOWS_MOST]
+    at = g_count
+    if g_count == GLOWS_MOST {
+        if weight <= weights[g_least] { return }
+        at = g_least
+    } else {
+        g_count = g_count + 1
+    }
+    weights[at] = weight
+    if g_count == GLOWS_MOST {
+        g_least = 0
+        for i in 1..GLOWS_MOST { if weights[i] < weights[g_least] { g_least = i } }
+    }
+    row = (g_rows as f32[])[at * FLOATS_EACH..(at + 1) * FLOATS_EACH]
+    row[0] = middle.x as f32
+    row[1] = middle.y as f32
+    row[2] = middle.z as f32
+    row[3] = far as f32
+    row[4] = area as f32
+    row[5] = g.light as f32
+    row[6] = g.material as f32
+    row[8] = x.x as f32
+    row[9] = x.y as f32
+    row[10] = x.z as f32
+    row[12] = y.x as f32
+    row[13] = y.y as f32
+    row[14] = y.z as f32
+    row[16] = z.x as f32
+    row[17] = z.y as f32
+    row[18] = z.z as f32
+}
+
+// The list into the ROWS rows at `target`, the frame's materials being two
+// rows each from the table's row `materials` on.
+lay(target: ptr, materials: int) {
+    out = (target as f32[])[0..ROWS * 4]
+    out[0] = g_count as f32
+    if g_count == 0 { return }
+    memcpy(target + 16, g_rows, (g_count * FLOATS_EACH * 4) as long)
+    for i in 0..g_count {
+        at = 4 + i * FLOATS_EACH + 6
+        out[at] = ((materials as float) + (out[at] as float) * 2.0) as f32
+    }
+}
+
+reset() {
+    if g_groups != null { free(g_groups) }
+    if g_rows != null { free(g_rows) }
+    if g_weights != null { free(g_weights) }
+    if g_matrix != null { free(g_matrix) }
+    g_groups = null
+    g_rows = null
+    g_weights = null
+    g_matrix = null
+    g_group_count = 0
+    g_group_room = 0
+    g_count = 0
+}

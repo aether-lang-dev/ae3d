@@ -33,6 +33,9 @@
 // how far a triangle goes over the pictures at the most, across and up, and
 // how many times one goes into a metre; after each triangle's normals, where
 // its corners are on them (corner_places).
+// Between the entries and the surfaces stand the scene's glowing things
+// (ae3d.vkglows), vkglows.ROWS vec4s whether there are any or not, so a
+// shader finds them by any entry's y.
 // The pictures lie among the covers. The surfaces, the covers and the pictures
 // are made once a mesh and once a texture, kept on the host, and what a buffer
 // has not had of them is copied into it; the entries are written every frame.
@@ -42,13 +45,14 @@ import ae3d.vkhost
 import ae3d.vkhost (HostBuffer)
 import ae3d.vktexture
 import ae3d.vkviewring
+import ae3d.vkglows
 import ae3d.geometry
 import ae3d.core
 extern sqrt(x: float) -> float
 extern floor(x: float) -> float
 
 exports (
-    corners_new, corners_find, corners_free, corners_fit, bounce_begin, bounce_material, bounce_pictures, corners_pictured, picture_at, gloss_word, GROUPS_MOST, begin, share, clear, view_forget, surface_of, surface_make, entry, upload, buffer, bytes, surfaces, entries, reset, VEC4_BYTES, COVER_SIZE_SCALE
+    corners_new, corners_find, corners_free, corners_fit, bounce_begin, materials_taken, bounce_material, bounce_glow, bounce_pictures, picture_there, corners_pictured, picture_at, gloss_word, GROUPS_MOST, begin, share, clear, view_forget, surface_of, surface_make, entry, upload, buffer, bytes, surfaces, entries, reset, VEC4_BYTES, COVER_SIZE_SCALE
 )
 
 extern calloc(count: int, size: int) -> ptr
@@ -133,6 +137,7 @@ struct Corners {
     across: float
     up: float
     often: ptr                       // f32[GROUPS_MOST], null without a picture
+    boxes: ptr                       // f32[GROUPS_MOST * 6]: each group's lowest and highest place, null until one glows
     key: int
     next: ptr                        // *Corners: the mesh's, grouped another way
     number: int                      // its own, from 1: a freed table's is no other's
@@ -354,9 +359,43 @@ corners_free(first: ptr) {
         next = (at as *Corners).next
         free((at as *Corners).data)
         free((at as *Corners).often)
+        free((at as *Corners).boxes)
         free(at)
         at = next
     }
+}
+
+// The boxes round the groups of `n`, whose triangles are `mesh`'s: made the
+// first time one of them glows.
+corner_boxes(n: *Corners, mesh: ptr) -> ptr {
+    if n.boxes != null { return n.boxes }
+    each = 1
+    if n.pictured { each = 2 }
+    triangles = n.vecs / each
+    n.boxes = calloc(GROUPS_MOST * 6, 4)
+    boxes = (n.boxes as f32[])[0..GROUPS_MOST * 6]
+    for g in 0..GROUPS_MOST {
+        for axis in 0..3 {
+            boxes[g * 6 + axis] = 1.0e30 as f32
+            boxes[g * 6 + 3 + axis] = (0.0 - 1.0e30) as f32
+        }
+    }
+    words = (n.data as f32[])[0..n.vecs * 4]
+    indexed = geometry.mesh_index_count(mesh) > 0
+    for t in 0..triangles {
+        g = (words[t * each * 4 + 3] as int) % GROUPS_MOST
+        box = boxes[g * 6..g * 6 + 6]
+        for corner in 0..3 {
+            v = t * 3 + corner
+            if indexed { v = geometry.mesh_index_at(mesh, v) }
+            at = [geometry.mesh_pos_x(mesh, v), geometry.mesh_pos_y(mesh, v), geometry.mesh_pos_z(mesh, v)]
+            for axis in 0..3 {
+                if at[axis] < (box[axis] as float) { box[axis] = at[axis] as f32 }
+                if at[axis] > (box[3 + axis] as float) { box[3 + axis] = at[axis] as f32 }
+            }
+        }
+    }
+    return n.boxes
 }
 
 // Whether this frame's table has room for `corners` too: with none, what
@@ -381,8 +420,8 @@ var g_materials: ptr = null          // f32[g_material_room * 8], as they go int
 var g_material_count = 0
 var g_material_room = 0
 
-// Entry `index` is shaded with `corners` and the `count` materials that
-// follow (bounce_material), one for each group its corners name.
+// Entry `index` is shaded with `corners` and the materials taken next
+// (materials_taken), one for each group its corners name.
 bounce_begin(index: int, corners: @keep ptr) {
     if index < 0 || corners == null { return }
     if index >= g_entry_count { entry(index, 0 - 1) }
@@ -430,12 +469,15 @@ gloss_word(rough: float, head_on: float, grazing_loss: float) -> float {
 
 gloss_step(share: float) -> float { return floor(core.clampf(share, 0.0, 1.0) * 255.0 + 0.5) }
 
-// The next material of the entry begun (bounce_begin): its colour and
-// metalness, its glow and how it reflects a light (gloss_word).
-bounce_material(red: float, green: float, blue: float, metal: float, er: float, eg: float, eb: float, gloss: float) {
-    if g_material_count == g_material_room {
+// Room for the `count` materials of the entry begun (bounce_begin), in the order
+// they follow (bounce_material): the first's place. Any thread may write each
+// once the frame's have all been taken.
+materials_taken(count: int) -> int {
+    first = g_material_count
+    if first + count > g_material_room {
         room = g_material_room * 2
         if room == 0 { room = 256 }
+        while room < first + count { room = room * 2 }
         grown = calloc(room, VEC4_BYTES * 2)
         if g_materials != null {
             memcpy(grown, g_materials, (g_material_count * VEC4_BYTES * 2) as long)
@@ -444,8 +486,15 @@ bounce_material(red: float, green: float, blue: float, metal: float, er: float, 
         g_materials = grown
         g_material_room = room
     }
+    g_material_count = first + count
+    return first
+}
+
+// The material at place `at` (materials_taken): its colour and metalness, its
+// glow and how it reflects a light (gloss_word).
+bounce_material(at: int, red: float, green: float, blue: float, metal: float, er: float, eg: float, eb: float, gloss: float) {
     out = (g_materials as f32[])[0..g_material_room * 8]
-    o = g_material_count * 8
+    o = at * 8
     out_row = out[o..o + 8]
     out_row[0] = red as f32
     out_row[1] = green as f32
@@ -455,18 +504,29 @@ bounce_material(red: float, green: float, blue: float, metal: float, er: float, 
     out_row[5] = eg as f32
     out_row[6] = eb as f32
     out_row[7] = gloss as f32
-    g_material_count = g_material_count + 1
 }
 
-// What the material just given (bounce_material) wears: its colour's picture and
+// The material at place `at` (bounce_material) is entry `index`'s, `group` of
+// `corners`, whose triangles are `mesh`'s, and gives `light` over the whole of
+// it on the mean: a ray is sent at it where the model stands
+// (vkglows.place). The frame's own thread's alone where there is any light.
+bounce_glow(index: int, at: int, corners: ptr, mesh: ptr, group: int, light: float) {
+    if light <= 0.0 || mesh == null || !vkglows.wanted() { return }
+    b = (corner_boxes(corners as *Corners, mesh) as f32[])[group * 6..group * 6 + 6]
+    if b[0] > b[3] { return }
+    vkglows.group(index, at, light, core.vec3(b[0] as float, b[1] as float, b[2] as float),
+                  core.vec3(b[3] as float, b[4] as float, b[5] as float))
+}
+
+// What the material before place `at` wears, there: its colour's picture and
 // its glow's, each where picture_at put it and its size, 0 for none; `group`
 // of `corners` in a model `scale` times as large as its mesh. One for every
 // material of an entry whose corners are pictured.
-bounce_pictures(corners: ptr, group: int, scale: float, colour: int, colour_size: int, glow: int, glow_size: int) {
+bounce_pictures(at: int, corners: ptr, group: int, scale: float, colour: int, colour_size: int, glow: int, glow_size: int) {
     n = corners as *Corners
     often = 0.0
     if scale > 0.0 { often = (n.often as f32[])[0..GROUPS_MOST][group] as float / scale }
-    bounce_material(colour as float, colour_size as float, glow as float, glow_size as float, n.across, n.up, often, 0.0)
+    bounce_material(at, colour as float, colour_size as float, glow as float, glow_size as float, n.across, n.up, often, 0.0)
 }
 
 // Where entry `index`'s materials and corners start, in it.
@@ -542,6 +602,7 @@ share(serial: long) {
 
 // This frame's entries dropped: nothing in it.
 clear() {
+    vkglows.clear()
     g_laid_count = 0
     g_entry_count = 0
     g_batch = g_batch + 1
@@ -732,6 +793,10 @@ picture_at(handle: int) -> int {
     return at
 }
 
+// Whether texture `handle`'s picture is in the table, so that picture_at only
+// says where.
+picture_there(handle: int) -> bool { return vktexture.picture_place(handle, g_turn) >= 0 }
+
 remember_surface(mesh: @keep ptr, key: int, at: int) {
     if g_surface_count >= g_surface_room {
         room = 16
@@ -780,7 +845,9 @@ upload() -> bool {
     room = FIRST_ROOM
     while room < g_entry_count { room = room * 2 }
     have = table.buffer as *HostBuffer
-    base = room + g_static_count
+    // The surfaces' first: past the entries and the glowing things.
+    start = room + vkglows.ROWS
+    base = start + g_static_count
     extra = 0
     if g_words > 0 { extra = g_material_count * 2 + g_words }
     if base + extra > TABLE_MOST { return false }
@@ -803,23 +870,24 @@ upload() -> bool {
         at = 0 - 1
         if i < g_entry_count { at = e[i] }
         if at >= 0 {
-            out[i * 4] = (room + at) as f32
+            out[i * 4] = (start + at) as f32
         } else {
             out[i * 4] = (0.0 - 1.0) as f32
         }
-        out[i * 4 + 1] = room as f32
+        out[i * 4 + 1] = start as f32
         out[i * 4 + 2] = 0.0 as f32
         out[i * 4 + 3] = 0.0 as f32
         if i < g_entry_count && extra > 0 { write_bounce(have.mapped, i, base) }
         i = i + 1
     }
+    vkglows.lay(have.mapped + room * VEC4_BYTES, base)
     if g_material_count > 0 { memcpy(have.mapped + base * VEC4_BYTES, g_materials, (g_material_count * VEC4_BYTES * 2) as long) }
     write_corners(table, have.mapped, base + g_material_count * 2)
     // What it has not had of the surfaces and the covers: they only grow, but
     // for a picture written over another's.
     if table.rewrites != g_rewrites { table.static_held = 0 }
     if table.static_held < g_static_count {
-        memcpy(have.mapped + (room + table.static_held) * VEC4_BYTES, g_static + table.static_held * VEC4_BYTES,
+        memcpy(have.mapped + (start + table.static_held) * VEC4_BYTES, g_static + table.static_held * VEC4_BYTES,
                ((g_static_count - table.static_held) * VEC4_BYTES) as long)
     }
     table.static_held = g_static_count
@@ -869,6 +937,7 @@ entries() -> int { return g_entry_count }
 
 // Everything gone: the buffers (the device idle), the surfaces and covers.
 reset() {
+    vkglows.reset()
     if g_bounces != null { free(g_bounces) }
     g_bounces = null
     g_bounce_room = 0

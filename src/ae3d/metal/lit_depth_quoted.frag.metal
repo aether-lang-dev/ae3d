@@ -112,7 +112,9 @@ struct DrawMaterial {
     float grazing_loss;
     float2 sheet;
     float sheet_faces;
-    char ae_pad3[12];
+    float wet_roughness;
+    float water_depth;
+    char ae_pad3[4];
 };
 static_assert(sizeof(DrawMaterial) == 336, "DrawMaterial: std140");
 static_assert(__builtin_offsetof(DrawMaterial, diffuse) == 0, "DrawMaterial.diffuse: std140");
@@ -165,6 +167,8 @@ static_assert(__builtin_offsetof(DrawMaterial, reflection_limit) == 304, "DrawMa
 static_assert(__builtin_offsetof(DrawMaterial, grazing_loss) == 308, "DrawMaterial.grazing_loss: std140");
 static_assert(__builtin_offsetof(DrawMaterial, sheet) == 312, "DrawMaterial.sheet: std140");
 static_assert(__builtin_offsetof(DrawMaterial, sheet_faces) == 320, "DrawMaterial.sheet_faces: std140");
+static_assert(__builtin_offsetof(DrawMaterial, wet_roughness) == 324, "DrawMaterial.wet_roughness: std140");
+static_assert(__builtin_offsetof(DrawMaterial, water_depth) == 328, "DrawMaterial.water_depth: std140");
 
 struct DrawBlock {
     char ae_pad0[480];
@@ -273,16 +277,11 @@ fragment void ae_lit_depth_fragment(
     constant DrawMaterial& material = ae_set0.material;
     constant Cut& cut = ae_set0.cut;
     constant Wounds& wounds = ae_set0.wounds;
-    if (ae3d_shaders_lit_faded_out(ae_frag_coord.xy, cut)) {
-        discard_fragment();
+    bool gone = ae3d_shaders_lit_faded_out(ae_frag_coord.xy, cut) || ae3d_shaders_lit_clipped_away(BindPos, cut, ClipLimb) || wounds.count > 0 && ae3d_shaders_lit_wound_depth(BindPos, wounds) < wounds.core;
+    if (material.cutout > 0.0) {
+        gone = ae3d_shaders_lit_cut_away(colour_map.sample(ae_smp_colour_map, fragTexCoord).w, 0, float2(float(colour_map.get_width()), float(colour_map.get_height())), ae_frag_coord.xy, material, fragTexCoord, BindPos, cut) || gone;
     }
-    if (ae3d_shaders_lit_clipped_away(BindPos, cut, ClipLimb)) {
-        discard_fragment();
-    }
-    if (wounds.count > 0 && ae3d_shaders_lit_wound_depth(BindPos, wounds) < wounds.core) {
-        discard_fragment();
-    }
-    if (material.cutout > 0.0 && ae3d_shaders_lit_cut_away(colour_map.sample(ae_smp_colour_map, fragTexCoord).w, 0, float2(float(colour_map.get_width()), float(colour_map.get_height())), ae_frag_coord.xy, material, fragTexCoord, BindPos, cut)) {
+    if (gone) {
         discard_fragment();
     }
     // kept

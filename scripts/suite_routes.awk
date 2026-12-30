@@ -6,6 +6,11 @@
 function needs_shader_source(line) {
     return line ~ /:[ \t]*(vec[234]|mat[34])([^[:alnum:]_]|$)/ || line ~ /(^|[^[:alnum:]_])quote[ \t]*[|{]/
 }
+# v0.1039.0 still leaves out the two lit helpers with vec4[32] inputs.
+# Match only their selective imports. Other quoted shader calls work.
+function omitted_lit(line) {
+    return line ~ /^import ae3d[.]shaders[.]lit[ \t]+[(]([^)]*[, \t])?pushed_lean(_at)?[, \t)]/
+}
 function shader_fixture(name,    file, source, imports, typed) {
     if (name in fixtures) return fixtures[name]
     file = name
@@ -13,6 +18,10 @@ function shader_fixture(name,    file, source, imports, typed) {
     file = file "/module.ae"
     while ((getline source < file) > 0) {
         sub(/\r$/, "", source)
+        if (compiler_ref == "v0.1039.0") {
+            if (omitted_lit(source)) { imports = typed = 1; break }
+            continue
+        }
         if (source ~ /^import ae3d[.]shaderlib([ \t]|$)/) imports = 1
         gsub(/"([^"\\]|\\.)*"/, "", source)
         sub(/\/\/.*/, "", source)
@@ -40,7 +49,17 @@ BEGIN {
             if (line ~ /^\/\/ ci: consumer-optimised/) optimise = 2
             if (line ~ /^\/\/ ci: optimised/ && route == "library") route = "optimised"
             if (line ~ /build\/scripts|script_open/ && route != "dependency") route = "script"
-            if (line ~ /^import contrib\./) route = "dependency"
+            # libae3d does not export the vendored ae2d or vg modules.
+            # Start consumers alongside the library instead of waiting for
+            # unresolved imports and then rebuilding them from source.
+            if (line ~ /^import[[:space:]]+(contrib|ae2d|vg)([.]|[[:space:]]|$)/) route = "dependency"
+            if (compiler_ref == "v0.1039.0") {
+                if (omitted_lit(line)) lit = 1
+                if (line ~ /^import (tests|examples)[.]lib[.][[:alnum:]_]+([ \t\r]|$)/) {
+                    split(line, fields)
+                    if (shader_fixture(fields[2])) fixture = 1
+                }
+            }
             # Aether #4101 and #4102. A shaderlib import alone works.
             # Direct vector annotations and trailing shader quotes need
             # source definitions on this compiler. Re-probe on upgrade.

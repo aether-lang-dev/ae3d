@@ -52,6 +52,8 @@ exports (
     OVER_BEND, OVER_LENS, OVER_NEAR, OVER_FAR, over_ensure, over_texture, over_framebuffer, over_width, over_height,
     dlss_output, dlss_output_create, dlss_output_destroy, dlss_output_fresh, set_dlss_output_fresh,
     GUIDES, GUIDE_DIFFUSE, GUIDE_MIRROR, GUIDE_FACING, GUIDE_REACH, guided_passes_ensure, guides_ensure, guides_release, guide_texture, guide_format, guided_pass, guided_framebuffer, lay_pass, lay_framebuffer,
+    small_passes_ensure, small_ensure, small_depth_pass, small_depth_framebuffer, small_depth_view, small_pass, small_framebuffer, small_lay_pass, small_lay_framebuffer,
+    small_cloud, small_motion, small_width, small_height,
     lod_bias_for_scale,
     VIEW_CELLS, view_save, view_load, view_reset, view_make, view_unmake, view_texture_handle, view_read
 )
@@ -272,6 +274,23 @@ var g_guided_passes: ptr = null        // VkRenderPass[4]
 var g_lay_framebuffer: ptr = null
 var g_lay_pass: ptr = null
 
+// The clouds' target, half the scene's size each way and of one sample
+// (#1959): their light and what they let through, their motion vectors, and
+// the depth they are tested against (ae3d.shaders.cloudlay's half_depth). Made
+// the first frame clouds go into it and gone with the frame.
+var g_small_cloud = 0
+var g_small_motion = 0
+var g_small_depth: ptr = null
+var g_small_depth_framebuffer: ptr = null
+var g_small_framebuffer: ptr = null
+var g_small_lay_framebuffer: ptr = null    // the scene's colour and vectors, which they are laid over
+var g_small_width = 0
+var g_small_height = 0
+// Their passes, which are the device's and not a view's.
+var g_small_depth_pass: ptr = null
+var g_small_pass: ptr = null
+var g_small_lay_pass: ptr = null
+
 var g_cell: ptr = null
 
 // A view's (#866): the final composite's pass, which ends in the layout a
@@ -360,7 +379,8 @@ scene_pass_middle() -> ptr { return g_scene_pass_middle }
 // their own, draws into images of one sample, so a new pass needs no place
 // in a list (#405).
 pass_samples(pass: ptr) -> int {
-    scene = pass == g_scene_pass || pass == g_scene_pass_first || pass == g_scene_pass_rest || pass == g_scene_pass_middle
+    scene = pass == g_scene_pass || pass == g_scene_pass_first || pass == g_scene_pass_rest || pass == g_scene_pass_middle ||
+            (pass == g_small_lay_pass && pass != null)
     return if scene { g_samples } else { vk.SAMPLE_COUNT_1_BIT }
 }
 shadow_pass() -> ptr { return g_shadow_pass }
@@ -1188,6 +1208,12 @@ destroy_passes() {
     }
     if g_lay_pass != null { vk.vkDestroyRenderPass(d, g_lay_pass, null) }
     g_lay_pass = null
+    if g_small_depth_pass != null { vk.vkDestroyRenderPass(d, g_small_depth_pass, null) }
+    if g_small_pass != null { vk.vkDestroyRenderPass(d, g_small_pass, null) }
+    if g_small_lay_pass != null { vk.vkDestroyRenderPass(d, g_small_lay_pass, null) }
+    g_small_depth_pass = null
+    g_small_pass = null
+    g_small_lay_pass = null
     if g_scene_pass != null { vk.vkDestroyRenderPass(d, g_scene_pass, null) }
     if g_scene_pass_first != null { vk.vkDestroyRenderPass(d, g_scene_pass_first, null) }
     if g_scene_pass_rest != null { vk.vkDestroyRenderPass(d, g_scene_pass_rest, null) }
@@ -1289,15 +1315,11 @@ fn create_view_image() -> bool {
     }
     image = got[0]
     (g_images as ptr[])[0..g_image_count][0] = image
-    needs = calloc(1, sizeof(VkMemoryRequirements)) as *VkMemoryRequirements
-    vk.vkGetImageMemoryRequirements(d, image, needs as ptr)
-    g_offscreen_memory = vkhost.allocate(needs, vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
-    free(needs as ptr)
+    g_offscreen_memory = vkhost.image_memory(image, vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
     if g_offscreen_memory == null {
-        vkdevice.fail("view vkAllocateMemory failed")
+        vkdevice.fail("no device memory for a view")
         return false
     }
-    vk.vkBindImageMemory(d, image, g_offscreen_memory, 0)
     sampled_format = g_color_format
     if g_color_format == vk.FORMAT_R8G8B8A8_UNORM { sampled_format = vk.FORMAT_R8G8B8A8_SRGB }
     if g_color_format == vk.FORMAT_B8G8R8A8_UNORM { sampled_format = vk.FORMAT_B8G8R8A8_SRGB }
@@ -1364,21 +1386,22 @@ view_make(w: int, h: int) -> bool {
     if g_height < 1 { g_height = 1 }
     scale_extent()
     if !create_view_image() { return false }
-    if !cleared_view_image() { return false }
+    // A material that names a view before it is first drawn reads black.
+    if !cleared((g_images as ptr[])[0..g_image_count][0], "view") { return false }
     if !create_colour() || !create_depth() { return false }
     return create_framebuffers()
 }
 
-// The view's image cleared to black and left sampleable: a material that
-// names a view before it is first drawn reads that, in a layout it is
-// read in.
-fn cleared_view_image() -> bool {
+// A colour image just made, cleared to zero and left in the layout a shader
+// reads it in: for one that may be read before anything is drawn into it,
+// where new memory holds whatever was last there. It is made with
+// TRANSFER_DST. `what` names it in a failure.
+fn cleared(image: @keep ptr, what: string) -> bool {
     commands = vkhost.once_begin()
     if commands == null {
-        vkdevice.fail("view: no command buffer to clear it with")
+        vkdevice.fail("${what}: no command buffer to clear it with")
         return false
     }
-    image = (g_images as ptr[])[0..g_image_count][0]
     b = calloc(1, sizeof(VkImageMemoryBarrier)) as *VkImageMemoryBarrier
     b.sType = vk.STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER
     b.oldLayout = vk.IMAGE_LAYOUT_UNDEFINED
@@ -1679,33 +1702,6 @@ cleared_far(image: @keep ptr, dst_access: int, dst_stages: int) -> bool {
     return true
 }
 
-// A colour target just made moved to the layout the fragment shaders read
-// it in, its texels left as they are. False when there was no command
-// buffer.
-readable(image: @keep ptr) -> bool {
-    commands = vkhost.once_begin()
-    if commands == null {
-        vkdevice.fail("no command buffer to ready a target with")
-        return false
-    }
-    b = calloc(1, sizeof(VkImageMemoryBarrier)) as *VkImageMemoryBarrier
-    b.sType = vk.STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER
-    b.oldLayout = vk.IMAGE_LAYOUT_UNDEFINED
-    b.newLayout = vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-    b.srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED
-    b.dstQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED
-    b.image = image
-    b.subresourceRange.aspectMask = vk.IMAGE_ASPECT_COLOR_BIT
-    b.subresourceRange.levelCount = 1
-    b.subresourceRange.layerCount = 1
-    b.dstAccessMask = vk.ACCESS_SHADER_READ_BIT
-    vk.vkCmdPipelineBarrier(commands, vk.PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                            0, 0, null, 0, null, 1, b as ptr)
-    vkhost.once_end(commands)
-    free(b as ptr)
-    return true
-}
-
 // One of the lamps' two atlases.
 make_lamp_image(framebuffer_out: ptr) -> ptr {
     return make_tile_image(lamp_atlas(), vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT, framebuffer_out)
@@ -1831,9 +1827,12 @@ destroy_shadow_target() {
 // A colour target of `format`, `w` by `h`, sampled linearly and clamped and
 // copyable (the meter measures from it), in the table; 0 when it would not
 // make.
-target_texture(w: int, h: int, format: int, what: string) -> int {
+target_texture(w: int, h: int, format: int, what: string) -> int { return target_texture_for(w, h, format, 0, what) }
+
+// The same for `more` uses besides, of IMAGE_USAGE_*.
+fn target_texture_for(w: int, h: int, format: int, more: int, what: string) -> int {
     made = vkhost.image(w, h, 1, format, vk.SAMPLE_COUNT_1_BIT,
-                        vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.IMAGE_USAGE_SAMPLED_BIT | vk.IMAGE_USAGE_TRANSFER_SRC_BIT,
+                        vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT | vk.IMAGE_USAGE_SAMPLED_BIT | vk.IMAGE_USAGE_TRANSFER_SRC_BIT | more,
                         vk.IMAGE_ASPECT_COLOR_BIT)
     if made.image == null { return 0 }
     sampler = vkhost.sampler(vk.FILTER_LINEAR, vk.SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, vk.SAMPLER_MIPMAP_MODE_LINEAR, 1.0, 0.0)
@@ -2191,7 +2190,7 @@ camdepth_create(w: int, h: int, taa: bool) -> bool {
         vkdevice.fail("occlusion-raw vkCreateFramebuffer failed")
         return false
     }
-    g_occlusion_texture = colour_texture(ow, oh, "occlusion")
+    g_occlusion_texture = target_texture_for(ow, oh, g_scene_format, vk.IMAGE_USAGE_TRANSFER_DST_BIT, "occlusion")
     if g_occlusion_texture == 0 {
         free(views)
         return false
@@ -2203,10 +2202,11 @@ camdepth_create(w: int, h: int, taa: bool) -> bool {
         vkdevice.fail("occlusion vkCreateFramebuffer failed")
         return false
     }
-    // Every scene set binds it from now on, though the scene reads it only
-    // once a frame's occlusion pass has written it: until then it is in the
-    // layout it is read in, its texels unread.
-    if !readable(vktexture.image_of(g_occlusion_texture)) {
+    // Every scene set binds it from now on, and a frame whose occlusion pass
+    // could not be drawn may read it unwritten. Cleared, each texel is of a
+    // surface no way off, which no pixel's is: a read of it counts for nothing
+    // and the sky's light is whole.
+    if !cleared(vktexture.image_of(g_occlusion_texture), "occlusion") {
         free(views)
         return false
     }
@@ -2341,6 +2341,134 @@ destroy_dof_target() {
     g_dof_width = 0
     g_dof_height = 0
 }
+// The clouds' target (#1959): the three passes and what they draw into, made
+// where they are not. False where the device would not make one.
+//
+// The first writes the small depth. The second draws clouds: their light
+// cleared to none and what they let through to all, the depth tested against
+// and read by their shader at once. The third lays them over the scene's
+// colour and vectors, all its samples, between two parts of the scene's pass
+// (scene_pass_middle), whose depth is then read and not drawn with.
+small_passes_ensure() -> bool {
+    if g_small_lay_pass != null { return true }
+    read = vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+    attached = vk.IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+    tested = vk.IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+    undefined = vk.IMAGE_LAYOUT_UNDEFINED
+    asize = sizeof(VkAttachmentDescription)
+    rsize = sizeof(VkAttachmentReference)
+    a = calloc(3, asize)
+    refs = calloc(3, rsize)
+    attachment(a, g_depth_format, vk.SAMPLE_COUNT_1_BIT, vk.ATTACHMENT_LOAD_OP_CLEAR, vk.ATTACHMENT_STORE_OP_STORE, undefined, tested)
+    reference(refs, 0, vk.IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+    if g_small_depth_pass == null { g_small_depth_pass = small_pass_of(a, 1, refs, 0, refs) }
+    attachment(a, g_scene_format, vk.SAMPLE_COUNT_1_BIT, vk.ATTACHMENT_LOAD_OP_CLEAR, vk.ATTACHMENT_STORE_OP_STORE, undefined, read)
+    attachment(a + asize, g_velocity_format, vk.SAMPLE_COUNT_1_BIT, vk.ATTACHMENT_LOAD_OP_CLEAR, vk.ATTACHMENT_STORE_OP_STORE, undefined, read)
+    attachment(a + 2 * asize, g_depth_format, vk.SAMPLE_COUNT_1_BIT, vk.ATTACHMENT_LOAD_OP_LOAD, vk.ATTACHMENT_STORE_OP_STORE, tested, tested)
+    reference(refs, 0, attached)
+    reference(refs + rsize, 1, attached)
+    reference(refs + 2 * rsize, 2, tested)
+    if g_small_pass == null { g_small_pass = small_pass_of(a, 3, refs, 2, refs + 2 * rsize) }
+    attachment(a, g_scene_format, g_samples, vk.ATTACHMENT_LOAD_OP_LOAD, vk.ATTACHMENT_STORE_OP_STORE, attached, attached)
+    attachment(a + asize, g_velocity_format, g_samples, vk.ATTACHMENT_LOAD_OP_LOAD, vk.ATTACHMENT_STORE_OP_STORE, attached, attached)
+    g_small_lay_pass = small_pass_of(a, 2, refs, 2, null)
+    free(refs)
+    free(a)
+    if g_small_depth_pass == null || g_small_pass == null || g_small_lay_pass == null {
+        vkdevice.fail("the clouds' small passes would not make")
+        return false
+    }
+    return true
+}
+
+// One of them: `colours` colour attachments of `refs` and the depth `depth`.
+// Each waits for what the one before it wrote, whichever image, and for the
+// frame before to have read it.
+fn small_pass_of(a: @keep ptr, count: int, refs: @keep ptr, colours: int, depth: @keep ptr) -> ptr {
+    subpass = calloc(1, sizeof(VkSubpassDescription)) as *VkSubpassDescription
+    subpass.pipelineBindPoint = vk.PIPELINE_BIND_POINT_GRAPHICS
+    subpass.colorAttachmentCount = colours
+    if colours > 0 { subpass.pColorAttachments = refs }
+    subpass.pDepthStencilAttachment = depth
+    deps = calloc(2, sizeof(VkSubpassDependency))
+    drawn = vk.PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | vk.PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | vk.PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT
+    shaded = vk.PIPELINE_STAGE_VERTEX_SHADER_BIT | vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+    writes = vk.ACCESS_COLOR_ATTACHMENT_WRITE_BIT | vk.ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+    reads = vk.ACCESS_SHADER_READ_BIT | vk.ACCESS_COLOR_ATTACHMENT_READ_BIT | vk.ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT
+    dependency(deps, vk.SUBPASS_EXTERNAL, 0, drawn | shaded, drawn | shaded, writes, writes | reads)
+    dependency(deps + sizeof(VkSubpassDependency), 0, vk.SUBPASS_EXTERNAL, drawn, drawn | shaded, writes, writes | reads)
+    pass = made_pass(a, count, subpass as ptr, deps, 2)
+    free(deps)
+    free(subpass as ptr)
+    return pass
+}
+
+small_ensure() -> bool {
+    if g_small_lay_framebuffer != null { return true }
+    if !small_passes_ensure() { return false }
+    w = (g_render_width + 1) / 2
+    h = (g_render_height + 1) / 2
+    g_small_width = w
+    g_small_height = h
+    g_small_cloud = colour_texture(w, h, "clouds")
+    g_small_motion = target_texture(w, h, g_velocity_format, "clouds' motion")
+    made = vkhost.image(w, h, 1, g_depth_format, vk.SAMPLE_COUNT_1_BIT,
+                        vk.IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | vk.IMAGE_USAGE_SAMPLED_BIT, vk.IMAGE_ASPECT_DEPTH_BIT)
+    if made.image != null { g_small_depth = kept(made) }
+    if g_small_cloud == 0 || g_small_motion == 0 || g_small_depth == null {
+        destroy_small_target()
+        return false
+    }
+    views = calloc(4, 8)
+    attached = (views as ptr[])[0..4]
+    attached[0] = made.view
+    g_small_depth_framebuffer = made_framebuffer(g_small_depth_pass, views, 1, w, h)
+    attached[0] = vktexture.view(g_small_cloud)
+    attached[1] = vktexture.view(g_small_motion)
+    attached[2] = made.view
+    g_small_framebuffer = made_framebuffer(g_small_pass, views, 3, w, h)
+    _n = scene_views(attached, vktexture.view(g_post_texture))
+    attached[1] = attached[2]
+    g_small_lay_framebuffer = made_framebuffer(g_small_lay_pass, views, 2, g_render_width, g_render_height)
+    free(views)
+    if g_small_depth_framebuffer == null || g_small_framebuffer == null || g_small_lay_framebuffer == null {
+        destroy_small_target()
+        vkdevice.fail("the clouds' vkCreateFramebuffer failed")
+        return false
+    }
+    return true
+}
+
+small_depth_pass() -> ptr { return g_small_depth_pass }
+small_depth_framebuffer() -> ptr { return g_small_depth_framebuffer }
+small_depth_view() -> ptr { return view_of(g_small_depth) }
+small_pass() -> ptr { return g_small_pass }
+small_framebuffer() -> ptr { return g_small_framebuffer }
+small_lay_pass() -> ptr { return g_small_lay_pass }
+small_lay_framebuffer() -> ptr { return g_small_lay_framebuffer }
+small_cloud() -> int { return g_small_cloud }
+small_motion() -> int { return g_small_motion }
+small_width() -> int { return g_small_width }
+small_height() -> int { return g_small_height }
+
+destroy_small_target() {
+    d = vkhost.device()
+    if g_small_depth_framebuffer != null { vk.vkDestroyFramebuffer(d, g_small_depth_framebuffer, null) }
+    if g_small_framebuffer != null { vk.vkDestroyFramebuffer(d, g_small_framebuffer, null) }
+    if g_small_lay_framebuffer != null { vk.vkDestroyFramebuffer(d, g_small_lay_framebuffer, null) }
+    g_small_depth_framebuffer = null
+    g_small_framebuffer = null
+    g_small_lay_framebuffer = null
+    if g_small_cloud != 0 { vkdesc.texture_destroy(g_small_cloud) }
+    if g_small_motion != 0 { vkdesc.texture_destroy(g_small_motion) }
+    g_small_cloud = 0
+    g_small_motion = 0
+    unkept(g_small_depth)
+    g_small_depth = null
+    g_small_width = 0
+    g_small_height = 0
+}
+
 // Motion blur's targets (#1273), in the scene's format: its tiles and their
 // neighbours' at a tile a texel, BLUR_TILE pixels of the scene's (0 and 1);
 // the blurred light at the light's size, `out_w` by `out_h` (the scene's,
@@ -2860,7 +2988,7 @@ destroy_frame() {
     // ae3d.vkreadback's, released by its hook.)
     if g_offscreen && g_images != null && (g_images as ptr[])[0..g_image_count][0] != null && g_offscreen_memory != null {
         vk.vkDestroyImage(d, (g_images as ptr[])[0..g_image_count][0], null)
-        vk.vkFreeMemory(d, g_offscreen_memory, null)
+        vkhost.memory_free(g_offscreen_memory)
         g_offscreen_memory = null
     }
     if g_images != null {
@@ -2889,6 +3017,7 @@ destroy_frame() {
     destroy_cloud_target()
     destroy_upscale_target()
     destroy_dof_target()
+    destroy_small_target()
     destroy_blur_target()
     destroy_screen_target()
     destroy_over_targets()
@@ -2915,8 +3044,8 @@ view_loaded() {
 }
 
 // --- generated by scripts/gen_view_swap.py: the state a view swaps ---
-// 102 variables, 8 bytes each. A view is saved from and loaded into the module's variables.
-const VIEW_CELLS = 102
+// 110 variables, 8 bytes each. A view is saved from and loaded into the module's variables.
+const VIEW_CELLS = 110
 
 view_save(cells: ptr) {
     ptrs = (cells as ptr[])[0..VIEW_CELLS]
@@ -3022,8 +3151,16 @@ view_save(cells: ptr) {
     ptrs[97] = g_guide_textures
     ptrs[98] = g_guided_framebuffer
     ptrs[99] = g_lay_framebuffer
-    ints[200] = g_view_texture
-    if g_surface_empty { ints[202] = 1 } else { ints[202] = 0 }
+    ints[200] = g_small_cloud
+    ints[202] = g_small_motion
+    ptrs[102] = g_small_depth
+    ptrs[103] = g_small_depth_framebuffer
+    ptrs[104] = g_small_framebuffer
+    ptrs[105] = g_small_lay_framebuffer
+    ints[212] = g_small_width
+    ints[214] = g_small_height
+    ints[216] = g_view_texture
+    if g_surface_empty { ints[218] = 1 } else { ints[218] = 0 }
 }
 
 view_load(cells: ptr) {
@@ -3130,8 +3267,16 @@ view_load(cells: ptr) {
     g_guide_textures = ptrs[97]
     g_guided_framebuffer = ptrs[98]
     g_lay_framebuffer = ptrs[99]
-    g_view_texture = ints[200]
-    g_surface_empty = ints[202] != 0
+    g_small_cloud = ints[200]
+    g_small_motion = ints[202]
+    g_small_depth = ptrs[102]
+    g_small_depth_framebuffer = ptrs[103]
+    g_small_framebuffer = ptrs[104]
+    g_small_lay_framebuffer = ptrs[105]
+    g_small_width = ints[212]
+    g_small_height = ints[214]
+    g_view_texture = ints[216]
+    g_surface_empty = ints[218] != 0
     view_loaded()
 }
 
@@ -3237,6 +3382,14 @@ view_reset() {
     g_guide_textures = null
     g_guided_framebuffer = null
     g_lay_framebuffer = null
+    g_small_cloud = 0
+    g_small_motion = 0
+    g_small_depth = null
+    g_small_depth_framebuffer = null
+    g_small_framebuffer = null
+    g_small_lay_framebuffer = null
+    g_small_width = 0
+    g_small_height = 0
     g_view_texture = 0
     g_surface_empty = false
 }

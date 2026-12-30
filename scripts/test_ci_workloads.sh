@@ -148,7 +148,7 @@ check_split() {
             if grep -Eq '^// ci: opengl|API_GL|^import ae3d[.](gl|offscreen)$' "tests/$suite.ae"; then return 1; fi
             grep -Fq platform.API_VULKAN "tests/$suite.ae"
         done
-        for suite in test_camera_path test_contact_history test_cpucanvas_drawn test_environment test_frame_limits test_lit_hooks_drawn test_world_text; do
+        for suite in test_camera_path test_contact_history test_cpucanvas_drawn test_environment test_frame_limits test_lit_hooks_drawn test_mirror test_texture_stream test_world_text; do
             if [ "$AE3D_CI_GPU" = 0 ]; then
                 if grep -Fxq "tests/$suite.ae" "$tmp/whole"; then return 1; fi
             else
@@ -248,7 +248,7 @@ check_split apps 2 1 1
 # No suite with a second copy of contrib or a script may move
 # onto libae3d. Check source and fallback optimisation independently.
 awk -f scripts/suite_routes.awk tests/test_*.ae > "$tmp/whole"
-grep -lE '^import contrib\.|^// ci: optimised|build/scripts|script_open' tests/test_*.ae > "$tmp/parts"
+grep -lE '^import[[:space:]]+(contrib|ae2d|vg)([.]|[[:space:]]|$)|^// ci: optimised|build/scripts|script_open' tests/test_*.ae > "$tmp/parts"
 awk '$2 != "library" {print $1}' "$tmp/whole" | diff -u "$tmp/parts" -
 grep -lE '^// ci: ((engine|consumer)-)?optimised' tests/test_*.ae > "$tmp/parts"
 awk '$3 {print $1}' "$tmp/whole" | diff -u "$tmp/parts" -
@@ -366,6 +366,15 @@ done
 sed -E 's/ (shader|tuple)-source / library /' "$tmp/pinned" > "$tmp/pinned_all"
 sed -E 's/ (shader|tuple)-source / library /' "$tmp/whole" | diff -u - "$tmp/pinned_all"
 
+# Selective imports of vec4[32] helpers, directly or through a fixture,
+# failed with E0301 after building the library on v0.1039.0 (52812067133).
+awk -v compiler_ref=v0.1039.0 -f scripts/suite_routes.awk tests/test_pushers.ae tests/test_pushers_lean.ae \
+    tests/test_lit_hooks.ae examples/wheat_field.ae tests/test_gpu_lit.ae > "$tmp/parts"
+for unit in tests/test_pushers tests/test_pushers_lean tests/test_lit_hooks examples/wheat_field; do
+    grep -Fxq "$unit.ae shader-source 0" "$tmp/parts"
+done
+grep -Fxq "tests/test_gpu_lit.ae library 0" "$tmp/parts"
+
 # These suites time the engine, so they can share its optimised build.
 # Retain optimisation if the library is unavailable on a given runner.
 for suite in crawl fall_heap writhe car_over_body springs; do
@@ -380,7 +389,12 @@ done
 for suite in trip_kerb ragdoll_fit get_up physics_lifetime vehicle; do
     grep -Eq "^tests/test_$suite.ae library [012]$" "$tmp/whole"
 done
-for suite in vk_device_choice vk_host_target; do
+# Direct consumers of the 2D submodule need its source, including examples.
+awk -f scripts/suite_routes.awk examples/aevg_panel.ae examples/page_shapes.ae examples/scene2d_page.ae > "$tmp/parts"
+for example in aevg_panel page_shapes scene2d_page; do
+    grep -Fxq "examples/$example.ae dependency 0" "$tmp/parts"
+done
+for suite in vk_device_choice vk_host_target aevg pageshapes scene2d; do
     grep -Fxq "tests/test_$suite.ae dependency 0" "$tmp/whole"
 done
 # Simulation positions and standalone mesh hulls stay in the engine's world.
@@ -908,4 +922,36 @@ SCENE
     rmdir build
     cd "$root"
     rmdir "$tmp/sampling"
+)
+
+# A fixture a program names is in the repository. One written by its generator
+# and left untracked passes where it was written and fails half an hour into
+# every leg. Files named for not being there (missing, none, no_such) are the
+# tests of that.
+(
+    git ls-files >"$tmp/tracked"
+    git grep -ohE '"(tests/fixtures|assets|examples)/[A-Za-z0-9_./-]+\.[a-z0-9]+"' -- 'tests/*.ae' 'tools/*.ae' 'examples/*.ae' |
+        tr -d '"' | grep -vE '/(missing|none|no_such[a-z_]*)\.[a-z0-9]+$' | sort -u >"$tmp/named"
+    [ -s "$tmp/named" ]
+    if grep -vxFf "$tmp/tracked" "$tmp/named" >"$tmp/absent"; then
+        echo "named by a test, a tool or an example and not in the repository:" >&2
+        cat "$tmp/absent" >&2
+        rm -f "$tmp/tracked" "$tmp/named" "$tmp/absent"
+        exit 1
+    fi
+    rm -f "$tmp/tracked" "$tmp/named" "$tmp/absent"
+)
+
+# A suite says "all checks passed" when it has: ci.sh takes a run that ends
+# well without those words for a failure, or for a skip where a backend was
+# missing, and either is found out only once the suite is built and run.
+(
+    git grep -L 'all checks passed' -- 'tests/test_*.ae' >"$tmp/unsaid" || true
+    if [ -s "$tmp/unsaid" ]; then
+        echo "suites that never say \"all checks passed\", which ci.sh counts a pass by:" >&2
+        cat "$tmp/unsaid" >&2
+        rm -f "$tmp/unsaid"
+        exit 1
+    fi
+    rm -f "$tmp/unsaid"
 )

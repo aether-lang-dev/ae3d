@@ -233,18 +233,19 @@ GPU_SUITES="test_cluster_prepass test_direct_light test_mesh_swap test_ray_recor
     test_creatures test_wakes test_ribbons test_heightfield_drawn test_time test_viewmodel test_sky_palette test_quality test_fog_height test_instance_uploads test_crowd_ecs test_crowd_render test_crowd_render_scale
     test_culling test_damage test_dent test_depth_clear test_depth_precision test_depth_proxy test_device_crowd
     test_dlss test_ecs_render test_engine_shadows test_engine_skybox
+    test_crowd_prepass test_lamps_in_gloss test_passes_apart test_plain_pixels test_wet_road
     test_figure test_fly_look test_fog test_gameobjects test_gi test_gltf_crowd test_hdr test_hierarchy
     test_hud_layout test_hud_vector test_fonts test_menu_scroll test_framebuffer_scale test_impostor test_instance_colours test_instance_positions test_interpolation
-    test_instance_streams test_instances test_lamp_clusters
+    test_instance_streams test_instances test_lamp_clusters test_mirror test_texture_stream
     test_camera_path test_cpucanvas_drawn test_environment test_lit_hooks_drawn test_world_text
     test_lamp_shadows test_dim_lamps test_lights test_mesh_edit test_model_mesh
     test_motion test_offscreen test_overlay test_particles_drawn test_gpu_particles test_physics
     test_ray_occlusion test_ray_occlusion_moving test_ray_shadows test_ray_reflections test_mirror_pictures test_readback_buffers test_start
     test_render test_render_scale test_scene_hold test_scene_look test_shading_isolation
     test_shading_knobs test_shadow_batches test_shadow_cascades test_sky_light
-    test_shadows test_skinned_render test_specular_occlusion test_diffuse_transmission test_porosity test_probes_still test_ssr test_taa test_texture_swap
-    test_trace test_velocity test_vk_fence_wait test_vk_mesh test_written_mesh test_vk_msl test_weather test_shelter_drawn test_splashes
-    test_emissive test_alpha_mask test_wind test_grass test_cloud_shadows test_hidden_size test_hud_hold test_agent_console test_agent_script test_agent_until test_agent_world test_instance_cull test_instance_lod test_far_impostor test_hlod test_stream_drive test_texture_release test_vk_prepass test_contact_history test_vk_rings test_vk_stages test_instance_still test_pose_bank_sets test_posed_levels test_host_framebuffer test_glpass test_vkpass test_neural_drawn test_mtlpass test_vk_host_target test_vk_native_window test_pipeline_cache test_start_uploads test_impostor_copse test_pushers"
+    test_shadows test_skinned_render test_specular_occlusion test_diffuse_transmission test_porosity test_wet_roughness test_probes_still test_ssr test_taa test_texture_swap
+    test_trace test_velocity test_vk_fence_wait test_vk_mesh test_written_mesh test_device_memory test_vk_msl test_weather test_shelter_drawn test_splashes test_smoke_drawn test_pool_waves test_small_clouds
+    test_emissive test_alpha_mask test_wind test_grass test_grass_wet test_cloud_shadows test_hidden_size test_hud_hold test_agent_console test_agent_script test_agent_until test_agent_world test_instance_cull test_instance_lod test_far_impostor test_hlod test_stream_drive test_texture_release test_vk_prepass test_contact_history test_vk_rings test_vk_stages test_instance_still test_pose_bank_sets test_posed_levels test_host_framebuffer test_glpass test_vkpass test_neural_drawn test_mtlpass test_vk_host_target test_vk_native_window test_pipeline_cache test_start_uploads test_impostor_copse test_pushers"
 suite_sources() {   # the suites this tier, and this shard of it, builds and runs
     local turn=0 suite name mine checksum byte i platform gpu once
     # Normalise whitespace once per partition. Spawning three subshells
@@ -275,12 +276,17 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                 # legs took 23 to 42 min, and with nine suites more would
                 # have taken 26 to 45. Placed so, 33 to 35. The rest are
                 # seconds each and take their turns.
+                # Rebalanced after 52812067133: the second and fifth
+                # runners reached 54 minutes. The added draws leave the
+                # first, third and sixth with several minutes to spare.
                 case "$name" in
-                    test_far_impostor|test_backend_parity|test_gpu_signal|test_ssr) mine=0 ;;
-                    test_gi|test_vk_stages|test_glossy_reflections|test_weather) mine=1 ;;
+                    test_far_impostor|test_backend_parity|test_gpu_signal|test_ssr|test_hlod) mine=0 ;;
+                    test_gi|test_glossy_reflections) mine=1 ;;
                     test_mesh_simplify|test_particles_drawn|test_grass|test_lamp_shadows) mine=2 ;;
+                    test_pose_bank_sets|test_impostor_copse) mine=2 ;;
                     test_ray_occlusion_moving|test_stream_drive|test_vk_prepass|test_batching) mine=3 ;;
-                    test_knockdowns|test_hlod|test_lit_hooks_drawn|test_pose_bank_sets|test_impostor_copse) mine=4 ;;
+                    test_knockdowns|test_lit_hooks_drawn) mine=4 ;;
+                    test_vk_stages|test_weather) mine=5 ;;
                     test_posed_levels|test_balance|test_exposure) mine=5 ;;
                     test_cpucanvas_drawn|test_surface_flow|test_camera_slide) mine=5 ;;
                     *) mine=-1 ;;
@@ -340,6 +346,17 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                                 test_gpu_ssao) if [ "$SHARD_COUNT" = 4 ]; then mine=0; fi ;;
                                 test_gpu_sky|test_crumple) mine=1 ;;
                             esac
+                            # The hash gave macos-2 2,368 s of leak runs in
+                            # 67cab766c's run against 1,593 and 1,307 on the
+                            # other two Intel legs, and it took 32 min to
+                            # their 25 and 19. With these moved, about 1,830,
+                            # 1,660 and 1,780.
+                            if [ "$SHARD_COUNT" = 4 ]; then
+                                case "$name" in
+                                    test_velocity_cut|test_gpu_upscale_time|test_warp) mine=3 ;;
+                                    test_walk_round_car) mine=2 ;;
+                                esac
+                            fi
                             if [ "$SHARD_COUNT" = 4 ] && [ "$mine" = 4 ]; then
                                 # Keep deaths apart from balance. macos-3 is
                                 # now Intel. In run 52106996063 stream took
@@ -360,6 +377,9 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                         mine=$((turn % SHARD_COUNT))
                     fi
                     turn=$((turn + 1))
+                    # Keep its turn too. Motion blur ran for 141 s
+                    # before the validation layer's second run.
+                    if [ "$TIER:$SHARD_COUNT:$name" = suites:6:test_motion_blur ]; then mine=3; fi
                     # The determinism trail also needs test_net_anim.
                     # Keep its turn so later suites retain their cache.
                     if [ "$name" = test_net_anim ]; then mine=0; fi
@@ -439,6 +459,7 @@ build_one() {   # build_one <source>: its log and its status, under BUILD_DIR
     #     vehicle_step on the suite's own aephysics world before aephysics
     #     was exported from the library; its consumers carry no aephysics
     #     source, so aephysics.* resolves to the library's, #1682);
+    #   ae2d.* or vg: available from the submodule on a source build only;
     #   `// ci: optimised`: a suite timed against a budget, built as the
     #     engine ships, its calls into the engine inlined. A CPU-heavy
     #     suite marked `// ci: engine-optimised` only needs the library's
@@ -926,6 +947,11 @@ elif PATH="$shaders_path" ./build/generate_shaders --check >/tmp/ae3d_shaders.lo
 else
     fail "generated Vulkan shaders are out of date; run build/generate_shaders"
     sed "s/^/        /" /tmp/ae3d_shaders.log | head -12
+    # The right files, for whoever cannot make them (scripts/fresh_shaders.sh):
+    # CI keeps this directory with the job.
+    if [ -n "${AE3D_PARITY_DUMP_FAILED:-}" ]; then
+        PATH="$shaders_path" ./scripts/fresh_shaders.sh "$AE3D_PARITY_DUMP_FAILED" 2>&1 | sed "s/^/        /"
+    fi
 fi
 
 # The same trees' MSL (src/ae3d/metal), which the generator checks is
@@ -2076,6 +2102,7 @@ step "benchmarks"
 if [ -n "${CI:-}" ]; then
     export AE3D_BENCH_FRAMES="${AE3D_BENCH_FRAMES:-10}"
     export AE3D_BENCH_CROWD="${AE3D_BENCH_CROWD:-4096}"
+    export AE3D_BENCH_RECORD_WARM="${AE3D_BENCH_RECORD_WARM:-2}"
     export AE3D_BENCH_BLOCKS="${AE3D_BENCH_BLOCKS:-1}"
 fi
 if [ -n "${smoke_library:-}" ] && [ -n "${smoke_targets:-}" ]; then

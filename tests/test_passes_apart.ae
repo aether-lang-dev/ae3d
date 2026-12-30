@@ -1,0 +1,400 @@
+// A frame's draws recorded by several threads at once (vulkan.set_passes_apart,
+// #2171) are the draws one thread records: the same picture, to the bit, and
+// the same counts of draws, pipelines, materials and sets, frame after frame,
+// for a scene of every kind of draw that is recorded in a way of its own:
+//
+//   - many models each drawn alone, some with a colour picture, some with
+//     uniforms of their own, one of which (the wetness) the draws after it
+//     keep, whichever thread records them;
+//   - copies that merge, standing and moving;
+//   - figures on their skeletons, a crowd posed from a bank, a field of copies
+//     drawn at its levels, by runs;
+//   - a model cut, one faded, one that sways, one in the foreground, one with
+//     a program's own hooks in the lit shaders, water;
+//   - panes, one of which shows only its nearest surface;
+//
+// with shadows, the depth prepass and its occlusion, in a view and in the
+// window's frame; and with no prepass. The scene is drawn whole three times: on
+// one thread, on the pool, and on one thread again, which says that the scene
+// itself draws the same twice.
+//
+// Told that the pool recorded it: more pieces than one, and none on one thread.
+//
+// Headless, offscreen, Vulkan; skips where there is no driver.
+
+import std.list
+import std.os
+import ae3d.anim
+import ae3d.cascades
+import ae3d.core
+import ae3d.geometry
+import ae3d.gltf
+import ae3d.jobs
+import ae3d.lithooks
+import ae3d.loader
+import ae3d.posing
+import ae3d.shaderlib (splat3, Texture)
+import ae3d.vkpipes
+import ae3d.vulkan
+import tests.lib.wheathooks
+import tests.lib.wheathooks (Pushers)
+import tests.lib.wheathooks_spirv
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern sin(x: float) -> float
+extern cos(x: float) -> float
+
+const WIDTH = 256
+const HEIGHT = 144
+const FRAMES = 5
+const ALONE = 260
+const MERGED_KINDS = 12
+const MERGED_EACH = 9
+const PANES = 70
+const FIELD = 400
+const WALKERS = 60
+const POSES = 12
+const FIGURES = 4
+const FIGURE = "tests/fixtures/people/ual1_rigify.glb"
+const PICTURE = "tests/fixtures/images/b24.bmp"
+
+var g_failures = 0
+
+check(name: string, ok: bool) {
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        g_failures = g_failures + 1
+        println("  FAIL ${name}")
+    }
+}
+
+// A frame of a run: its picture's sum, the view's, and its counts.
+struct Told {
+    picture: long
+    draws: int
+    pipelines: int
+    materials: int
+    binds: int
+    pieces: int
+}
+
+some(k: int) -> float {
+    x = sin((k as float) * 12.9898) * 43758.5453
+    return x - core.floor_of(x)
+}
+
+shape_of(k: int) -> *Model {
+    if k % 4 == 0 { return loader.cylinder(0.5, 0.5, 12) }
+    if k % 4 == 1 { return loader.sphere(0.5, 12, 8) }
+    if k % 4 == 2 { return loader.torus(0.5, 0.15, 12, 8) }
+    return loader.cube(1.0)
+}
+
+put(backend: *Backend, models: ptr, m: *Model, x: float, y: float, z: float) {
+    core.model_set_position(m, x, y, z)
+    core.model_recalculate_bounds(m)
+    core.backend_add_model(backend, m)
+    list.add_raw(models, m as ptr)
+}
+
+painted(k: int) -> *Model {
+    m = shape_of(k)
+    core.model_set_diffuse(m, some(k), some(k + 700), some(k + 900))
+    core.model_set_pbr(m, some(k + 50) * 0.5, 0.2 + some(k + 90) * 0.7)
+    return m
+}
+
+// The scene drawn FRAMES frames, on the pool or on one thread; false when
+// Vulkan would not start.
+run(apart: bool, prepass: bool, told: ptr) -> bool {
+    r = vulkan.renderer_new()
+    vulkan.set_passes_apart(apart)
+    backend = vulkan.backend(r)
+    if !core.backend_init(&backend, null, WIDTH, HEIGHT) {
+        vulkan.renderer_free(r)
+        return false
+    }
+    vulkan.renderer_set_prepass(r, prepass)
+    vulkan.renderer_set_ssao(r, true, 1.0, 1.0)
+    core.backend_set_shadows(&backend, true)
+    core.backend_set_clear_color(&backend, 0.4, 0.5, 0.7)
+    core.set_frustum_culling(true)
+    models = list.new()
+    ground = loader.quad(120.0, 120.0)
+    core.model_matte(ground, 0.4, 0.4, 0.4)
+    put(&backend, models, ground, 0.0, 0.0, 0.0)
+
+    hooks = wheathooks.wheat(Pushers { count: 0 }, 0.0, splat3(0.0), 0.3, Texture { image: null }, splat3(0.0))
+    k = 0
+    while k < ALONE {
+        m = painted(k)
+        if k % 9 == 4 { core.model_set_texture(m, PICTURE) }
+        if k % 7 == 3 { core.model_set_uniform_float(m, "clearcoatIntensity", some(k + 60)) }
+        // A word of the block no default puts back.
+        if k == 40 { core.model_set_uniform_float(m, "wetness", 0.9) }
+        if k == 170 { core.model_set_uniform_float(m, "wetness", 0.35) }
+        if k == 60 { core.model_set_clip(m, core.vec3(0.0, 1.0, 0.0), 0.1, 0.05, 3.0) }
+        if k % 50 == 10 { core.model_set_fade(m, 0.4) }
+        if k % 31 == 5 { core.model_set_sway(m, core.SWAY_TREE, 0.6, 1.0) }
+        if k % 40 == 8 { _h = core.model_set_lit_hooks(m, hooks, wheathooks_spirv.wheat()) }
+        if k == 100 { core.model_set_foreground(m, true) }
+        a = some(k + 100) * 6.2831853
+        d = 3.0 + some(k + 200) * 14.0
+        put(&backend, models, m, cos(a) * d, 0.3 + some(k + 300) * 2.0, sin(a) * d)
+        k = k + 1
+    }
+    movers = list.new()
+    k = 0
+    while k < MERGED_KINDS {
+        first = painted(k + 4000)
+        i = 0
+        while i < MERGED_EACH {
+            m = first
+            if i > 0 { m = core.model_clone(first) }
+            n = k * MERGED_EACH + i
+            put(&backend, models, m, some(n + 5000) * 24.0 - 12.0, 0.2, some(n + 6000) * 24.0 - 12.0)
+            if k % 3 == 0 { list.add_raw(movers, m as ptr) }
+            i = i + 1
+        }
+        k = k + 1
+    }
+
+    // A field of copies at two levels, still, so cut into clusters.
+    field = loader.sphere(0.2, 10, 8)
+    _e = core.model_enable_instancing(field, FIELD)
+    i = 0
+    while i < FIELD {
+        core.model_set_instance_position(field, i, core.vec3(((i % 20) as float) * 1.6 - 16.0, 0.2, ((i / 20) as float) * 1.6 - 16.0))
+        i = i + 1
+    }
+    far = loader.cube(0.3)
+    _l = core.model_add_instance_lod(field, geometry.mesh_clone(far.mesh), 14.0)
+    put(&backend, models, field, 0.0, 0.0, 0.0)
+
+    sea = loader.water_surface(8.0, 14.0, 0.0, 12)
+    core.model_set_shader(sea, core.shader_named(core.SHADER_WATER, "", ""))
+    put(&backend, models, sea, 0.0, 0.25, 0.0)
+
+    k = 0
+    while k < PANES {
+        m = loader.cube(1.0)
+        core.model_set_scale(m, 0.9, 1.2, 0.05)
+        core.model_set_diffuse(m, some(k), 0.8, some(k + 30))
+        core.model_set_alpha(m, 0.3 + some(k + 70) * 0.4)
+        if k % 20 == 3 { core.model_set_nearest_only(m, true) }
+        a = some(k + 2100) * 6.2831853
+        d = 2.0 + some(k + 2200) * 12.0
+        put(&backend, models, m, cos(a) * d, 0.8, sin(a) * d)
+        k = k + 1
+    }
+
+    // Figures on their skeletons, and a crowd over a bank of their walk.
+    scenes = list.new()
+    registries = list.new()
+    k = 0
+    while k < FIGURES {
+        scene = gltf.load(FIGURE)
+        if scene == null { break }
+        registry = anim.registry_new()
+        _p = gltf.play(scene, "Walk_Loop", registry, true)
+        core.model_set_position(gltf.root(scene, 0), (k as float) * 1.2 - 2.0, 0.0, 6.0)
+        i = 0
+        while i < gltf.model_count(scene) {
+            core.backend_add_model(&backend, gltf.model(scene, i))
+            i = i + 1
+        }
+        list.add_raw(scenes, scene as ptr)
+        list.add_raw(registries, registry as ptr)
+        k = k + 1
+    }
+    check("the figures are there", list.size(scenes) == FIGURES)
+    source = gltf.load(FIGURE)
+    bank = null as ptr
+    if source != null {
+        bank = gltf.bake_bank(source, "Walk_Loop", POSES)
+        crowd = core.model_clone(gltf.primitive(source, 0))
+        _i = core.model_enable_instancing(crowd, WALKERS)
+        core.model_set_pose_bank(crowd, bank, POSES)
+        _f = core.model_enable_instance_phases(crowd)
+        i = 0
+        while i < WALKERS {
+            core.model_set_instance_position(crowd, i, core.vec3(some(i + 800) * 20.0 - 10.0, 0.0, some(i + 850) * 20.0 - 10.0))
+            core.model_set_instance_phase(crowd, i, some(i))
+            i = i + 1
+        }
+        put(&backend, models, crowd, 0.0, 0.0, 0.0)
+    }
+
+    cam = core.camera_new(WIDTH, HEIGHT)
+    core.camera_set_position(cam, core.vec3(0.0, 6.0, 17.0))
+    core.camera_look_at(cam, core.vec3(0.0, 0.5, 0.0))
+    side = core.camera_new(WIDTH / 2, HEIGHT / 2)
+    core.camera_set_position(side, core.vec3(15.0, 5.0, -8.0))
+    core.camera_look_at(side, core.vec3(0.0, 0.5, 0.0))
+    sun = core.light_sun(core.vec3(0.4, 0.7, 0.3))
+    lamp = core.light_point(core.vec3(0.0, 4.0, 0.0), core.vec3(1.0, 0.8, 0.5), 4.0, 14.0)
+    core.backend_add_light(&backend, lamp)
+    // The view's picture is on a board the window's frame shows.
+    view = vulkan.renderer_view_new(r, WIDTH / 2, HEIGHT / 2)
+    board = loader.cube(1.0)
+    core.model_set_scale(board, 6.0, 3.4, 0.1)
+    core.material_set_texture_id(board.material, vulkan.renderer_view_texture(r, view))
+    put(&backend, models, board, -4.0, 4.0, -4.0)
+
+    f = 0
+    while f < FRAMES {
+        k = 0
+        while k < list.size(registries) {
+            reg = list.get_raw(registries, k) as *Registry
+            anim.registry_advance(reg, 0.0166667)
+            anim.registry_apply(reg)
+            k = k + 1
+        }
+        k = 0
+        while k < list.size(movers) {
+            m = list.get_raw(movers, k) as *Model
+            core.model_set_position(m, m.position.x + 0.03, 0.2 + some(k + f) * 0.2, m.position.z)
+            k = k + 1
+        }
+        vulkan.renderer_view_render(r, view, side, sun)
+        core.backend_render(&backend, cam, sun)
+        t = (told + f * sizeof(Told)) as *Told
+        t.draws = vulkan.renderer_draw_calls(r)
+        t.pipelines = vulkan.renderer_program_binds(r)
+        t.materials = vulkan.renderer_material_binds(r)
+        t.binds = r.last_scene_binds
+        t.pieces = vulkan.pieces_drawn()
+        pixels = core.backend_frame_pixels(&backend)
+        t.picture = 0
+        if pixels != null {
+            words = (pixels as int[])[0..WIDTH * HEIGHT]
+            k = 0
+            while k < words.len {
+                t.picture = t.picture * 1000003 + (words[k] as long)
+                k = k + 1
+            }
+        }
+        f = f + 1
+    }
+
+    vulkan.renderer_view_free(r, view)
+    k = 0
+    while k < list.size(models) {
+        core.backend_remove_model(&backend, list.get_raw(models, k) as *Model)
+        k = k + 1
+    }
+    k = 0
+    while k < list.size(scenes) {
+        scene = list.get_raw(scenes, k) as *GltfScene
+        i = 0
+        while i < gltf.model_count(scene) {
+            core.backend_remove_model(&backend, gltf.model(scene, i))
+            i = i + 1
+        }
+        anim.registry_free(list.get_raw(registries, k) as *Registry)
+        gltf.scene_free(scene)
+        k = k + 1
+    }
+    k = list.size(models) - 1
+    while k >= 0 {
+        core.model_free(list.get_raw(models, k) as *Model)
+        k = k - 1
+    }
+    core.model_free(far)
+    if bank != null { posing.posebank_destroy(bank) }
+    if source != null { gltf.scene_free(source) }
+    lithooks.hooks_free(hooks)
+    list.free(models)
+    list.free(movers)
+    list.free(scenes)
+    list.free(registries)
+    core.camera_free(cam)
+    core.camera_free(side)
+    core.light_free(sun)
+    core.light_free(lamp)
+    core.backend_cleanup(&backend)
+    vulkan.renderer_free(r)
+    return true
+}
+
+same_pictures(a: ptr, b: ptr) -> bool {
+    same = true
+    f = 0
+    while f < FRAMES {
+        x = (a + f * sizeof(Told)) as *Told
+        y = (b + f * sizeof(Told)) as *Told
+        if x.picture != y.picture {
+            println("    frame ${f}: the pictures differ")
+            same = false
+        }
+        f = f + 1
+    }
+    return same
+}
+
+same_counts(a: ptr, b: ptr) -> bool {
+    same = true
+    f = 0
+    while f < FRAMES {
+        x = (a + f * sizeof(Told)) as *Told
+        y = (b + f * sizeof(Told)) as *Told
+        if x.draws != y.draws || x.pipelines != y.pipelines || x.materials != y.materials || x.binds != y.binds {
+            println("    frame ${f}: ${x.draws} draws, ${x.pipelines} pipelines, ${x.materials} materials, ${x.binds} sets, against ${y.draws}, ${y.pipelines}, ${y.materials}, ${y.binds}")
+            same = false
+        }
+        f = f + 1
+    }
+    return same
+}
+
+compare(label: string, prepass: bool) -> bool {
+    one = calloc(FRAMES, sizeof(Told))
+    many = calloc(FRAMES, sizeof(Told))
+    again = calloc(FRAMES, sizeof(Told))
+    if !run(false, prepass, one) { return false }
+    _m = run(true, prepass, many)
+    _a = run(false, prepass, again)
+    first = one as *Told
+    last = (many + (FRAMES - 1) * sizeof(Told)) as *Told
+    println("${label}: ${last.draws} draws, ${last.pipelines} pipelines, ${last.materials} materials, ${last.pieces} pieces")
+    check("${label}: a picture is drawn", first.picture != 0 && first.draws > ALONE)
+    check("${label}: one thread draws the same twice", same_pictures(one, again) && same_counts(one, again))
+    check("${label}: one thread records no pieces", first.pieces == 0)
+    check("${label}: the pool records it in pieces", last.pieces > 1)
+    check("${label}: the same picture side by side, to the bit", same_pictures(one, many))
+    check("${label}: the same draws and binds side by side", same_counts(one, many))
+    free(one)
+    free(many)
+    free(again)
+    return true
+}
+
+main() {
+    if !vulkan.available() {
+        println("test_passes_apart: SKIP no Vulkan driver")
+        return
+    }
+    // As many threads whatever the machine has.
+    jobs.start(4)
+    // Exercise every draw on both targets for all six runs. The equality
+    // checks only need a small offscreen picture and one sample per pixel.
+    cascades.set_size(512)
+    vulkan.set_samples(1)
+    // A pipeline's forms (#2115) are made beside the frames and used once they
+    // are there, within a hair of the same picture: not at one frame of both.
+    vkpipes.set_forms_after(0 - 1)
+    if !compare("with the prepass", true) {
+        println("test_passes_apart: SKIP Vulkan would not start")
+        jobs.stop()
+        return
+    }
+    _w = compare("with none", false)
+    jobs.stop()
+    if g_failures > 0 {
+        println("test_passes_apart: ${g_failures} FAILED")
+        os.exit(1)
+    }
+    println("test_passes_apart: all checks passed")
+}

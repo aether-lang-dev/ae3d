@@ -34,6 +34,25 @@ mat4 ae3d_shaders_throng_skin_at(sampler2D bank, vec4 joints, vec4 weights, int 
     return ((((weights.x * ae3d_shaders_throng_bone_at(bank, int(joints.x), frame)) + (weights.y * ae3d_shaders_throng_bone_at(bank, int(joints.y), frame))) + (weights.z * ae3d_shaders_throng_bone_at(bank, int(joints.z), frame))) + (weights.w * ae3d_shaders_throng_bone_at(bank, int(joints.w), frame)));
 }
 
+mat4 ae3d_shaders_throng_skin_at_phase(sampler2D bank, vec4 joints, vec4 weights, float phase, int frames) {
+    float fpos = fract(phase) * float(frames);
+    int frame0 = int(floor(fpos));
+    float blend = fpos - float(frame0);
+    if (frame0 < 0) {
+        frame0 = 0;
+        blend = 0.0;
+    }
+    if (frame0 >= frames) {
+        frame0 = frames - 1;
+        blend = 0.0;
+    }
+    int frame1 = frame0 + 1;
+    if (frame1 >= frames) {
+        frame1 = 0;
+    }
+    return ((ae3d_shaders_throng_skin_at(bank, joints, weights, frame0) * (1.0 - blend)) + (ae3d_shaders_throng_skin_at(bank, joints, weights, frame1) * blend));
+}
+
 void main() {
     mat4 model_matrix = (throng.model * instanceModel);
     if (shadow.reach.w > 0.0 && distance(model_matrix[3].xyz, shadow.reach.xyz) > shadow.reach.w) {
@@ -43,22 +62,7 @@ void main() {
         fragTexCoord = inTexCoord;
         return;
     }
-    float fpos = instancePhase * float(throng.frames);
-    int frame0 = int(floor(fpos));
-    float blend = fpos - float(frame0);
-    if (frame0 < 0) {
-        frame0 = 0;
-        blend = 0.0;
-    }
-    if (frame0 >= throng.frames) {
-        frame0 = throng.frames - 1;
-        blend = 0.0;
-    }
-    int frame1 = frame0 + 1;
-    if (frame1 >= throng.frames) {
-        frame1 = 0;
-    }
-    mat4 skin = ((ae3d_shaders_throng_skin_at(pose_bank, inJoints, inWeights, frame0) * (1.0 - blend)) + (ae3d_shaders_throng_skin_at(pose_bank, inJoints, inWeights, frame1) * blend));
+    mat4 skin = ae3d_shaders_throng_skin_at_phase(pose_bank, inJoints, inWeights, instancePhase, throng.frames);
     vec4 posed = (skin * vec4(inPosition, 1.0));
     gl_Position = ((shadow.light_space * model_matrix) * posed);
     BindPos = inPosition;
