@@ -927,3 +927,17 @@ SCENE
     fi
     rm -f "$tmp/tracked" "$tmp/named" "$tmp/absent"
 )
+
+# A suite says "all checks passed" when it has: ci.sh takes a run that ends
+# well without those words for a failure, or for a skip where a backend was
+# missing, and either is found out only once the suite is built and run.
+(
+    git grep -L 'all checks passed' -- 'tests/test_*.ae' >"$tmp/unsaid" || true
+    if [ -s "$tmp/unsaid" ]; then
+        echo "suites that never say \"all checks passed\", which ci.sh counts a pass by:" >&2
+        cat "$tmp/unsaid" >&2
+        rm -f "$tmp/unsaid"
+        exit 1
+    fi
+    rm -f "$tmp/unsaid"
+)
