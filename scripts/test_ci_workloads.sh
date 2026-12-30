@@ -909,3 +909,35 @@ SCENE
     cd "$root"
     rmdir "$tmp/sampling"
 )
+
+# A fixture a program names is in the repository. One written by its generator
+# and left untracked passes where it was written and fails half an hour into
+# every leg. Files named for not being there (missing, none, no_such) are the
+# tests of that.
+(
+    git ls-files >"$tmp/tracked"
+    git grep -ohE '"(tests/fixtures|assets|examples)/[A-Za-z0-9_./-]+\.[a-z0-9]+"' -- 'tests/*.ae' 'tools/*.ae' 'examples/*.ae' |
+        tr -d '"' | grep -vE '/(missing|none|no_such[a-z_]*)\.[a-z0-9]+$' | sort -u >"$tmp/named"
+    [ -s "$tmp/named" ]
+    if grep -vxFf "$tmp/tracked" "$tmp/named" >"$tmp/absent"; then
+        echo "named by a test, a tool or an example and not in the repository:" >&2
+        cat "$tmp/absent" >&2
+        rm -f "$tmp/tracked" "$tmp/named" "$tmp/absent"
+        exit 1
+    fi
+    rm -f "$tmp/tracked" "$tmp/named" "$tmp/absent"
+)
+
+# A suite says "all checks passed" when it has: ci.sh takes a run that ends
+# well without those words for a failure, or for a skip where a backend was
+# missing, and either is found out only once the suite is built and run.
+(
+    git grep -L 'all checks passed' -- 'tests/test_*.ae' >"$tmp/unsaid" || true
+    if [ -s "$tmp/unsaid" ]; then
+        echo "suites that never say \"all checks passed\", which ci.sh counts a pass by:" >&2
+        cat "$tmp/unsaid" >&2
+        rm -f "$tmp/unsaid"
+        exit 1
+    fi
+    rm -f "$tmp/unsaid"
+)

@@ -45,7 +45,7 @@ import ae3d.shaders.pane
 exports (
     Lens, MOST, lens_new, lens_free, visor, windscreen, on_glass, on_glass_out, set_size, set_shape, set_grip, set_focus, set_rain, set_dust, set_insects, add_insect, set_dirt_colour,
     set_air, set_air_from_camera, set_gusts, set_drying, add_drop, splash, add_water, add_dirt, wipe, clear, step, drops, drop_x, drop_y,
-    drop_radius, drop_speed, drop_lean_x, drop_lean_y, water_at, dirt_at, clean, WIDE, TALL, least_seen, marks_shown, drops_shown
+    drop_radius, drop_speed, drop_lean_x, drop_lean_y, water_at, dirt_at, clean, WIDE, TALL, least_seen, marks_shown, drops_shown, sheet_shown
 )
 
 extern calloc(count: int, size: int) -> ptr
@@ -132,7 +132,9 @@ struct Lens {
     owed: float                      // drops due to land
     wet: ptr                         // f32[WIDE * TALL]
     dirt: ptr                        // f32[WIDE * TALL]
-    marks: ptr                       // the two as RGBA bytes
+    marks: ptr                       // the two as RGBA bytes: a sheet's in `shown`, under its drops
+    waits: int                       // the steps before a sheet's are given again
+    part: ptr                        // int[4], the part of a sheet's picture that changed
     shown: ptr                       // int[pane.WIDTH * pane.ROWS], the drops and their grid as pane reads them
     listed_wide: float               // the pane's size they were put there for
     listed_tall: float
@@ -211,6 +213,8 @@ lens_new(e: *Engine, width: float) -> *Lens {
     l.dirt = calloc(WIDE * TALL, 4)
     l.marks = calloc(WIDE * TALL, 4)
     l.shown = calloc(pane.WIDTH * pane.ROWS, 4)
+    l.part = calloc(4, 4)
+    l.waits = 0
     renumber(l)
     l.behaviour = null
     l.sheet = null
@@ -274,6 +278,14 @@ on_glass_out(e: *Engine, sheet: @keep *Model, out: Vec3) -> *Lens {
     l.way_out = core.v3_normalize(laid.out)
     l.faces = laid.apart * size
     set_focus(l, 0.0)
+    // Its marks lie under its drops in the one picture its material takes.
+    free(l.shown)
+    free(l.marks)
+    l.shown = calloc(pane.WIDTH * pane.SHEET_ROWS, 4)
+    l.marks = l.shown + pane.WIDTH * pane.ROWS * 4
+    for k in 0..WIDE * TALL { mem.set_byte(l.marks, k * 4 + 2, l.stroke) }
+    l.moved = true
+    l.changed = true
     return l
 }
 
@@ -471,8 +483,9 @@ lens_free(l: *Lens) {
     free(l.drop)
     free(l.wet)
     free(l.dirt)
-    free(l.marks)
+    if l.sheet == null { free(l.marks) }
     free(l.shown)
+    free(l.part)
     heap.free(l)
 }
 
@@ -1236,19 +1249,56 @@ fn ride(l: *Lens, delta: float) {
     pulled(l, core.vec3(c.m12, c.m13, c.m14), right, core.v3_mul(down, 0.0 - 1.0), out, delta)
 }
 
+// A sheet's drops and its marks as the shader reads them (ae3d.shaders.pane):
+// pane.WIDTH by pane.SHEET_ROWS RGBA bytes, good until the next step.
+sheet_shown(l: *Lens) -> ptr
+requires l.sheet != null
+{
+    _m = marks_shown(l)
+    dust = l.shown + pane.WIDTH * (pane.SHEET_ROWS - 1) * 4
+    mem.set_byte(dust, 0, (core.clampf(l.dirt_r, 0.0, 1.0) * 255.0 + 0.5) as int)
+    mem.set_byte(dust, 1, (core.clampf(l.dirt_g, 0.0, 1.0) * 255.0 + 0.5) as int)
+    mem.set_byte(dust, 2, (core.clampf(l.dirt_b, 0.0, 1.0) * 255.0 + 0.5) as int)
+    return drops_shown(l)
+}
+
 // A step of it, and its drops given to the device.
 fn on_sheet(l: *Lens, e: *Engine, delta: float) {
     step(l, delta)
-    if l.count == 0 {
+    if clean(l) {
         sheet_wears(l, 0)
         return
     }
+    // The marks go as slowly as water dries and dust comes: every fourth
+    // step is enough, and what one of them costs is most of the picture.
+    l.waits = l.waits - 1
+    marks = l.changed && l.waits <= 0
     drops = drops_shown(l)
+    if marks || l.picture == 0 {
+        l.waits = 4
+        drops = sheet_shown(l)
+    }
     if l.picture == 0 {
-        l.picture = engine.texture_new(e, pane.WIDTH, pane.ROWS, drops)
+        l.picture = engine.texture_new(e, pane.WIDTH, pane.SHEET_ROWS, drops)
         l.moved = false
-    } else if l.moved {
-        if engine.texture_update(e, l.picture, pane.WIDTH, pane.ROWS, drops) { l.moved = false }
+    } else if l.moved || marks {
+        // Only the part that changed: the drops every step they move, the
+        // marks when there are some.
+        from = 0
+        rows = pane.SHEET_ROWS
+        if !marks { rows = pane.ROWS }
+        if !l.moved {
+            from = pane.ROWS
+            rows = pane.SHEET_ROWS - pane.ROWS
+        }
+        part = (l.part as int[])[0..4]
+        part[0] = 0
+        part[1] = from
+        part[2] = pane.WIDTH
+        part[3] = rows
+        if engine.texture_update_parts(e, l.picture, pane.WIDTH, pane.SHEET_ROWS, drops, l.part, 1) {
+            l.moved = false
+        } else if marks { l.changed = true }
     }
     sheet_wears(l, l.picture)
 }
@@ -1368,6 +1418,10 @@ fn run_drops(l: *Lens, dt: float) {
     kick = 2.0 * l.gusts * sqrt(1.0 - keep * keep)
     l.gust_along = l.gust_along * keep + (random(l) + random(l) + random(l) - 1.5) * kick
     l.gust_aside = l.gust_aside * keep + (random(l) + random(l) + random(l) - 1.5) * kick
+    // Smaller than this a drop is part of the fine water: on a sheet in the
+    // scene, half a pixel of a 1080 line picture from 0.6 m off, sooner.
+    small = 0.00015
+    if l.sheet != null { small = 0.0002 }
     // One that hangs changes slowly: of many each is looked at in its turn.
     l.turn = (l.turn + 1) % 4
     turns = 1
@@ -1388,7 +1442,7 @@ fn run_drops(l: *Lens, dt: float) {
             since = dt * (turns as float)
         }
         r = d[at + 2] - since * 0.000002 * (1.0 + wind / 5.0) * (90.0 / l.drying)
-        if r < 0.00015 {
+        if r < small {
             paint(l, d[at], d[at + 1], d[at], d[at + 1], 0.0004, ADD_WATER, 0.3)
             remove(l, i)
             continue
@@ -1474,7 +1528,7 @@ fn run_drops(l: *Lens, dt: float) {
             back = greater(0.0 - d[at + SHED], (r + own) * 1.1)
             aside = (random(l) - 0.5) * r
             d[at + SHED] = d[at + SHED] + next_bead(l, r)
-            if own >= 0.00015 {
+            if own >= small {
                 bead_x[beads] = d[at] - (vx * back + vy * aside) / speed
                 bead_y[beads] = d[at + 1] - (vy * back - vx * aside) / speed
                 bead_r[beads] = own

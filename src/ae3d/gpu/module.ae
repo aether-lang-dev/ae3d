@@ -116,7 +116,7 @@ exports (
     v1, v2, v3, v4, vstruct, val_set, val_field, val_free, val_is_struct, val_n, val_x, val_y, val_z, val_w, val_bool,
     cpu_new, cpu_run, cpu_free, cpu_set_viewport, cpu_set_frag_coord, cpu_set_sample, cpu_discarded, last_error,
     hook, is_hook, set_hook, hook_of, hook_prefix, HOOK_STAGE,
-    part, part_on, has_part, PART_CONSTANT, leaves, LEFT_CONSTANT, or_so, OTHER_CONSTANT
+    part, part_on, has_part, PART_CONSTANT, leaves, LEFT_CONSTANT, or_so, OTHER_CONSTANT, holds, HELD_CONSTANT
 )
 
 // A shader: its name and the tree its quote made, which it owns, and
@@ -177,6 +177,14 @@ struct GpuShader {
     part_outs: int   // how many outputs a form without it writes
     left: string     // the helper a pipeline may answer false (leaves), "" for none
     other: string    // the helper a pipeline may answer true (or_so), "" for none
+    held: ptr        // the uniforms a pipeline may take as told (holds): list of *GpuHeld
+}
+
+// A uniform some pipelines hold to one value (holds).
+struct GpuHeld {
+    text: string     // as the shader's text reads it: material.layers, material.parallax.x
+    value: string    // what it is held to, as GLSL
+    group: int
 }
 
 // A capture asked for by name, resolved once (named).
@@ -272,6 +280,7 @@ fragment(name: string, t: quote.Tree) -> *GpuShader {
     s.part_outs = 0
     s.left = ""
     s.other = ""
+    s.held = null
     return s
 }
 
@@ -374,6 +383,8 @@ shader_free(s: *GpuShader) {
     s.left = ""
     s.other = ""
     s.name = ""
+    held_free(s.held)
+    s.held = null
     heap.free(s)
 }
 
@@ -3110,7 +3121,7 @@ fn glsl_expr(t: quote.Tree, n: quote.Node, outer: int, right: int) -> string {
                 if kept || (local_named(quote.body(g_helper as quote.Tree), root) as ptr) != null {
                     refuse(t, n, "${quote.function_name(g_helper as quote.Tree)} reads ${u.text} in place, but its own ${root} hides it; name one of them apart")
                 }
-                return u.text
+                return held_read(u.text)
             }
         }
     }
@@ -3132,7 +3143,7 @@ fn glsl_expr(t: quote.Tree, n: quote.Node, outer: int, right: int) -> string {
         if g_pixel_param != "" && quote.kind(o) == quote.LOCAL && quote.name(o) == g_pixel_param {
             return glsl_name(quote.name(n))
         }
-        return "${glsl_expr(t, o, PREC_POSTFIX, 0)}.${glsl_name(quote.name(n))}"
+        return held_read("${glsl_expr(t, o, PREC_POSTFIX, 0)}.${glsl_name(quote.name(n))}")
     }
     if k == quote.MAKE { return glsl_make(t, n) }
     if k == quote.INDEX {
@@ -3768,6 +3779,81 @@ fn is_other(s: *GpuShader, function: string) -> bool {
 // Whether the helper `function` is what a pipeline of `s` may answer false.
 fn is_left(s: *GpuShader, function: string) -> bool {
     return s.left != "" && (function == s.left || string.ends_with(function, "_${s.left}") == 1)
+}
+
+// ── Uniforms some pipelines take as told ───────────────────────────────
+//
+// One shader draws every surface, and a draw says by its uniforms what it is
+// made of: no layers, no parallax, nothing cut away. The code for all of it is
+// in every pixel's pipeline all the same, and the pixel pays for it: its
+// registers, and its depth, which a shader that may discard does not write
+// before it has run.
+//
+// holds(s, group, text, value) says that a pipeline of `group` may take the
+// uniform the shader's text reads as `text` ("material.layers",
+// "material.parallax.x") for `value`, GLSL's of the uniform's type. In
+// Vulkan's text each read of it is then `value` where the group's
+// specialization constant (HELD_CONSTANT + group) is true and the uniform
+// where it is not, which is what a pipeline has that says nothing; the driver
+// folds it, and leaves out what the value makes unreachable. Who draws with a
+// pipeline that says so has seen to it that the draw's own values come to the
+// same picture (ae3d.vkpipes, form_of). The other languages and the CPU read
+// the uniform.
+const HELD_CONSTANT = 3
+const HELD_GROUPS = 8
+
+holds(s: *GpuShader, group: int, text: string, value: string) {
+    if group < 0 || group >= HELD_GROUPS { return }
+    if s.held == null { s.held = list.new() }
+    h = heap.new(GpuHeld)
+    h.text = string.copy(text)
+    h.value = string.copy(value)
+    h.group = group
+    list.add_raw(s.held, h as ptr)
+}
+
+fn held_free(l: ptr) {
+    if l == null { return }
+    k = 0
+    while k < list.size(l) {
+        h = list.get_raw(l, k) as *GpuHeld
+        h.text = ""
+        h.value = ""
+        heap.free(h)
+        k = k + 1
+    }
+    list.free(l)
+}
+
+// `text`, a read of a uniform in the shader being written, as its held
+// pipelines read it.
+fn held_read(text: string) -> string {
+    if g_dialect != VULKAN || g_emitting == null { return text }
+    held = (g_emitting as *GpuShader).held
+    if held == null { return text }
+    k = 0
+    while k < list.size(held) {
+        h = list.get_raw(held, k) as *GpuHeld
+        if h.text == text { return "(ae_held${h.group} ? ${h.value} : ${text})" }
+        k = k + 1
+    }
+    return text
+}
+
+fn emit_held(s: *GpuShader, sb: ptr) {
+    if s.held == null { return }
+    group = 0
+    while group < HELD_GROUPS {
+        k = 0
+        while k < list.size(s.held) {
+            if (list.get_raw(s.held, k) as *GpuHeld).group == group {
+                strbuilder.append(sb, "layout(constant_id = ${HELD_CONSTANT + group}) const bool ae_held${group} = false;\n")
+                break
+            }
+            k = k + 1
+        }
+        group = group + 1
+    }
 }
 
 // The shader being written where its text has one form of the two (above),
@@ -4791,6 +4877,7 @@ fn emit_pixel_text(s: *GpuShader, dialect: int) -> string {
     emit_samplers(s, sb, dialect, 0, binding)
     emit_placed_buffers(s, sb, dialect)
     emit_hook_decls(s, sb, dialect)
+    if dialect == VULKAN { emit_held(s, sb) }
     // A struct of outputs, returned as a literal: its fields, each to its out.
     outs = outputs_make(s)
     out_type = ""
