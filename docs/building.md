@@ -287,6 +287,14 @@ history. Merging a new version warms the toolchain and compile caches on
 `main`. Workflow-only edits still run the full PR matrix. To refresh the
 default branch caches manually, run the CI workflow on `main`.
 
+For a diagnostic branch, choose `windows` or `linux` under **Run workflow**
+to run only that platform. For example, `gh workflow run ci.yml --ref
+diag/my-test -f platform=windows` starts one Windows job. The Linux option
+runs all six suite shards, the examples and the editor. Both options leave
+the Mac queues free and omit the cross-platform comparison. The default
+`all` runs the full matrix and compares the three determinism trails, as
+every code PR does.
+
 [GitHub scopes caches](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#restrictions-for-accessing-a-cache)
 created by a pull request to its merge ref. They help a rerun of that PR.
 Once a same-repository PR merges into `main`, the
