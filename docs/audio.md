@@ -107,6 +107,12 @@ A sound played again after it stopped comes in at its gain at once, as a
 new sound does. Ramped from where it stopped, a thunder voice reused for a
 nearer strike rose from the last strike's level through its first frame.
 
+Its pan is glided through the frame too, at equal power (std.audio's `pan_ms`,
+Aether 0.1050). Set at once, a source that changed side between two frames, as
+at a cut between two cameras, stepped down in one ear and up in the other in
+one sample, which is heard as a tick. A new sound, one played again and one
+back from its rest take their side at once.
+
 ### Filters and reflections (#1544)
 
 A source has two filter stages and four delayed taps, over std.audio's
