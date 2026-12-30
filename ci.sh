@@ -4,16 +4,24 @@
 #   linux-2: a fence's strands (#1467), bumps too small to see (#1449) and what
 #            is drawn beside them, then the bumps' test over the lit shader as
 #            it was, which has to fail
-#   linux-3: the fog past its reach (#1320) and the impostors
+#   linux-3: the fog past its reach (#1320) and the impostors, then the fog's
+#            test over the grid's history read as it was (#2213), which has to
+#            fail
 # The patch and the suites' outputs go up as each job's artifact.
 branch=feat/graphics-round-2
 old=
 case "$(uname -s) ${AE3D_CI_TIER:-} ${AE3D_CI_SHARD:-}" in
     "Linux suites 1/6")
         suites="test_bumps_far test_strand_sheets test_cutout_far test_ground_layers test_tile_breakup test_topcoat test_surface_maps"
-        old=test_bumps_far ;;
+        old=test_bumps_far
+        file=src/ae3d/shaders/lit/module.ae
+        # The mean of the bumps never taken: the matte light as it was.
+        was='s/if variance <= 0.0 || plane <= 0.0 { return one }/if variance <= 2.0 { return one }/' ;;
     "Linux suites 2/6")
-        suites="test_fog_to_horizon test_volumetric_fog test_fog_sky test_fog_height test_impostor test_far_impostor test_impostor_copse" ;;
+        suites="test_fog_to_horizon test_volumetric_fog test_fog_sky test_fog_height test_impostor test_far_impostor test_impostor_copse"
+        old=test_fog_to_horizon
+        file=src/ae3d/shaders/module.ae
+        was='s|vec3 coord = vec3(was, s / range.w);|vec3 coord = vec3(was, (s - 0.5) / range.w);|' ;;
     *) echo "nothing to do on this runner"; exit 0 ;;
 esac
 run() {  # SUITE NAME
@@ -53,10 +61,9 @@ work() {
     shaders "$out"
     for t in $suites; do run "$t" "$t"; done
     if [ -n "$old" ]; then
-        # The mean of the bumps never taken: the matte light as it was.
-        sed -i 's/if variance <= 0.0 || plane <= 0.0 { return one }/if variance <= 2.0 { return one }/' src/ae3d/shaders/lit/module.ae
-        git diff --stat -- src/ae3d/shaders/lit/module.ae
-        grep -c "variance <= 2.0" src/ae3d/shaders/lit/module.ae
+        git add -A src tests examples
+        sed -i "$was" "$file"
+        git diff -- "$file"
         shaders "$out/old"
         run "$old" "${old}_before"
     fi

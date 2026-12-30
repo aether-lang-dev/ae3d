@@ -55,6 +55,25 @@ static float4x4 ae3d_shaders_throng_skin_at(texture2d<float> bank, sampler ae_sm
     return ((((weights.x * ae3d_shaders_throng_bone_at(bank, ae_smp_bank, int(joints.x), frame)) + (weights.y * ae3d_shaders_throng_bone_at(bank, ae_smp_bank, int(joints.y), frame))) + (weights.z * ae3d_shaders_throng_bone_at(bank, ae_smp_bank, int(joints.z), frame))) + (weights.w * ae3d_shaders_throng_bone_at(bank, ae_smp_bank, int(joints.w), frame)));
 }
 
+static float4x4 ae3d_shaders_throng_skin_at_phase(texture2d<float> bank, sampler ae_smp_bank, float4 joints, float4 weights, float phase, int frames) {
+    float fpos = fract(phase) * float(frames);
+    int frame0 = int(floor(fpos));
+    float blend = fpos - float(frame0);
+    if (frame0 < 0) {
+        frame0 = 0;
+        blend = 0.0;
+    }
+    if (frame0 >= frames) {
+        frame0 = frames - 1;
+        blend = 0.0;
+    }
+    int frame1 = frame0 + 1;
+    if (frame1 >= frames) {
+        frame1 = 0;
+    }
+    return ((ae3d_shaders_throng_skin_at(bank, ae_smp_bank, joints, weights, frame0) * (1.0 - blend)) + (ae3d_shaders_throng_skin_at(bank, ae_smp_bank, joints, weights, frame1) * blend));
+}
+
 vertex ae_crowd_depth_vertex_out ae_crowd_depth_vertex_vertex(
     ae_crowd_depth_vertex_in ae_in [[stage_in]],
     constant ae_VertexParams& ae_params [[buffer(3)]],
@@ -77,22 +96,7 @@ vertex ae_crowd_depth_vertex_out ae_crowd_depth_vertex_vertex(
         ae_out.ae_position.y = -ae_out.ae_position.y;
         return ae_out;
     }
-    float fpos = instancePhase * float(throng.frames);
-    int frame0 = int(floor(fpos));
-    float blend = fpos - float(frame0);
-    if (frame0 < 0) {
-        frame0 = 0;
-        blend = 0.0;
-    }
-    if (frame0 >= throng.frames) {
-        frame0 = throng.frames - 1;
-        blend = 0.0;
-    }
-    int frame1 = frame0 + 1;
-    if (frame1 >= throng.frames) {
-        frame1 = 0;
-    }
-    float4x4 skin = ((ae3d_shaders_throng_skin_at(pose_bank, ae_smp_pose_bank, inJoints, inWeights, frame0) * (1.0 - blend)) + (ae3d_shaders_throng_skin_at(pose_bank, ae_smp_pose_bank, inJoints, inWeights, frame1) * blend));
+    float4x4 skin = ae3d_shaders_throng_skin_at_phase(pose_bank, ae_smp_pose_bank, inJoints, inWeights, instancePhase, throng.frames);
     float4 posed = (skin * float4(inPosition, 1.0));
     ae_out.ae_position = ((shadow.light_space * model_matrix) * posed);
     ae_out.BindPos = inPosition;
