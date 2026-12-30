@@ -248,7 +248,7 @@ check_split apps 2 1 1
 # No suite with a second copy of contrib or a script may move
 # onto libae3d. Check source and fallback optimisation independently.
 awk -f scripts/suite_routes.awk tests/test_*.ae > "$tmp/whole"
-grep -lE '^import contrib\.|^// ci: optimised|build/scripts|script_open' tests/test_*.ae > "$tmp/parts"
+grep -lE '^import[[:space:]]+(contrib|ae2d|vg)([.]|[[:space:]]|$)|^// ci: optimised|build/scripts|script_open' tests/test_*.ae > "$tmp/parts"
 awk '$2 != "library" {print $1}' "$tmp/whole" | diff -u "$tmp/parts" -
 grep -lE '^// ci: ((engine|consumer)-)?optimised' tests/test_*.ae > "$tmp/parts"
 awk '$3 {print $1}' "$tmp/whole" | diff -u "$tmp/parts" -
@@ -380,7 +380,12 @@ done
 for suite in trip_kerb ragdoll_fit get_up physics_lifetime vehicle; do
     grep -Eq "^tests/test_$suite.ae library [012]$" "$tmp/whole"
 done
-for suite in vk_device_choice vk_host_target; do
+# Direct consumers of the 2D submodule need its source, including examples.
+awk -f scripts/suite_routes.awk examples/aevg_panel.ae examples/page_shapes.ae examples/scene2d_page.ae > "$tmp/parts"
+for example in aevg_panel page_shapes scene2d_page; do
+    grep -Fxq "examples/$example.ae dependency 0" "$tmp/parts"
+done
+for suite in vk_device_choice vk_host_target aevg pageshapes scene2d; do
     grep -Fxq "tests/test_$suite.ae dependency 0" "$tmp/whole"
 done
 # Simulation positions and standalone mesh hulls stay in the engine's world.

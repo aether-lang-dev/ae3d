@@ -40,7 +40,10 @@ BEGIN {
             if (line ~ /^\/\/ ci: consumer-optimised/) optimise = 2
             if (line ~ /^\/\/ ci: optimised/ && route == "library") route = "optimised"
             if (line ~ /build\/scripts|script_open/ && route != "dependency") route = "script"
-            if (line ~ /^import contrib\./) route = "dependency"
+            # libae3d does not export the vendored ae2d or vg modules.
+            # Start consumers alongside the library instead of waiting for
+            # unresolved imports and then rebuilding them from source.
+            if (line ~ /^import[[:space:]]+(contrib|ae2d|vg)([.]|[[:space:]]|$)/) route = "dependency"
             # Aether #4101 and #4102. A shaderlib import alone works.
             # Direct vector annotations and trailing shader quotes need
             # source definitions on this compiler. Re-probe on upgrade.

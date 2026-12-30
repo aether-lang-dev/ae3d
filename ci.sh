@@ -452,6 +452,7 @@ build_one() {   # build_one <source>: its log and its status, under BUILD_DIR
     #     vehicle_step on the suite's own aephysics world before aephysics
     #     was exported from the library; its consumers carry no aephysics
     #     source, so aephysics.* resolves to the library's, #1682);
+    #   ae2d.* or vg: available from the submodule on a source build only;
     #   `// ci: optimised`: a suite timed against a budget, built as the
     #     engine ships, its calls into the engine inlined. A CPU-heavy
     #     suite marked `// ci: engine-optimised` only needs the library's
