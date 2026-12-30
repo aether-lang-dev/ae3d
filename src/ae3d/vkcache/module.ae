@@ -1,0 +1,391 @@
+// ae3d.vkcache -- the file a Vulkan device's compiled pipelines are kept in,
+// and what leaves it (#1996). It knows nothing of Vulkan's calls, so it is
+// tested without a device (tests/test_pipeline_cache); ae3d.vkdevice makes
+// the caches from it and gives back what the driver then holds.
+//
+// The file was one VkPipelineCache: every start handed the driver all of it
+// and every end wrote back all the driver then held, so what any build or
+// program had ever made stayed for good, 105 MB of it after a day of builds.
+// A driver cannot be asked for a part of one, so there is one for each pixel
+// shader here (or compute shader, or the vertex shader of a pass that has no
+// other), and a start gives the driver those it uses and no more.
+//
+// By the pixel shader and not by the pair it makes with a vertex shader: a
+// driver that has compiled one takes it again for the next pair in the same
+// cache. On an RTX 4070 Ti eight pipelines of two pixel shaders and three
+// vertex shaders took 3.2 to 3.7 s from nothing in one cache and 6.3 to 6.7 s
+// in a cache for each pair, and twice the bytes.
+//
+// What leaves, as the file is written (swept):
+//   - an engine's shader that this build of it no longer has, or whatever a
+//     driver made that has been updated since: nothing will ask for either;
+//   - then, past MOST_BYTES, what no pipeline of this run was made from, the
+//     longest unused first;
+//   - then, still past it, of what this run used, the ones with the most
+//     vertex shaders that are gone from the build: they are in with the rest
+//     of their pixel shader's and cannot be taken out of it.
+// What a run used is otherwise never dropped, whatever it comes to.
+//
+//     s = vkcache.store_new()
+//     vkcache.opened(s, data, length)           // the file, the caller's until store_free
+//     e = vkcache.entry_of(s, shader, device)   // *Entry: e.bytes, e.size
+//     vkcache.given(e, bytes, n)                // what the driver has now
+//     vkcache.swept(s, build, n, device, vkcache.MOST_BYTES)
+//     if vkcache.due(s, hour) { out, n = vkcache.written(s, hour) }
+//     vkcache.store_free(s)
+//
+// One thread's at a time: who shares a store locks it.
+
+import std.list
+import std.mem
+
+exports (Store, Entry, store_new, store_free, opened, entry_of, beside, given, swept, due, written, held_bytes, entries, entry_at, words_hash, reusable, MOST_BYTES, OTHERS, DEVICE_BYTES)
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern memcpy(to: ptr, from: ptr, n: long) -> ptr
+extern memcmp(a: ptr, b: ptr, n: long) -> int
+
+// The bytes past which what a run did not use is let go. The engine's scenes
+// and tests, run from one directory on one build, left 4 to 25 MB on an RTX
+// 4070 Ti (twenty working directories, 2026-12-30): room for that twice over.
+const MOST_BYTES = 67108864
+
+// The file: "AEPC", its version and how many entries, then an ENTRY_BYTES
+// for each, then their bytes, each from a multiple of 16.
+const MAGIC = 1129334081
+const VERSION = 1
+const HEAD_BYTES = 16
+const ENTRY_BYTES = 256
+
+// The vertex shaders an entry knows it was made with, at the most.
+const OTHERS = 24
+
+// A device and its driver, as VkPipelineCacheHeaderVersionOne has them after
+// its own two words: vendor, device, and the driver's 16 byte id.
+const DEVICE_BYTES = 24
+const HEADER_BYTES = 32
+
+struct Entry {
+    key: long                      // the shader's words (words_hash)
+    device: ptr                    // DEVICE_BYTES: whose driver made it
+    bytes: ptr                     // the driver's, null for one just begun
+    size: int
+    own: bool                      // `bytes` are the entry's to free, not the file's
+    engine: bool                   // the shader was one of the engine's when it was written
+    used: bool                     // this run made a pipeline from it
+    hour: long                     // it was last used, since 1970
+    others: ptr                    // long[OTHERS]: the vertex shaders it has been made with, the newest last
+    other_count: int
+    cache: ptr                     // the device's own while it runs (ae3d.vkdevice)
+}
+
+struct Store {
+    all: ptr                       // list of *Entry, as the file has them
+    changed: bool                  // since the file was read
+}
+
+store_new() -> *Store {
+    s = calloc(1, sizeof(Store)) as *Store
+    s.all = list.new()
+    return s
+}
+
+fn entry_new(key: long, device: ptr) -> *Entry {
+    e = calloc(1, sizeof(Entry)) as *Entry
+    e.key = key
+    e.device = calloc(1, DEVICE_BYTES)
+    memcpy(e.device, device, DEVICE_BYTES as long)
+    e.others = calloc(OTHERS, 8)
+    return e
+}
+
+fn entry_free(e: *Entry) {
+    if e.own { free(e.bytes) }
+    free(e.device)
+    free(e.others)
+    free(e as ptr)
+}
+
+store_free(s: *Store) {
+    if s == null { return }
+    while list.size(s.all) > 0 {
+        entry_free(entry_at(s, list.size(s.all) - 1))
+        list.remove(s.all, list.size(s.all) - 1)
+    }
+    list.free(s.all)
+    free(s as ptr)
+}
+
+entry_at(s: *Store, i: int) -> *Entry { return list.get_raw(s.all, i) as *Entry }
+
+entries(s: *Store) -> int { return list.size(s.all) }
+
+// The bytes held for `device`, or for every one with null.
+held_bytes(s: *Store, device: ptr) -> int {
+    n = 0
+    i = 0
+    while i < list.size(s.all) {
+        e = entry_at(s, i)
+        if device == null || same(e.device, device, DEVICE_BYTES) { n = n + e.size }
+        i = i + 1
+    }
+    return n
+}
+
+fn same(a: ptr, b: ptr, n: int) -> bool { return memcmp(a, b, n as long) == 0 }
+
+// A shader's words, or any bytes, as one number: the same words, the same
+// number, in any build. FNV-1a over four bytes at a time, its high half
+// folded back since a multiply only carries upwards.
+words_hash(data: ptr, bytes: int) -> long {
+    h = 1469598103934665603 as uint64
+    if data == null { return 0 as long }
+    h = (h ^ (bytes as uint64)) * 1099511628211
+    n = bytes / 4
+    words = (data as uint32[])[0..n]
+    i = 0
+    while i < n {
+        h = (h ^ (words[i] as uint64)) * 1099511628211
+        h = h ^ (h >> 32)
+        i = i + 1
+    }
+    k = n * 4
+    while k < bytes {
+        h = (h ^ (mem.get_byte(data, k) as uint64)) * 1099511628211
+        k = k + 1
+    }
+    return h as long
+}
+
+// VkPipelineCacheHeaderVersionOne is a 32-byte little-endian header.
+// Lavapipe 26.2.4 asks for 32 bytes but returns a count of 20 after
+// writing just that header. Neither a header nor a prefix can seed a
+// later compilation. Never pass such a file back as initial data.
+reusable(data: ptr, n: int) -> bool {
+    return data != null && n > HEADER_BYTES && mem.get_u32_le(data, 0) == HEADER_BYTES && mem.get_u32_le(data, 4) == 1
+}
+
+fn whole(n: int) -> int { return (n + 15) / 16 * 16 }
+
+// A file's entries taken up: false for one that is not this module's, the
+// single cache of an older build among them, which holds nothing that can be
+// told apart. `data` is the caller's to keep until store_free. A file cut
+// short gives those that are whole.
+opened(s: *Store, data: @keep ptr, length: int) -> bool {
+    if data == null || length < HEAD_BYTES { return false }
+    if mem.get_u32_le(data, 0) != MAGIC || mem.get_u32_le(data, 4) != VERSION { return false }
+    many = mem.get_u32_le(data, 8)
+    if many < 0 || many > ((length - HEAD_BYTES) / ENTRY_BYTES) as long { return false }
+    count = many as int
+    at = HEAD_BYTES + count * ENTRY_BYTES
+    i = 0
+    while i < count {
+        row = data + (HEAD_BYTES + i * ENTRY_BYTES)
+        i = i + 1
+        size = mem.get_u32_le(row, 16)
+        if size <= HEADER_BYTES || size > (length - at) as long { return true }
+        body = data + at
+        at = at + whole(size as int)
+        // The driver's own header says whose it is: one that says another
+        // than the entry does is no cache of it.
+        if !reusable(body, size as int) || !same(body + 8, row + 32, DEVICE_BYTES) { continue }
+        e = entry_new(mem.get_u64_le(row, 0), row + 32)
+        e.hour = mem.get_u64_le(row, 8)
+        e.size = size as int
+        e.engine = mem.get_u32_le(row, 20) != 0
+        e.other_count = mem.get_u32_le(row, 24) as int
+        if e.other_count < 0 || e.other_count > OTHERS { e.other_count = 0 }
+        memcpy(e.others, row + 64, (OTHERS * 8) as long)
+        e.bytes = body
+        list.add_raw(s.all, e as ptr)
+        if at > length { return true }
+    }
+    return true
+}
+
+// The entry of the shader `key` on `device`, used from here on; one with no
+// bytes where the file had none.
+entry_of(s: *Store, key: long, device: ptr) -> *Entry {
+    i = 0
+    while i < list.size(s.all) {
+        e = entry_at(s, i)
+        if e.key == key && same(e.device, device, DEVICE_BYTES) {
+            e.used = true
+            return e
+        }
+        i = i + 1
+    }
+    made = entry_new(key, device)
+    made.used = true
+    list.add_raw(s.all, made as ptr)
+    return made
+}
+
+// The vertex shader `other` in a pipeline with it: the newest known, and the
+// one longest without a pipeline forgotten when there is no room.
+beside(e: *Entry, other: long) {
+    known = (e.others as long[])[0..OTHERS]
+    at = 0
+    while at < e.other_count && known[at] != other { at = at + 1 }
+    if at == e.other_count {
+        if e.other_count < OTHERS { e.other_count = e.other_count + 1 } else { at = 0 }
+    }
+    while at + 1 < e.other_count {
+        known[at] = known[at + 1]
+        at = at + 1
+    }
+    known[e.other_count - 1] = other
+}
+
+// What the driver holds for the entry now, `n` bytes that are the entry's
+// from here. Nothing changes where the size has not, or where the driver
+// gives no more than its header.
+given(s: *Store, e: *Entry, data: @keep ptr, n: int) {
+    if !reusable(data, n) || n == e.size {
+        free(data)
+        return
+    }
+    if e.own { free(e.bytes) }
+    e.bytes = data
+    e.own = true
+    e.size = n
+    s.changed = true
+}
+
+fn dropped(s: *Store, i: int) {
+    entry_free(entry_at(s, i))
+    list.remove(s.all, i)
+    s.changed = true
+}
+
+fn has(build: ptr, count: int, key: long) -> bool {
+    if count <= 0 { return false }
+    names = (build as long[])[0..count]
+    i = 0
+    while i < count {
+        if names[i] == key { return true }
+        i = i + 1
+    }
+    return false
+}
+
+// What leaves the file, said at the top: `build` the `count` shaders this
+// build of the engine has (none where it is not known), `device` the one it
+// ran on. How many left.
+swept(s: *Store, build: ptr, count: int, device: ptr, most: int) -> int {
+    before = list.size(s.all)
+    i = 0
+    while i < list.size(s.all) {
+        e = entry_at(s, i)
+        gone = false
+        if e.used {
+            if count > 0 { e.engine = has(build, count, e.key) }
+        } else {
+            gone = e.engine && count > 0 && !has(build, count, e.key)
+            // The same card by another driver.
+            if same(e.device, device, 8) && !same(e.device, device, DEVICE_BYTES) { gone = true }
+        }
+        if gone { dropped(s, i) } else { i = i + 1 }
+    }
+    while held_bytes(s, null) > most {
+        oldest = 0 - 1
+        i = 0
+        while i < list.size(s.all) {
+            e = entry_at(s, i)
+            if !e.used && (oldest < 0 || e.hour < entry_at(s, oldest).hour) { oldest = i }
+            i = i + 1
+        }
+        if oldest < 0 { break }
+        dropped(s, oldest)
+    }
+    while count > 0 && held_bytes(s, null) > most {
+        worst = 0 - 1
+        left = 0
+        i = 0
+        while i < list.size(s.all) {
+            stale = strangers(entry_at(s, i), build, count)
+            if stale > left {
+                left = stale
+                worst = i
+            }
+            i = i + 1
+        }
+        if worst < 0 { break }
+        dropped(s, worst)
+    }
+    return before - list.size(s.all)
+}
+
+// How many of the vertex shaders it knows are none of the build's.
+fn strangers(e: *Entry, build: ptr, count: int) -> int {
+    if e.size == 0 { return 0 }
+    known = (e.others as long[])[0..OTHERS]
+    n = 0
+    k = 0
+    while k < e.other_count {
+        if !has(build, count, known[k]) { n = n + 1 }
+        k = k + 1
+    }
+    return n
+}
+
+// Whether the file is to be written: something in it is not as it was read,
+// or what this run used is said to have been used a day ago or longer.
+due(s: *Store, hour: long) -> bool {
+    if s.changed { return true }
+    i = 0
+    while i < list.size(s.all) {
+        e = entry_at(s, i)
+        if e.used && e.size > 0 && hour - e.hour >= (24 as long) { return true }
+        i = i + 1
+    }
+    return false
+}
+
+// The file as it is to be, the caller's to free, and its length: what this
+// run used last, and in its order otherwise, so what is as old goes in turn.
+// Null and 0 with nothing to keep.
+written(s: *Store, hour: long) -> (ptr, int) {
+    count = 0
+    length = 0
+    i = 0
+    while i < list.size(s.all) {
+        e = entry_at(s, i)
+        if e.size > 0 {
+            count = count + 1
+            length = length + whole(e.size)
+        }
+        i = i + 1
+    }
+    if count == 0 { return null, 0 }
+    at = HEAD_BYTES + count * ENTRY_BYTES
+    length = length + at
+    out = calloc(length, 1)
+    mem.set_u32_le(out, 0, MAGIC as long)
+    mem.set_u32_le(out, 4, VERSION as long)
+    mem.set_u32_le(out, 8, count as long)
+    row = out + HEAD_BYTES
+    turn = 0
+    while turn < 2 {
+        i = 0
+        while i < list.size(s.all) {
+            e = entry_at(s, i)
+            i = i + 1
+            if e.size == 0 || e.used != (turn == 1) { continue }
+            if e.used { e.hour = hour }
+            mem.set_u64_le(row, 0, e.key)
+            mem.set_u64_le(row, 8, e.hour)
+            mem.set_u32_le(row, 16, e.size as long)
+            if e.engine { mem.set_u32_le(row, 20, 1 as long) }
+            mem.set_u32_le(row, 24, e.other_count as long)
+            memcpy(row + 32, e.device, DEVICE_BYTES as long)
+            memcpy(row + 64, e.others, (OTHERS * 8) as long)
+            memcpy(out + at, e.bytes, e.size as long)
+            at = at + whole(e.size)
+            row = row + ENTRY_BYTES
+        }
+        turn = turn + 1
+    }
+    return out, length
+}

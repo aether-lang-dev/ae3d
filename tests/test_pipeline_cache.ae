@@ -1,19 +1,33 @@
 // The pipelines' cache (#1434): the Vulkan backend makes every pipeline on
 // a VkPipelineCache of its own, read from a file at the start and written
 // back as the device closes, so a cold start on any driver makes its
-// pipelines as a warm one does.
+// pipelines as a warm one does. And what leaves that file (#1996), which
+// grew without end.
 //
-// A renderer started on a cache file that is not there makes its
+// With no device, ae3d.vkcache by itself:
+//   - what is given comes back as it was, for the device it was made on; the
+//     file of an older build, and one cut short, are taken for what they are;
+//   - two builds with some of their shaders different, one run after the
+//     other, leave the bytes the second alone leaves, and of the shaders it
+//     has too, those it did not use are still there;
+//   - of a file made too large what goes is what was not used, the longest
+//     unused first, and all this run used stays.
+//
+// With one, a renderer started on a cache file that is not there makes its
 // pipelines, draws a frame and closes. A reusable payload must round-trip
-// whole and accelerate the next start. A header-only driver supplies no
+// whole and accelerate the next start, and does so from a file made far too
+// large, which is left under its bound. A header-only driver supplies no
 // pipeline work to reuse and must leave no file. Disabling keeps none.
 //
-// Skips where there is no Vulkan.
+// The second part skips where there is no Vulkan.
 
 import std.fs
 import std.os
+import std.bytes
 import ae3d.core
 import ae3d.vulkan
+import ae3d.vkcache
+import ae3d.vkcache (Store, Entry)
 import ae3d.vkdevice
 import std.mem
 extern calloc(n: int, size: int) -> ptr
@@ -37,6 +51,289 @@ check(name: string, ok: bool) {
     }
 }
 
+// --- the file by itself -----------------------------------------------------------------------------------------
+
+// A device's bytes, as a cache's header has them: a card and its driver.
+device_of(card: int, driver: int) -> ptr {
+    d = calloc(1, vkcache.DEVICE_BYTES)
+    mem.set_u32_le(d, 0, 4318 as long)
+    mem.set_u32_le(d, 4, card as long)
+    mem.set_u32_le(d, 8, driver as long)
+    return d
+}
+
+// `n` bytes as a driver gives them for `device`: its header, then `seed`'s.
+blob(device: ptr, n: int, seed: int) -> ptr {
+    b = calloc(n, 1)
+    mem.set_u32_le(b, 0, 32 as long)
+    mem.set_u32_le(b, 4, 1 as long)
+    _to = mem.copy(b + 8, device, vkcache.DEVICE_BYTES as long)
+    i = 32
+    while i < n {
+        mem.set_byte(b, i, (i * 7 + seed) % 251)
+        i = i + 1
+    }
+    return b
+}
+
+is_blob(e: *Entry, device: ptr, n: int, seed: int) -> bool {
+    if e.size != n { return false }
+    b = blob(device, n, seed)
+    same = mem.compare(e.bytes, b, n as long) == 0
+    free(b)
+    return same
+}
+
+// The shaders `from` to `to` as a build has them, long[], the caller's.
+build_of(from: int, to: int) -> ptr {
+    names = calloc(to - from + 1, 8)
+    list_of = (names as long[])[0..to - from + 1]
+    i = from
+    while i <= to {
+        list_of[i - from] = i as long
+        i = i + 1
+    }
+    return names
+}
+
+struct File {
+    data: ptr
+    length: int
+}
+
+// A run of the build with the shaders `from` to `to`, on `file`, that makes
+// pipelines of `first` to `last`, each `size` bytes, and closes at `hour`.
+// The file it leaves; `file`'s own is freed.
+a_run(file: File, device: ptr, from: int, to: int, first: int, last: int, size: int, hour: int, most: int) -> File {
+    s = vkcache.store_new()
+    if file.data != null { _ours = vkcache.opened(s, file.data, file.length) }
+    k = first
+    while k <= last {
+        e = vkcache.entry_of(s, k as long, device)
+        vkcache.beside(e, (100 + from) as long)
+        vkcache.given(s, e, blob(device, size, k), size)
+        k = k + 1
+    }
+    build = build_of(from, to)
+    _gone = vkcache.swept(s, build, to - from + 1, device, most)
+    out, n = vkcache.written(s, hour as long)
+    free(build)
+    vkcache.store_free(s)
+    free(file.data)
+    return File { data: out, length: n }
+}
+
+// The entry of `shader` in `s` as the file has it, null for none.
+in_file(s: *Store, shader: int) -> *Entry {
+    i = 0
+    while i < vkcache.entries(s) {
+        e = vkcache.entry_at(s, i)
+        if e.key == (shader as long) { return e }
+        i = i + 1
+    }
+    return null as *Entry
+}
+
+round_trip() {
+    println(" what is given comes back")
+    here = device_of(1, 10)
+    there = device_of(2, 20)
+    s = vkcache.store_new()
+    a = vkcache.entry_of(s, 5 as long, here)
+    check("a shader not known starts from nothing", a.size == 0 && a.bytes == null && vkcache.entries(s) == 1)
+    vkcache.given(s, a, blob(here, 32, 0), 32)
+    empty, none_of = vkcache.written(s, 1 as long)
+    check("a driver's header alone is not kept, and leaves no file (${none_of} bytes)", empty == null && none_of == 0 && !s.changed)
+    vkcache.given(s, a, blob(here, 1000, 5), 1000)
+    b = vkcache.entry_of(s, 6 as long, here)
+    vkcache.given(s, b, blob(here, 77, 6), 77)
+    c = vkcache.entry_of(s, 5 as long, there)
+    vkcache.given(s, c, blob(there, 500, 7), 500)
+    check("the same shader on two devices is two", vkcache.entries(s) == 3 && a.bytes != c.bytes)
+    out, n = vkcache.written(s, 1 as long)
+    vkcache.store_free(s)
+
+    s = vkcache.store_new()
+    ours = vkcache.opened(s, out, n)
+    check("each comes back to the byte (${n} in all)", ours && vkcache.entries(s) == 3 && is_blob(vkcache.entry_of(s, 5 as long, here), here, 1000, 5) &&
+          is_blob(vkcache.entry_of(s, 6 as long, here), here, 77, 6) && is_blob(vkcache.entry_of(s, 5 as long, there), there, 500, 7))
+    check("and is counted by its device", vkcache.held_bytes(s, here) == 1077 && vkcache.held_bytes(s, there) == 500 && vkcache.held_bytes(s, null) == 1577)
+    check("nothing to write", !vkcache.due(s, 2 as long))
+    check("until it was last used a day ago", vkcache.due(s, 25 as long))
+    e = vkcache.entry_of(s, 5 as long, here)
+    vkcache.given(s, e, blob(here, 1000, 5), 1000)
+    check("the same size again is no change", !s.changed)
+    vkcache.given(s, e, blob(here, 1200, 5), 1200)
+    check("another is", s.changed && vkcache.due(s, 2 as long) && is_blob(e, here, 1200, 5))
+    vkcache.store_free(s)
+
+    // The same card, its driver updated since.
+    s = vkcache.store_new()
+    _ours = vkcache.opened(s, out, n)
+    newer = device_of(1, 11)
+    _e = vkcache.entry_of(s, 6 as long, newer)
+    went = vkcache.swept(s, null, 0, newer, vkcache.MOST_BYTES)
+    check("an updated driver's old caches go (${went}), another card's stay", went == 2 && vkcache.held_bytes(s, there) == 500 && vkcache.held_bytes(s, here) == 0)
+    vkcache.store_free(s)
+
+    // Not files of this module's.
+    s = vkcache.store_new()
+    whole = blob(here, 4000, 1)
+    check("the one cache of an older build is not taken for one of these", !vkcache.opened(s, whole, 4000) && vkcache.entries(s) == 0)
+    free(whole)
+    check("nor is nothing", !vkcache.opened(s, null, 0) && !vkcache.opened(s, out, 10) && vkcache.entries(s) == 0)
+    _cut = vkcache.opened(s, out, n - 100)
+    check("a file cut short gives those that are whole (${vkcache.entries(s)})", vkcache.entries(s) == 2)
+    vkcache.store_free(s)
+    mem.set_u32_le(out, 8, 2000000000 as long)
+    s = vkcache.store_new()
+    check("one that says it has more than it can is refused", !vkcache.opened(s, out, n) && vkcache.entries(s) == 0)
+    vkcache.store_free(s)
+    free(out)
+    free(newer)
+    free(there)
+    free(here)
+}
+
+two_builds() {
+    println(" two builds, one after the other")
+    here = device_of(1, 10)
+    nothing = File { data: null, length: 0 }
+    // The first has shaders 1 to 60 and uses all; the second 21 to 80.
+    file = a_run(nothing, here, 1, 60, 1, 60, 5000, 10, vkcache.MOST_BYTES)
+    first = file.length
+    file = a_run(file, here, 21, 80, 21, 80, 5000, 11, vkcache.MOST_BYTES)
+    alone = a_run(nothing, here, 21, 80, 21, 80, 5000, 11, vkcache.MOST_BYTES)
+    check("the file is as long as the second leaves alone (${file.length}, ${alone.length}; the first left ${first})", file.length == alone.length)
+    free(alone.data)
+    // A third that uses little of what it has.
+    file = a_run(file, here, 41, 100, 41, 45, 5000, 12, vkcache.MOST_BYTES)
+    s = vkcache.store_new()
+    _ours = vkcache.opened(s, file.data, file.length)
+    kept = 0
+    k = 41
+    while k <= 80 {
+        e = in_file(s, k)
+        if e != null && is_blob(e, here, 5000, k) { kept = kept + 1 }
+        k = k + 1
+    }
+    check("of a third's shaders, those it did not use are still there (${kept} of 40)", kept == 40)
+    check("and none of the shaders it does not have (${vkcache.entries(s)})", vkcache.entries(s) == 40)
+    // A game's own shaders are in no build: only the bound takes them.
+    hook = vkcache.entry_of(s, 5000 as long, here)
+    vkcache.given(s, hook, blob(here, 600, 3), 600)
+    build = build_of(41, 100)
+    _gone = vkcache.swept(s, build, 60, here, vkcache.MOST_BYTES)
+    out, n = vkcache.written(s, 13 as long)
+    vkcache.store_free(s)
+    free(file.data)
+    file = a_run(File { data: out, length: n }, here, 41, 100, 41, 45, 5000, 14, vkcache.MOST_BYTES)
+    s = vkcache.store_new()
+    _ours = vkcache.opened(s, file.data, file.length)
+    e = in_file(s, 5000)
+    check("a shader of the game's own stays, though no build has it", e != null && is_blob(e, here, 600, 3))
+    went = vkcache.swept(s, null, 0, here, vkcache.MOST_BYTES)
+    check("a program that does not know its build lets nothing go", went == 0)
+    vkcache.store_free(s)
+    free(build)
+    free(file.data)
+    free(here)
+}
+
+too_large() {
+    println(" a file made too large")
+    here = device_of(1, 10)
+    file = File { data: null, length: 0 }
+    // Forty shaders of a game's own, an hour apart, 10,000 bytes each.
+    k = 1
+    while k <= 40 {
+        file = a_run(file, here, 900, 901, k, k, 10000, k, 1000000)
+        k = k + 1
+    }
+    s = vkcache.store_new()
+    _ours = vkcache.opened(s, file.data, file.length)
+    check("forty are in it", vkcache.entries(s) == 40 && vkcache.held_bytes(s, null) == 400000)
+    // This run uses the two oldest, and the bound has room for fifteen.
+    _a = vkcache.entry_of(s, 1 as long, here)
+    _b = vkcache.entry_of(s, 2 as long, here)
+    build = build_of(900, 901)
+    went = vkcache.swept(s, build, 2, here, 155000)
+    kept = 0
+    k = 28
+    while k <= 40 {
+        if in_file(s, k) != null { kept = kept + 1 }
+        k = k + 1
+    }
+    check("it is under its bound (${went} gone, ${vkcache.held_bytes(s, null)} bytes)", went == 25 && vkcache.held_bytes(s, null) == 150000)
+    check("what this run used is there, the oldest of all", in_file(s, 1) != null && in_file(s, 2) != null)
+    check("and of the rest the thirteen last used (${kept})", kept == 13)
+    out, n = vkcache.written(s, 50 as long)
+    vkcache.store_free(s)
+    free(file.data)
+
+    // All of it used, and the bound under what that comes to.
+    s = vkcache.store_new()
+    _ours = vkcache.opened(s, out, n)
+    for i in 0..vkcache.entries(s) { vkcache.entry_at(s, i).used = true }
+    known = build_of(900, 1000)       // the vertex shader they were made with among them
+    went = vkcache.swept(s, known, 101, here, 100000)
+    check("nothing a run used goes, past the bound or not", went == 0 && vkcache.entries(s) == 15)
+    // But where its vertex shaders have gone from the build.
+    worst = vkcache.entry_of(s, 2 as long, here)
+    vkcache.beside(worst, 7777 as long)
+    vkcache.beside(worst, 7778 as long)
+    bad = vkcache.entry_of(s, 1 as long, here)
+    vkcache.beside(bad, 7779 as long)
+    went = vkcache.swept(s, known, 101, here, 145000)
+    check("but one whose vertex shaders are of older builds, the most of them first", went == 1 && in_file(s, 2) == null && in_file(s, 1) != null)
+    // As many as an entry has room for, and more.
+    k = 0
+    while k < vkcache.OTHERS + 5 {
+        vkcache.beside(bad, (8000 + k) as long)
+        k = k + 1
+    }
+    vkcache.beside(bad, 8010 as long)
+    others = (bad.others as long[])[0..vkcache.OTHERS]
+    check("an entry knows the last ${vkcache.OTHERS} vertex shaders it was made with", bad.other_count == vkcache.OTHERS && others[vkcache.OTHERS - 1] == 8010 as long &&
+          others[vkcache.OTHERS - 2] == (8000 + vkcache.OTHERS + 4) as long && others[0] == 8005 as long)
+    vkcache.store_free(s)
+    free(known)
+    free(build)
+    free(out)
+    free(here)
+}
+
+words_told_apart() {
+    println(" a shader by its words")
+    a = calloc(1001, 1)
+    b = calloc(1001, 1)
+    i = 0
+    while i < 1001 {
+        mem.set_byte(a, i, i % 253)
+        mem.set_byte(b, i, i % 253)
+        i = i + 1
+    }
+    check("the same words are the same", vkcache.words_hash(a, 1001) == vkcache.words_hash(b, 1001))
+    apart = true
+    i = 0
+    while i < 1001 {
+        was = mem.get_byte(b, i)
+        mem.set_byte(b, i, was ^ 128)
+        if vkcache.words_hash(a, 1001) == vkcache.words_hash(b, 1001) { apart = false }
+        mem.set_byte(b, i, was)
+        i = i + 1
+    }
+    check("one bit anywhere is another", apart)
+    check("as is one byte less, or none", vkcache.words_hash(a, 1000) != vkcache.words_hash(a, 1001) && vkcache.words_hash(null, 0) == 0 as long)
+    free(a)
+    free(b)
+}
+
+// --- a renderer's -----------------------------------------------------------------------------------------------
+
+var g_caches = 0                   // how many caches the last run's pipelines were in
+var g_unnamed = false
+
 // One renderer started, a cube drawn a frame, and closed: whether it
 // started, the bytes its cache was started from, and the seconds its
 // pipelines took.
@@ -57,26 +354,42 @@ one_run() -> (bool, int, float) {
     light = core.light_sun(core.vec3(0.3, 1.0, 0.2))
     core.backend_render(&backend, cam, light)
     took = vulkan.start_clock(0) - before
+    g_caches = vkdevice.pipeline_caches()
+    g_unnamed = vkdevice.pipelines_unnamed()
     core.backend_cleanup(&backend)
     vulkan.renderer_free(renderer)
     return true, loaded, took
 }
 
-main() {
-    println("pipeline cache: the backend's own, read and written (#1434)")
-    sample = calloc(36, 1)
-    mem.set_byte(sample, 0, 32)
-    mem.set_byte(sample, 4, 1)
-    check("a truncated or empty cache header cannot be reused",
-          !vkdevice.cache_has_payload(sample, 20) && !vkdevice.cache_has_payload(sample, 32))
-    check("a version one header with data is recognized", vkdevice.cache_has_payload(sample, 36))
-    mem.set_byte(sample, 0, 40)
-    check("the header must fit", !vkdevice.cache_has_payload(sample, 36))
-    free(sample)
-    if !vulkan.available() {
-        println("pipeline cache: SKIP no Vulkan driver (${vulkan.last_error()})")
-        return
+const STUFFED = 96                 // the shaders put into the file by hand, a megabyte each
+
+// A hundred megabytes of shaders no run asks for put into the file, as a day
+// of builds left them, last used in 1970.
+stuff() {
+    content, length, err = fs.read_binary(CACHE)
+    if err != "" { return }
+    held = bytes.new(length)
+    bytes.copy_from_string(held, 0, content, length)
+    s = vkcache.store_new()
+    _ours = vkcache.opened(s, bytes.data(held), length)
+    device = calloc(1, vkcache.DEVICE_BYTES)
+    _to = mem.copy(device, vkcache.entry_at(s, 0).device, vkcache.DEVICE_BYTES as long)
+    i = 0
+    while i < STUFFED {
+        e = vkcache.entry_of(s, (1000 + i) as long, device)
+        vkcache.given(s, e, blob(device, 1048576, i), 1048576)
+        i = i + 1
     }
+    out, n = vkcache.written(s, 1 as long)
+    _w = fs.write_atomic(CACHE, (out as byte[])[0..n])
+    free(out)
+    free(device)
+    vkcache.store_free(s)
+    bytes.free(held)
+}
+
+started_with_one() {
+    println(" a renderer's")
     _r = fs.unlink(CACHE)
     os.setenv("AE3D_PIPELINE_CACHE", CACHE)
     started, loaded, cold = one_run()
@@ -87,18 +400,53 @@ main() {
     check("a start with no file starts from nothing (${loaded} bytes)", loaded == 0)
     reported = vkdevice.pipeline_cache_reported()
     check("the device returned a cache result (${reported} bytes)", reported > 0)
-    if reported > 32 {
+    check("its pipelines are in a cache for each shader (${g_caches}), all of them known", g_caches > 5 && !g_unnamed)
+    caches = g_caches
+    kept = vkdevice.pipeline_cache_held()
+    if kept > 0 {
         check("its file is written as the device closes", fs.exists(CACHE) == 1)
         again, loaded_again, warm = one_run()
-        check("the next start reads the whole file (${loaded_again} bytes)", again && loaded_again == reported)
+        check("the next start reads the whole file (${loaded_again} bytes)", again && loaded_again == kept)
         check("and makes its pipelines in less time than from nothing (${warm * 1000.0} ms against ${cold * 1000.0})", warm < cold)
+        check("in as many caches (${g_caches}), and none of it goes (${vkdevice.pipeline_cache_held()})", g_caches == caches && vkdevice.pipeline_cache_held() >= kept)
+        kept = vkdevice.pipeline_cache_held()
+        stuff()
+        third, loaded_large, large = one_run()
+        after_it = vkdevice.pipeline_cache_held()
+        check("a file made too large is read (${loaded_large} bytes)", third && loaded_large == kept + STUFFED * 1048576)
+        check("a start from it is a warm one still (${large * 1000.0} ms against ${warm * 1000.0})", large < cold)
+        check("and leaves it under its bound (${after_it})", after_it <= vkcache.MOST_BYTES && after_it > vkcache.MOST_BYTES - 1048576)
+        fourth, _l, last = one_run()
+        check("with all it uses still there (${last * 1000.0} ms)", fourth && last < cold && vkdevice.pipeline_cache_held() == after_it)
     } else {
         check("a header-only result leaves no file", fs.exists(CACHE) != 1)
     }
     os.setenv("AE3D_PIPELINE_CACHE", "0")
     _r = fs.unlink(CACHE)
-    disabled, kept, _t = one_run()
-    check("AE3D_PIPELINE_CACHE=0 keeps none: nothing read (${kept}) and no file written", disabled && kept == 0 && fs.exists(CACHE) != 1)
+    disabled, read, _t = one_run()
+    check("AE3D_PIPELINE_CACHE=0 keeps none: nothing read (${read}) and no file written", disabled && read == 0 && fs.exists(CACHE) != 1)
+}
+
+main() {
+    println("pipeline cache: the backend's own, read and written (#1434), and what leaves it (#1996)")
+    sample = calloc(36, 1)
+    mem.set_byte(sample, 0, 32)
+    mem.set_byte(sample, 4, 1)
+    check("a truncated or empty cache header cannot be reused",
+          !vkcache.reusable(sample, 20) && !vkcache.reusable(sample, 32))
+    check("a version one header with data is recognized", vkcache.reusable(sample, 36))
+    mem.set_byte(sample, 0, 40)
+    check("the header must fit", !vkcache.reusable(sample, 36))
+    free(sample)
+    round_trip()
+    two_builds()
+    too_large()
+    words_told_apart()
+    if vulkan.available() {
+        started_with_one()
+    } else {
+        println("pipeline cache: SKIP no Vulkan driver (${vulkan.last_error()})")
+    }
     if failures > 0 {
         println("pipeline cache: ${failures} failure(s)")
         exit(1)

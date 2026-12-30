@@ -28,6 +28,9 @@ import std.bytes
 import std.mem
 import contrib.vulkan.vk
 import ae3d.profiler
+import ae3d.vkcache
+import ae3d.vkcache (Store, Entry)
+import std.sync
 
 // DLSS without the Streamline SDK: every call goes to ae3d_dlss.dll where the
 // program has it (scripts/dlss_shim.sh), and says it is absent otherwise.
@@ -43,7 +46,7 @@ exports (
     available, request_dlss, dlss_refused, dlss_installed, denoiser_installed, latency_installed, want_latency, want_denoiser, latency_loaded, denoiser_loaded, frames_loaded, frames_installed, want_frames, frames_ask, frames_supported, frames_why, set_between_wanted, between_swapchain, between, release_dlss, open, close, use_native, native_kind,
     instance, surface, surface_taken, physical, device, name, software, kind, KIND_OTHER, KIND_INTEGRATED, KIND_DISCRETE, KIND_VIRTUAL, KIND_CPU, describe, choose, rank, ray_query, shares_images, storage_formats, cluster_draws, dlss_loaded,
     graphics_family, present_family, graphics_queue, present_queue,
-    graphics_pipelines, compute_pipelines, pipeline_cache, pipelines_waited, pipeline_cache_path, pipeline_cache_loaded, pipeline_cache_reported, cache_has_payload, clock_add, clock_of, CLOCK_PIPELINES, CLOCK_MESHES, CLOCK_TEXTURES, CLOCK_FLUSH, CLOCKS,
+    graphics_pipelines, compute_pipelines, shader_module, shader_module_of, pipeline_cache_of, cache_build, pipelines_waited, pipeline_cache_path, pipeline_cache_loaded, pipeline_cache_reported, pipeline_cache_held, pipelines_kept, pipeline_caches, pipelines_unnamed, clock_add, clock_of, CLOCK_PIPELINES, CLOCK_MESHES, CLOCK_TEXTURES, CLOCK_FLUSH, CLOCKS,
     uses_msl, set_msl, timestamp_period, max_image_2d, max_colours, block_textures, max_storage_range, max_anisotropy, lod_bias_usable, uniform_alignment, max_bound_sets, max_draw_indirect, fragment_queries, timestamps_usable, portable, last_error, fail, seconds
 )
 
@@ -1209,15 +1212,21 @@ read_device() {
 // --- the pipelines' cache, and the start's clocks (#1434) ----------------------------------------------------------
 //
 // Every pipeline the backend makes goes through graphics_pipelines,
-// compute_pipelines or ae3d.vkorder's threads: made against one VkPipelineCache of the engine's own,
-// read at open from a file beside the executable (ae3d_pipelines.cache, or
+// compute_pipelines or ae3d.vkorder's threads, against a VkPipelineCache of
+// the engine's own (pipeline_cache_of). They are kept in one file, read at
+// open from beside the executable (ae3d_pipelines.cache, or
 // AE3D_PIPELINE_CACHE's path; AE3D_PIPELINE_CACHE=0 for none) and written
 // back at close, as UE's PSO cache and Unity's are. A driver keeps one of its
 // own as well, but not every driver does and not across its updates: with
 // the engine's, a cold start on any driver makes its pipelines as a warm one
-// does. The data carries the device's and the driver's identity in its
-// header (VkPipelineCacheHeaderVersionOne), and a driver given another's
-// starts from empty, so a file from another machine costs nothing.
+// does.
+//
+// There is one VkPipelineCache for each pixel shader (ae3d.vkcache, which has
+// the file and what leaves it), made as its first pipeline is asked for: a
+// start hands the driver what it uses, whatever else the file holds. A shader
+// is told by its words, so the backend's modules are made by shader_module,
+// which has them; by another's a pipeline is cached too, with those of every
+// other shader not known.
 //
 // And the seconds each part of the backend's start took, added up as they
 // run (clock_add): the pipelines made, the meshes and the textures taken
@@ -1231,7 +1240,19 @@ const CLOCK_FLUSH = 3
 const CLOCKS = 4
 const CACHE_FILE = "ae3d_pipelines.cache"
 
-var g_cache: ptr = null
+// Guards the store and the modules' names: ae3d.vkorder's threads and the
+// lanes of a frame make pipelines at once.
+var g_cache_lock: ptr = null
+var g_store: ptr = null              // *vkcache.Store, null with no device
+var g_cache_file: ptr = null         // bytes: the file as it was read, which the store points into
+var g_cache_device: ptr = null       // vkcache.DEVICE_BYTES: this device and its driver
+var g_named: ptr = null              // ptr[g_named_room]: the shader modules made
+var g_names: ptr = null              // long[g_named_room]: and each one's words' hash
+var g_named_room = 0
+var g_named_count = 0
+var g_build: ptr = null              // long[g_build_count]: the shaders this build has (cache_build)
+var g_build_count = 0
+var g_cache_held = 0
 var g_cache_path = ""
 var g_cache_reported = 0
 var g_cache_loaded = 0               // bytes the cache was started from, 0 for none
@@ -1251,20 +1272,34 @@ clock_of(kind: int) -> float {
 // Where the cache is read from and written to: "" for none.
 pipeline_cache_path() -> string { return g_cache_path }
 
-// Bytes the cache was started from: 0 where there was no file, or the
-// driver took none of it.
+// Whether there is a file for what is made to go to.
+pipelines_kept() -> bool { return g_store != null && string.length(g_cache_path) > 0 }
+
+// How many caches the pipelines made since the device opened are in, and
+// whether one of them is of a shader shader_module did not make: a test's.
+pipeline_caches() -> int { return caches_of(false) }
+pipelines_unnamed() -> bool { return caches_of(true) > 0 }
+
+fn caches_of(unnamed: bool) -> int {
+    if g_store == null { return 0 }
+    store = g_store as *Store
+    n = 0
+    for i in 0..vkcache.entries(store) {
+        e = vkcache.entry_at(store, i)
+        if e.cache != null && (!unnamed || e.key == (0 as long)) { n = n + 1 }
+    }
+    return n
+}
+
+// Bytes the file had for this device and its driver as it was opened: 0
+// where there was none.
 pipeline_cache_loaded() -> int { return g_cache_loaded }
 
-// Bytes returned by the last successful data query, including its header.
+// Bytes the driver gave as the device last closed, its headers among them.
 pipeline_cache_reported() -> int { return g_cache_reported }
 
-// VkPipelineCacheHeaderVersionOne is a 32-byte little-endian header.
-// Lavapipe 26.2.4 asks for 32 bytes but returns a count of 20 after
-// writing just that header. Neither a header nor a prefix can seed a
-// later compilation. Never pass such a file back as initial data.
-cache_has_payload(data: ptr, n: int) -> bool {
-    return data != null && n > 32 && mem.get_u32_le(data, 0) == 32 && mem.get_u32_le(data, 4) == 1
-}
+// And the bytes then kept for it in the file.
+pipeline_cache_held() -> int { return g_cache_held }
 
 cache_where() -> string {
     asked = getenv("AE3D_PIPELINE_CACHE")
@@ -1281,66 +1316,230 @@ cache_where() -> string {
     return at
 }
 
+fn cache_locked() {
+    if g_cache_lock == null { g_cache_lock = sync.mutex_new() }
+    sync.mutex_lock(g_cache_lock)
+}
+
+fn cache_unlocked() { sync.mutex_unlock(g_cache_lock) }
+
 cache_open() {
-    if g_device == null || g_cache != null { return }
+    if g_device == null || g_store != null { return }
     g_cache_reported = 0
+    g_cache_held = 0
     g_cache_path = cache_where()
     g_cache_loaded = 0
-    info = calloc(1, sizeof(VkPipelineCacheCreateInfo)) as *VkPipelineCacheCreateInfo
-    info.sType = vk.STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO
-    held = null as ptr
+    // The device as its caches' headers have it: vendorID and deviceID, then
+    // pipelineCacheUUID, by their places in VkPhysicalDeviceProperties.
+    props = calloc(1, sizeof(VkPhysicalDeviceProperties))
+    vk.vkGetPhysicalDeviceProperties(g_physical, props)
+    if g_cache_device == null { g_cache_device = calloc(1, vkcache.DEVICE_BYTES) }
+    mem.copy(g_cache_device, props + 8, 8 as long)
+    mem.copy(g_cache_device + 8, props + 276, 16 as long)
+    free(props)
+    store = vkcache.store_new()
     if string.length(g_cache_path) > 0 && fs.exists(g_cache_path) == 1 {
         content, length, err = fs.read_binary(g_cache_path)
-        if err == "" && length > 32 {
-            held = bytes.new(length) as ptr
-            bytes.copy_from_string(held, 0, content, length)
-            if cache_has_payload(bytes.data(held), length) {
-                info.initialDataSize = length
-                info.pInitialData = bytes.data(held)
-                g_cache_loaded = length
-            }
+        if err == "" && length > 0 {
+            g_cache_file = bytes.new(length) as ptr
+            bytes.copy_from_string(g_cache_file, 0, content, length)
+            _ours = vkcache.opened(store, bytes.data(g_cache_file), length)
         }
+    }
+    g_cache_loaded = vkcache.held_bytes(store, g_cache_device)
+    cache_locked()
+    g_store = store as ptr
+    cache_unlocked()
+}
+
+// vkCreateShaderModule, and the module told by its words from here on.
+shader_module(d: ptr, info: ptr, out: ptr) -> int {
+    asked = info as *VkShaderModuleCreateInfo
+    return shader_module_of(d, info, asked.pCode, asked.codeSize as int, out)
+}
+
+// The same for one made of other words than its shader has, cut for this
+// device or in another language: told by the shader's own, `length` bytes at
+// `words`, so it is known for the engine's.
+shader_module_of(d: ptr, info: ptr, words: ptr, length: int, out: ptr) -> int {
+    r = vk.vkCreateShaderModule(d, info, null, out)
+    if r != vk.SUCCESS { return r }
+    made = (out as ptr[])[0..1][0]
+    name = vkcache.words_hash(words, length)
+    cache_locked()
+    // A handle comes back once its module has gone: the new one's then.
+    at = named_at(made)
+    if at < 0 {
+        if g_named_count == g_named_room { named_grown() }
+        at = g_named_count
+        g_named_count = g_named_count + 1
+        (g_named as ptr[])[0..g_named_room][at] = made
+    }
+    (g_names as long[])[0..g_named_room][at] = name
+    cache_unlocked()
+    return r
+}
+
+fn named_at(made: ptr) -> int {
+    if g_named_count == 0 { return 0 - 1 }
+    list_of = (g_named as ptr[])[0..g_named_count]
+    i = 0
+    while i < g_named_count {
+        if list_of[i] == made { return i }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+fn named_grown() {
+    room = g_named_room * 2
+    if room < 256 { room = 256 }
+    named = calloc(room, 8)
+    names = calloc(room, 8)
+    if g_named_count > 0 {
+        mem.copy(named, g_named, (g_named_count * 8) as long)
+        mem.copy(names, g_names, (g_named_count * 8) as long)
+    }
+    free(g_named)
+    free(g_names)
+    g_named = named
+    g_names = names
+    g_named_room = room
+}
+
+// A module's shader, 0 for one shader_module did not make.
+fn name_of(made: ptr) -> long {
+    at = named_at(made)
+    if at < 0 { return 0 as long }
+    return (g_names as long[])[0..g_named_room][at]
+}
+
+// The VkPipelineCache the pipeline of `info` (VkGraphicsPipelineCreateInfo,
+// or VkComputePipelineCreateInfo with `compute`) is made against: its pixel
+// or compute shader's, or its vertex shader's where it has no other. Null
+// for none, before the device is open. Any thread's to ask.
+pipeline_cache_of(info: ptr, compute: bool) -> ptr {
+    if g_store == null || info == null { return null }
+    cache_locked()
+    own = 0 as long
+    other = 0 as long
+    if compute {
+        own = name_of((info as *VkComputePipelineCreateInfo).stage.module)
+    } else {
+        asked = info as *VkGraphicsPipelineCreateInfo
+        pixel = false
+        k = 0
+        while k < (asked.stageCount as int) {
+            stage = (asked.pStages + k * sizeof(VkPipelineShaderStageCreateInfo)) as *VkPipelineShaderStageCreateInfo
+            if (stage.stage as int) == vk.SHADER_STAGE_FRAGMENT_BIT {
+                own = name_of(stage.module)
+                pixel = true
+            } else { other = name_of(stage.module) }
+            k = k + 1
+        }
+        if !pixel {
+            own = other
+            other = 0 as long
+        }
+    }
+    e = vkcache.entry_of(g_store as *Store, own, g_cache_device)
+    if other != (0 as long) { vkcache.beside(e, other) }
+    if e.cache == null { e.cache = cache_made(e.bytes, e.size) }
+    cache_unlocked()
+    return e.cache
+}
+
+// A VkPipelineCache that starts from `size` bytes at `data`, or empty; null
+// when the device makes none.
+fn cache_made(data: ptr, size: int) -> ptr {
+    info = calloc(1, sizeof(VkPipelineCacheCreateInfo)) as *VkPipelineCacheCreateInfo
+    info.sType = vk.STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO
+    if size > 0 {
+        info.initialDataSize = size
+        info.pInitialData = data
     }
     out = calloc(1, 8)
     r = vk.vkCreatePipelineCache(g_device, info as ptr, null, out)
-    if r != vk.SUCCESS && g_cache_loaded > 0 {
+    if r != vk.SUCCESS && size > 0 {
         // Refused whole: started empty.
         info.initialDataSize = 0
         info.pInitialData = null
-        g_cache_loaded = 0
         r = vk.vkCreatePipelineCache(g_device, info as ptr, null, out)
     }
-    if r == vk.SUCCESS { g_cache = (out as ptr[])[0..1][0] }
+    made = null as ptr
+    if r == vk.SUCCESS { made = (out as ptr[])[0..1][0] }
     free(out)
     free(info as ptr)
-    if held != null { bytes.free(held) }
+    return made
 }
 
-// The cache written back to its file, then let go of.
-cache_close() {
-    if g_cache == null || g_device == null { return }
-    if string.length(g_cache_path) > 0 {
-        size = calloc(1, 8)
-        r = vk.vkGetPipelineCacheData(g_device, g_cache, size, null)
+// The `count` shaders this build of the engine has (vkcache.words_hash of
+// each one's words), told before close: what the file holds of one it no
+// longer has is let go of there. Not told, nothing is for that.
+cache_build(names: ptr, count: int) {
+    free(g_build)
+    g_build = null
+    g_build_count = 0
+    if count <= 0 { return }
+    g_build = calloc(count, 8)
+    mem.copy(g_build, names, (count * 8) as long)
+    g_build_count = count
+}
+
+// What the driver holds in `cache` now into the store.
+fn cache_taken(store: *Store, e: *Entry) {
+    size = calloc(1, 8)
+    r = vk.vkGetPipelineCacheData(g_device, e.cache, size, null)
+    n = (size as long[])[0..1][0] as int
+    if r == vk.SUCCESS && n > 0 {
+        data = calloc(n, 1)
+        r = vk.vkGetPipelineCacheData(g_device, e.cache, size, data)
         n = (size as long[])[0..1][0] as int
-        if r == vk.SUCCESS && n > 0 {
-            data = bytes.new(n)
-            r = vk.vkGetPipelineCacheData(g_device, g_cache, size, bytes.data(data))
-            n = (size as long[])[0..1][0] as int
-            // Written whole or not at all (a temporary file renamed over it),
-            // so programs closing at once never leave a torn one; and only
-            // when the payload size changes.
-            if r == vk.SUCCESS { g_cache_reported = n }
-            if r == vk.SUCCESS && n != g_cache_loaded && cache_has_payload(bytes.data(data), n) {
-                err = fs.write_atomic(g_cache_path, (bytes.data(data) as byte[])[0..n])
+        if r == vk.SUCCESS {
+            g_cache_reported = g_cache_reported + n
+            vkcache.given(store, e, data, n)
+        } else { free(data) }
+    }
+    free(size)
+}
+
+// The caches written back to their file, then let go of.
+cache_close() {
+    if g_store == null || g_device == null { return }
+    store = g_store as *Store
+    kept = string.length(g_cache_path) > 0
+    for i in 0..vkcache.entries(store) {
+        e = vkcache.entry_at(store, i)
+        if e.cache == null { continue }
+        if kept { cache_taken(store, e) }
+        vk.vkDestroyPipelineCache(g_device, e.cache, null)
+        e.cache = null
+    }
+    if kept {
+        _left = vkcache.swept(store, g_build, g_build_count, g_cache_device, vkcache.MOST_BYTES)
+        hour = os.now_unix_ms() / (3600000 as long)
+        // Written whole or not at all (a temporary file renamed over it), so
+        // programs closing at once never leave a torn one; and only when
+        // there is something to say.
+        if vkcache.due(store, hour) {
+            out, n = vkcache.written(store, hour)
+            if n > 0 {
+                err = fs.write_atomic(g_cache_path, (out as byte[])[0..n])
                 if err != "" { println("ae3d: the pipelines' cache was not written to ${g_cache_path}: ${err}") }
             }
-            bytes.free(data)
+            free(out)
         }
-        free(size)
+        g_cache_held = vkcache.held_bytes(store, g_cache_device)
     }
-    vk.vkDestroyPipelineCache(g_device, g_cache, null)
-    g_cache = null
+    cache_locked()
+    g_store = null
+    g_named_count = 0
+    cache_unlocked()
+    vkcache.store_free(store)
+    if g_cache_file != null {
+        bytes.free(g_cache_file)
+        g_cache_file = null
+    }
 }
 
 // What a frame does that most do not, each a section of the profiler
@@ -1442,10 +1641,6 @@ idle_waits() -> int { return g_idle_waits }
 // The time in seconds, as platform.time has it.
 seconds() -> float { return (os.now_monotonic_ns() as float) * 0.000000001 }
 
-// The engine's VkPipelineCache, null for none: ae3d.vkorder's threads make
-// theirs on it.
-pipeline_cache() -> ptr { return g_cache }
-
 // `waited` seconds from `began` (profiler.now) spent on pipelines other
 // threads made (ae3d.vkorder): this thread's, as if it had made them.
 pipelines_waited(waited: float, began: long) {
@@ -1453,21 +1648,23 @@ pipelines_waited(waited: float, began: long) {
     clock_add(CLOCK_PIPELINES, waited)
 }
 
-// vkCreateGraphicsPipelines on the engine's cache, timed.
+// vkCreateGraphicsPipelines on the engine's cache of the first one's pixel
+// shader, timed.
 graphics_pipelines(d: ptr, count: int, infos: ptr, allocator: ptr, out: ptr) -> int {
     from = seconds()
     began = profiler.now()
-    r = vk.vkCreateGraphicsPipelines(d, g_cache, count, infos, allocator, out)
+    r = vk.vkCreateGraphicsPipelines(d, pipeline_cache_of(infos, false), count, infos, allocator, out)
     rare_add(MADE_PIPELINES, began)
     clock_add(CLOCK_PIPELINES, seconds() - from)
     return r
 }
 
-// vkCreateComputePipelines on the engine's cache, timed.
+// vkCreateComputePipelines on the engine's cache of the first one's shader,
+// timed.
 compute_pipelines(d: ptr, count: int, infos: ptr, allocator: ptr, out: ptr) -> int {
     from = seconds()
     began = profiler.now()
-    r = vk.vkCreateComputePipelines(d, g_cache, count, infos, allocator, out)
+    r = vk.vkCreateComputePipelines(d, pipeline_cache_of(infos, true), count, infos, allocator, out)
     rare_add(MADE_PIPELINES, began)
     clock_add(CLOCK_PIPELINES, seconds() - from)
     return r
