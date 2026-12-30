@@ -9,6 +9,8 @@
 // With one (a software driver does), or that part is skipped:
 //   - buffers of random sizes laid, written, let go of and laid again: each
 //     keeps what was written to it, on one thread and over the job pool's;
+//   - threads that record side by side find the memory full while the frame's
+//     own lets go of buffers, and none of those is lost (#2171);
 //   - what is over half a block has an allocation of its own, which goes with it;
 //   - a buffer and an image are never in one allocation;
 //   - fifty meshes added in one frame ask the driver for memory twice at most:
@@ -26,9 +28,11 @@ import ae3d.ranges
 import ae3d.ranges (Range, Space)
 import ae3d.vkdevice
 import ae3d.vkhost
+import ae3d.vklanes
 import ae3d.vkmemory
 import ae3d.vulkan
 import contrib.vulkan.vk
+import aephysics.native
 
 extern exit(code: int)
 extern calloc(count: int, size: int) -> ptr
@@ -319,6 +323,58 @@ buffers_keep_their_bytes() {
     free(job.buffers)
 }
 
+const LET_GO = 4000
+// A kind of memory no device has: what it is asked for is never had, so each
+// asking goes the way of a full memory (vkhost.made_room).
+const NO_KIND = 1073741824
+
+// Task 0 lets go of buffers as the frame's own thread does in the middle of a
+// pass; the others ask for memory and find none, as a lane whose ring is
+// outgrown may (vkdesc.ring_grow).
+retire_or_ask(task: int, context: ptr) {
+    if task == 0 {
+        i = 0
+        while i < LET_GO {
+            b = vkhost.buffer_of(256, vk.BUFFER_USAGE_STORAGE_BUFFER_BIT, vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT)
+            vkhost.buffer_retire(b.buffer, b.memory, null)
+            i = i + 1
+        }
+        vklanes.lock()
+        (context as int[])[0..1][0] = 1
+        vklanes.unlock()
+        return
+    }
+    vklanes.enter(task)
+    done = false
+    while !done {
+        vklanes.lock()
+        refused = vkhost.buffer_of(256, vk.BUFFER_USAGE_STORAGE_BUFFER_BIT, NO_KIND)
+        done = (context as int[])[0..1][0] != 0 || refused.buffer != null
+        vklanes.unlock()
+        native.yield_thread()
+    }
+    vklanes.enter(0)
+}
+
+full_while_letting_go() {
+    println(" memory found full on several threads while buffers are let go of")
+    jobs.start(4)
+    vkhost.flush_wait()
+    vkdevice.wait_idle(vkdevice.device())
+    vkhost.retired_free()
+    pieces = vkhost.pieces()
+    over = calloc(1, 4)
+    vklanes.record(retire_or_ask, 4, over)
+    kept = vkhost.retired()
+    check("all ${LET_GO} let go of wait for their frame (${kept})", kept == LET_GO)
+    vkhost.flush_wait()
+    vkdevice.wait_idle(vkdevice.device())
+    vkhost.retired_free()
+    check("and all are gone after it (${vkhost.retired()} wait, ${vkhost.pieces() - pieces} pieces)", vkhost.retired() == 0 && vkhost.pieces() == pieces)
+    free(over)
+    jobs.stop()
+}
+
 large_and_apart() {
     println(" what has an allocation of its own")
     held = vkhost.allocations_held()
@@ -510,6 +566,7 @@ on_the_device() {
     println(" ${vulkan.device_name()}: ${vkhost.allocations_held()} allocations, ${vkhost.held_bytes() / 1048576} MB, for ${vkhost.pieces()} buffers and images of ${vkhost.used_bytes() / 1048576} MB")
     core.backend_render(&backend, cam, light)
     buffers_keep_their_bytes()
+    full_while_letting_go()
     large_and_apart()
     fifty(&backend, cam, light)
     empty_blocks_go(&backend, cam, light)
