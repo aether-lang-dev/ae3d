@@ -40,8 +40,28 @@ go to rest; put back, in any port, it is itself again. `joystick.name_of`
 gives the name of one that is not plugged in, for a menu.
 
 A hat's four directions are buttons after the device's own: up, right, down,
-left. A pad GLFW has a mapping for is listed too (`d.gamepad`), by its raw
-axes.
+left. A gamepad is listed too (`d.gamepad`), by its raw axes.
+
+## A gamepad among them
+
+The pad bindings (`input.bind_pad_axis`, `input.bind_button`) read a gamepad
+wherever it is plugged in: behind a wheel, a throttle or a button box as well
+as alone. With several they read the one last used. Used is a button going
+down, or a stick or trigger pushed a quarter of its way further out, so a worn
+stick that drifts takes nothing over.
+
+```aether
+pad = input.gamepad_key(in)          // the key of the pad being read, "" for none: to rumble it, to name it
+input.set_gamepad(in, key)           // this one only, whichever is used; "" follows the last one used again
+```
+
+For two players, make an input each: the window's, and one from
+`input.new(null)` polled beside it, and give each its pad with `set_gamepad`.
+
+A pad is read by the names all pads share through one line of the
+[SDL game controller database](https://github.com/mdqinc/SDL_GameControllerDB).
+GLFW carries a copy. `joystick.map_gamepad(sticks, line)` adds or replaces a
+line, for a pad newer than it, and says whether it was one for this system.
 
 ## What an axis means
 
@@ -134,6 +154,11 @@ the settings.
 agent. It stands in for the real one of its key until `unplug` or
 `input.inject_clear`. `input.set_gamepad_enabled(in, false)` mutes the real
 joysticks with the pad.
+
+A made one is a gamepad where its GUID has a mapping: every XInput GUID
+(`78696e707574...`) has one, any other the line given to `map_gamepad`. It is
+then read by the pad bindings through that mapping, starting with its triggers
+let go. So a pad behind a wheel, or two pads, are tried with none in hand.
 
 `tests/test_joystick.ae` runs on made ones only. No wheel has been read with
 this yet.
