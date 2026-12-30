@@ -155,8 +155,13 @@ The feature list in full, with the reasoning behind each. The [README](../README
   with a tolerance of what one pixel spans there, since a multisampled frame's
   depth is a sample's and not the pixel centre's. On Vulkan
   `engine.set_ssr_any_height(e, true)` takes the limit away, and whatever
-  holds a film of water mirrors, at any height: a hill road, a kerb, a second
-  level. The march asks the same of
+  is wet mirrors, at any height: a hill road, a kerb, a second level. The
+  puddles are then the surface's own: each leaves in the alpha how smooth the
+  water on it lies (its wetness, its porosity, `core.model_set_wet_roughness`,
+  the rain's rings), in steps of 0.012 of roughness up to 0.7, past which
+  nothing is added. Give it a `strength` of 1, for how wet the world is counts
+  already. A coat (a car's paint) and a metal keep the sky's and the probes'
+  reflection. The march asks the same of
   what it meets: a ray leaves the plane upward, so the plane is never in its
   way, though far off, where one pixel of depth covers metres of it, it
   looks so. What stands less than a pixel and a half over the plane counts
