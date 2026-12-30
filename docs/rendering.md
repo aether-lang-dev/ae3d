@@ -1266,8 +1266,13 @@ space, this frame's unnudged position less last frame's; multisampled and
 resolved by the scene pass on Vulkan, a second draw buffer of the post
 framebuffers on OpenGL resolved by a blit), cleared to zero, so a pixel
 nothing drew has not moved. Every surface writes it before any branch of
-its shader returns, and it is never blended: a vector is a surface's, not
-a mix. The vertex stage carries the vertex's clip position now and then:
+its shader returns, and it is never a mix of two: a vector is a surface's. A
+see-through draw writes its own only where it hides more than half of the
+pixel, and leaves what is behind it its motion elsewhere: a puff of spray that
+hides 2 percent of a wall is not where the wall came from. Many faint puffs one
+over another keep the motion of what they hide. A program's own shader says it
+the same way, with a `vec4` at location 1 whose last part is 1 or 0; one that
+writes a `vec2` there writes it wherever it draws. The vertex stage carries the vertex's clip position now and then:
 a model from its own matrix of last frame (`model_frame_done` keeps it at
 every frame's end) and the last frame's view-projection, unjittered; a
 merged batch or an instance stream, which carries no history, from the
