@@ -168,6 +168,10 @@ struct VKBatch {
     now_rows: ptr
     was_rows: ptr
     rows_room: int
+    // While its stream is written (batches_written): its first copy's place
+    // among all that are, and whether the stream has a buffer to write.
+    written_from: int
+    opened: bool
 }
 
 // The buckets a gather finds its batches by (batch_filed): a power of two,
@@ -3505,9 +3509,9 @@ gather_casters(r: *VKRenderer, set: int) {
             j = j + 1
         }
         if batch_moved(b) { b.stale = true }
-        if b.count > 1 { sync_batch_instances(b) }
         i = i + 1
     }
+    batches_written(batches, caster_batch_count(r, set))
 }
 
 // Whose casters gather_casters gathers, and whether the lamps read them.
@@ -9954,9 +9958,9 @@ draw_opaque(r: *VKRenderer, current_ao: bool) {
         b = list.get_raw(r.batches, i) as *VKBatch
         if b.count != list.size(b.members) { b.stale = true }
         if batch_moved(b) { b.stale = true }
-        if b.count > 1 { sync_batch_instances(b) }
         i = i + 1
     }
+    batches_written(r.batches, r.batch_count)
     phase_done(r, PHASE_STREAMS)
 
     // The opaque surfaces' depth first, where the device has the prepass:
@@ -10468,22 +10472,63 @@ fn depth_takes(m: *Model) -> bool {
 // buffer the device may still be reading waits for the whole device: a
 // scene with one spinning sphere in a batch stalled seven milliseconds a
 // frame on that wait, at 144 frames a second.
-sync_batch_instances(b: *VKBatch) {
-    if b.glows && batch_glow(b) { b.stale = true }
-    if !b.stale { return }
-    while list.size(b.members) > b.count { list.remove(b.members, list.size(b.members) - 1) }
-    geometry.inst_resize(b.instances, b.count)
-    i = 0
-    while i < b.count {
-        m = list.get_raw(b.members, i) as *Model
-        geometry.inst_set_matrix(b.instances, i, &m.model_matrix)
-        i = i + 1
+//
+// The copies of all of them are written over the pool (#2171): in a shadow's
+// batches a street's moving parts stand among what never moves, and each frame
+// writes them all.
+const WRITTEN_LEAST = 256
+const WRITTEN_GRAIN = 64
+var g_written: ptr = null          // list of *VKBatch: those being written
+fn batches_written(batches: ptr, count: int) {
+    if g_written == null { g_written = list.new() }
+    list.clear(g_written)
+    total = 0
+    for i in 0..count {
+        b = list.get_raw(batches, i) as *VKBatch
+        if b.count <= 1 { continue }
+        if b.glows && batch_glow(b) { b.stale = true }
+        if !b.stale { continue }
+        while list.size(b.members) > b.count { list.remove(b.members, list.size(b.members) - 1) }
+        geometry.inst_resize(b.instances, b.count)
+        b.opened = b.handle != 0 && vkmesh.instances_open(b.handle, b.instances)
+        b.written_from = total
+        total = total + b.count
+        list.add_raw(g_written, b as ptr)
     }
-    if b.handle == 0 || !vkmesh.update_instances(b.handle, b.instances, vkframe.frame_slot()) {
-        if b.handle != 0 { vkmesh.mesh_free(b.handle) }
-        b.handle = vkmesh.upload_instances(b.instances)
+    if total >= WRITTEN_LEAST && passes_wide() {
+        jobs.parallel_for(copies_written, total, WRITTEN_GRAIN, g_written)
+    } else if total > 0 {
+        copies_written(0, total, 0, g_written)
     }
-    b.stale = false
+    for k in 0..list.size(g_written) {
+        b = list.get_raw(g_written, k) as *VKBatch
+        if !b.opened {
+            if b.handle != 0 { vkmesh.mesh_free(b.handle) }
+            b.handle = vkmesh.upload_instances(b.instances)
+        }
+        b.stale = false
+    }
+}
+
+// Copies [start, end) of the batches being written, numbered one batch after
+// the other: each its member's matrix, and its record in the stream's buffer.
+fn copies_written(start: int, end: int, _worker: int, written: ptr) {
+    k = 0
+    at = start
+    while at < end {
+        b = list.get_raw(written, k) as *VKBatch
+        stop = b.written_from + b.count
+        if at < stop {
+            if stop > end { stop = end }
+            for i in (at - b.written_from)..(stop - b.written_from) {
+                m = list.get_raw(b.members, i) as *Model
+                geometry.inst_set_matrix(b.instances, i, &m.model_matrix)
+            }
+            if b.opened { vkmesh.instances_pack(b.handle, b.instances, at - b.written_from, stop - b.written_from) }
+            at = stop
+        }
+        k = k + 1
+    }
 }
 
 // Each member's own light written as its copy's colour (#1727); whether any

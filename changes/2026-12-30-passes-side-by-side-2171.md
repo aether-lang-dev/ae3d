@@ -20,3 +20,6 @@
   the first step that came to it, on the frame's own thread. They are worked out
   over the pool at the frame's begin, the ones above before those that ride on
   them.
+- **A merged draw's copies written over the pool**, matrix and record in one
+  step: a shadow's batch holds what moves among what stands, so a street of
+  moving parts wrote all of them again every frame on one thread.
