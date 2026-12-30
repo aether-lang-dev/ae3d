@@ -8,4 +8,9 @@
 - **The means count the maps** of roughness and metallic, and the size each
   part is drawn at. A model with a map was drawn with its factors, a metal of 1
   where the map said none.
-- `impostor.VERSION` is 3: bake files again.
+- **Bake again** every still model's `NAME_far.json` with its pictures
+  (`NAME_far.png`, `NAME_far_surface.png`, `NAME_far_matter.png`), with
+  `./build/bake_far NAME.glb`: `impostor.VERSION` is 3 and `impostor.load`
+  refuses the ones baked before, so the models are drawn as they are until
+  then. Models baked as the program runs, `ae3d.hlod`'s too, and the figures'
+  impostors (`tools/bake_impostor`) need nothing.
