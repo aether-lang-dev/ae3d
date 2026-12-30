@@ -58,6 +58,11 @@ engine.on_loading(e, screen, e)
 engine.run(e)
 ```
 
+When changing scenes, a loading callback can also call `engine.texture_show`
+for a picture made with `engine.texture_new`. The picture goes over the clear
+colour and under the HUD. Queue it on each loading frame where it belongs.
+Use `engine.texture_update_parts` to update just a progress strip.
+
 `engine.loading_share` goes from 0 to 1 and never back;
 `engine.loading_steps` gives the steps made and the steps known of, and
 `engine.loading_what` names what is being made. A program that loads its
