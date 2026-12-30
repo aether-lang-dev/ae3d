@@ -3234,6 +3234,7 @@ weather.set(w, weather.RAIN, 1.0)
 weather.set_splashes(w, 0.5)       // half as many; 0 for none
 weather.set_sheltered(w, false)    // through the roofs again, and no splashes
 engine.set_shelter_size(e, 1024)   // a finer map; 512 as it starts, 0 for none
+engine.set_shelter_limit(e, 9)     // the most whole tiles it may grow to; 16 as it starts
 ```
 
 Any point-instanced model whose points fall one way may ask the same, ash or
@@ -3248,22 +3249,45 @@ The scene is seen once along the way the things fall, from above, into a small
 depth map (`ae3d.shelter`), and the vertex shader reads it where it places a
 point: one past the first surface there is not drawn, and a streak ends on it.
 A drop's path is along the map's way, so it is over one texel all the way down.
-There are four tiles, each for one way and one place, of the world and not of a
-camera: a mirror beside the eye reads the eye's, a drone far off has one of its
-own, and so has snow that falls beside rain. Past four, the tile asked for
-longest ago is placed again, and what one camera asks for a fifth way of falls
-as before.
+The map is made of tiles, each for one way and one place, of the world and not of
+a camera: a mirror beside the eye reads the eye's, a drone far off has one of its
+own, and so has snow that falls beside rain.
 
-A tile is placed again when the eye is 10 m from the middle it was placed for,
-and then ahead of the eye by 8, so an eye that goes straight has a new one every
-18 m; and when the way has turned by a degree. It has two layers, as a lamp's
-faces have. What stands still is drawn into the one when the tile is placed, and
-when something in it has changed, at most every eighth frame. The one that is
-read is a copy with what moves drawn over it. So in a frame where nothing moves
-nothing is drawn, a tile that is placed is drawn whole (#2010), and with nothing
-asking there is no map, no gathering and no pass. The passes and the pipelines
-are the lamps' own; the way it is drawn does not depend on the shadows, on or
-off, by map or by ray.
+There are as many tiles as are asked for (#2013). The map starts with room for
+four and grows to nine and sixteen, `set_shelter_limit` at the most:
+
+| Room for | Memory at 512 texels a tile, both layers |
+|---|---|
+| 4 tiles, as it starts | 8 MB |
+| 9 | 18 MB |
+| 16, the most | 32 MB |
+
+Past that the views share it by how tall their pictures are beside the window's:
+one half as tall has a tile of half the side, one a quarter as tall a quarter.
+Past that the smallest view goes without, and what falls in it falls through
+roofs. A tile is never taken from a view as large, so nothing is placed again
+while nothing moves. One camera reads twelve at the most.
+`engine.shelter_stats(e).without` counts what was asked for and not had.
+
+A tile is good for 10 m of the eye's way from its middle and for a degree of the
+rain's. The next one is placed before the eye needs it, by how the eye went and
+the wind turned in the last two frames, and drawn a part a frame, eight parts at
+the most and never less than 64 draws, while the eye goes on with the one it has
+(#2010). So past 2,048 things drawn one by one, a third of which shed the water,
+an eye at 42 m/s has at the most 384 of them drawn into the map in any frame,
+where a frame every 18 m drew all of them, twice over (`tests/test_shelter.ae`).
+An eye that jumps has its tile drawn whole in the frame it is there. At 300 m/s
+there is one frame for it and it is whole all the same.
+
+A tile has two layers, as a lamp's faces have. What stands still is drawn into the
+one when the tile is placed, and when something in it has changed, at most every
+eighth frame; a tile of more than 64 draws has that done beside it too, a part a
+frame. A thing that begins to move is gone from where it stood after two frames,
+or after those parts. The layer that is read is a copy with what moves drawn over
+it. So in a frame where nothing moves nothing is drawn, and with nothing asking
+there is no map, no gathering and no pass. The passes and the pipelines are the
+lamps' own; the way it is drawn does not depend on the shadows, on or off, by map
+or by ray.
 
 | What | Kept off by it |
 |---|---|
@@ -3392,7 +3416,8 @@ depth wets nothing: the scene's wetness, a game's own or the weather's, does.
 that comes again.
 
 `engine.shelter_stats(e)` counts the tiles, how often one was placed, its still
-layer drawn and copied, and what moves drawn over it. `tests/test_shelter.ae`
+layer drawn and copied, the draws that took, and what moves drawn over it.
+`tests/test_shelter.ae`
 holds the tiles to their numbers, `tests/test_shelter_drawn.ae` the drop under a
 roof, a moving one, a view's and the still frame, `tests/test_splashes.ae` where
 the splashes stand. OpenGL has no map: what falls falls through, and there are no
