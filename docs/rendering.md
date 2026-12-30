@@ -1513,6 +1513,23 @@ of each; thin features told by depth where it tells
 them by contrast; and no mask by which a program marks what has no motion
 vector.
 
+**A fine pattern may ask for a coarser mip.** Under this upscaler, and under DLSS,
+a texture is read at `log2(drawn width / shown width) - 1`: one level finer than the
+drawn pixels have room for, which many frames together give back as detail. A
+pattern that repeats near the size of a pixel (chain link, a grille, a louvre, a
+woven net) has too much of it in one frame, and slow stripes run over it that crawl
+as the camera pans. `core.material_set_mip_bias(material, 1.0)`, or
+`core.model_set_mip_bias` for every material of a model, reads that material's maps
+one level coarser than the frame reads the rest, which is the level its pixels
+hold. By calculation, for a mesh of 50 mm in 3 mm wire drawn 3 to 8 pixels a diamond
+at half the shown size, what is left in waves longer than 8 pixels goes from 14 to 49
+percent of the wire's mean cover to 2 to 15 (#2207). It takes up to 4 levels either
+way in sixteenths, is saved in a scene as `mip_bias`, and costs nothing a pixel: a
+sampler for each bias in use, which every texture shares. The frame's own bias stays
+under it, so without an upscaler 1 blurs by a level. What a ray reads and what cuts a
+shadow keep the frame's. `tests/test_mip_bias.ae` draws the fence under a camera that
+pans, and holds a scene that sets nothing to the byte.
+
 A program that asks for it below the window's size before `engine.run` is drawn
 without MSAA, as with DLSS: it is the antialiasing too, and a texel's mean of
 four samples is a picture already blurred. `AE3D_MSAA` stands over that, and one
