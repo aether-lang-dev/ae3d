@@ -3,7 +3,7 @@
 From a skinned figure and a handful of motion captures to a person that walks, turns on the spot and stops, its feet planted while they stand. The program is [`examples/docs/first_walk.ae`](../../examples/docs/first_walk.ae); everything below is a region of it.
 
 What you need:
-- **A figure**: a glTF file with a skin whose bones are named in any humanoid naming the engine knows (UE5, Rigify, Mixamo, Xsens; [clips.md](clips.md#rigs-and-poses)). The fixture is the Quaternius UE5 mannequin, `tests/fixtures/people/mannequin.glb` (CC0).
+- **A figure**: a glTF file with a skin whose bones are named in any humanoid naming the engine knows (UE5, Rigify, Mixamo, Xsens; [clips.md](clips.md#rigs-and-poses)). The fixture is the Quaternius UE5 mannequin, `tests/fixtures/people/mannequin.glb` (CC0). It can be authored in metres or in centimetres under a scaled node: `gltf.load` gives a skeleton in metres (#2129).
 - **Takes for its gaits**: motion captures in BVH, named by a prefix: `_fw`, `_bw`, `_sw` (walks ahead, back and to the side), `_fr`, `_br`, `_sr` (the same run), `_start` and `_stop`. The fixtures are cuts of the 100STYLE dataset (Ian Mason, CC BY 4.0) in `tests/fixtures/people/100style`. The figure and the captures need not share a skeleton: they are retargeted ([clips.md](clips.md#retargeting)).
 
 ## A world
@@ -93,7 +93,7 @@ sizes = [0.94, 1.0, 0.94]
 if !character.gaits_prepare_many(g, figures, sizes) { println(character.error()) }
 ```
 
-This fits the strides once: a person of another size is the same skeleton, larger or smaller, and plays the same turns, so every size of a file shares one fit. A file that is no person's size as it is (a leg under 0.3 m or over 2 m) is fitted at each scale. A figure of a new height made later costs no fit either. The caller owns the scenes and may release them after the call. Reading the sources and publishing the results happen on the calling thread. Fitting the motion to each file's skeleton runs on the engine's job pool, or on the caller alone without a pool. The function waits for all fits before returning. Without an explicit batch it releases the inputs on return. For a single figure use `character.gaits_prepare(g, scene, scale)`.
+This fits the strides once: a person of another size is the same skeleton, larger or smaller, and plays the same turns, so every size of a file shares one fit. A file that is no person's size as it is (a leg under 0.3 m or over 2 m) is fitted at each scale. A figure of a new height made later costs no fit either. Each size takes strides as long as it is, each in the root of its size as long, as people of different heights do: at 1.15 the size, 1.15 the stride in 1.07 the time. The caller owns the scenes and may release them after the call. Reading the sources and publishing the results happen on the calling thread. Fitting the motion to each file's skeleton runs on the engine's job pool, or on the caller alone without a pool. The function waits for all fits before returning. Without an explicit batch it releases the inputs on return. For a single figure use `character.gaits_prepare(g, scene, scale)`.
 
 ## Walk, turn, stop
 

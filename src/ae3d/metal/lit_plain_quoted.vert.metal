@@ -325,8 +325,10 @@ struct DrawMaterial {
     float reflection_limit;
     float grazing_loss;
     float2 sheet;
+    float sheet_faces;
+    char ae_pad3[12];
 };
-static_assert(sizeof(DrawMaterial) == 320, "DrawMaterial: std140");
+static_assert(sizeof(DrawMaterial) == 336, "DrawMaterial: std140");
 static_assert(__builtin_offsetof(DrawMaterial, diffuse) == 0, "DrawMaterial.diffuse: std140");
 static_assert(__builtin_offsetof(DrawMaterial, specular) == 16, "DrawMaterial.specular: std140");
 static_assert(__builtin_offsetof(DrawMaterial, metallic) == 28, "DrawMaterial.metallic: std140");
@@ -376,6 +378,7 @@ static_assert(__builtin_offsetof(DrawMaterial, rain) == 300, "DrawMaterial.rain:
 static_assert(__builtin_offsetof(DrawMaterial, reflection_limit) == 304, "DrawMaterial.reflection_limit: std140");
 static_assert(__builtin_offsetof(DrawMaterial, grazing_loss) == 308, "DrawMaterial.grazing_loss: std140");
 static_assert(__builtin_offsetof(DrawMaterial, sheet) == 312, "DrawMaterial.sheet: std140");
+static_assert(__builtin_offsetof(DrawMaterial, sheet_faces) == 320, "DrawMaterial.sheet_faces: std140");
 
 struct DrawBlock {
     Draw draw;
@@ -385,11 +388,11 @@ struct DrawBlock {
     char ae_pad1[1744];
     Skin skin;
 };
-static_assert(sizeof(DrawBlock) == 2800, "DrawBlock: std140");
+static_assert(sizeof(DrawBlock) == 2816, "DrawBlock: std140");
 static_assert(__builtin_offsetof(DrawBlock, draw) == 0, "DrawBlock.draw: std140");
 static_assert(__builtin_offsetof(DrawBlock, material) == 480, "DrawBlock.material: std140");
-static_assert(__builtin_offsetof(DrawBlock, cut) == 912, "DrawBlock.cut: std140");
-static_assert(__builtin_offsetof(DrawBlock, skin) == 2784, "DrawBlock.skin: std140");
+static_assert(__builtin_offsetof(DrawBlock, cut) == 928, "DrawBlock.cut: std140");
+static_assert(__builtin_offsetof(DrawBlock, skin) == 2800, "DrawBlock.skin: std140");
 
 struct CameraBlock {
     Eye eye;
@@ -656,6 +659,26 @@ static float ae3d_shaders_lit_splash_left(float3 p, int tile, texture2d<float> s
     return mix(mix(e00, e10, sx), mix(e01, e11, sx), sy) * r3.w - dot(r2.xyz, p) - r2.w;
 }
 
+static float ae3d_shaders_lit_splash_step(float a, float b) {
+    return abs(a) < abs(b) ? a : b;
+}
+
+static float3 ae3d_shaders_lit_splash_faces(float3 p, int tile, texture2d<float> shelter_map, sampler ae_smp_shelter_map, constant Overhead& overhead) {
+    int k = (tile - 1) * 4;
+    float4 r0 = overhead.rows[k];
+    float4 r1 = overhead.rows[k + 1];
+    float4 r3 = overhead.rows[k + 3];
+    int last = int(r3.z) - 1;
+    int x = clamp(int((dot(r0.xyz, p) + r0.w)), 0, last);
+    int y = clamp(int((dot(r1.xyz, p) + r1.w)), 0, last);
+    int x0 = int(r3.x);
+    int y0 = int(r3.y);
+    float own = shelter_map.read(uint2(int2((x0 + x), (y0 + y))), 0).x;
+    float along = ae3d_shaders_lit_splash_step(shelter_map.read(uint2(int2((x0 + min(x + 1, last)), (y0 + y))), 0).x - own, own - shelter_map.read(uint2(int2((x0 + clamp(x - 1, 0, last)), (y0 + y))), 0).x);
+    float over = ae3d_shaders_lit_splash_step(shelter_map.read(uint2(int2((x0 + x), (y0 + min(y + 1, last)))), 0).x - own, own - shelter_map.read(uint2(int2((x0 + x), (y0 + clamp(y - 1, 0, last)))), 0).x);
+    return normalize((r0.xyz * along + r1.xyz * over) * r3.w - overhead.rows[k + 2].xyz);
+}
+
 static uint ae3d_shaders_lit_splash_turn(int which) {
     return uint(which) * uint(-1640531527);
 }
@@ -699,17 +722,23 @@ static StreakPlace ae3d_shaders_lit_splash_place(int which, float3 point, float 
     if (kept.y <= kept.x) {
         return nowhere;
     }
+    float3 faces = ae3d_shaders_lit_splash_faces(over, tile, shelter_map, ae_smp_shelter_map, overhead);
+    float breaks = smoothstep(0.3, 0.7, -dot(faces, way));
+    if (breaks <= 0.0 || ae3d_shaders_lit_splash_is_ring(which, draw) && faces.y < 0.97) {
+        return nowhere;
+    }
     float age = clamp(1.0 - (point.y - draw.drift_low.y) / draw.drift_size.y, 0.0, 1.0);
     float3 to_eye = eye.position - land;
     float off = max(length(to_eye), 0.0001);
     float3 forward = to_eye / off;
-    float3 side = cross(float3(0.0, 1.0, 0.0), forward);
-    float3 right = dot(side, side) > 0.000001 ? normalize(side) : float3(1.0, 0.0, 0.0);
-    float3 up = normalize(mix(float3(0.0, 1.0, 0.0), cross(forward, right), forward.y * forward.y));
+    float3 side = cross(faces, forward);
+    float3 right = dot(side, side) > 0.000001 ? normalize(side) : normalize(cross(faces, float3(0.0, 0.0, 1.0)));
+    float above = dot(faces, forward);
+    float3 up = normalize(mix(faces, cross(forward, right), above * above));
     float grown = max(off * ae3d_shaders_lit_point_least(draw) / max(across, 0.0001), 1.0);
     float reach = min(draw.drift_size.x, draw.drift_size.z) * 0.5;
     float inside = clamp((reach - length(land - draw.drift_low.xyz - draw.drift_size.xyz * 0.5)) / (reach * 0.3), 0.0, 1.0);
-    float many = inside / (grown * grown);
+    float many = inside * breaks / (grown * grown);
     float place = float((ae3d_shaders_lit_splash_turn(which) >> 8u)) / 16777216.0;
     float drawn = clamp((many * 1.15 - place) / max(many * 0.15, 0.000001), 0.0, 1.0);
     float own = 0.35 - 0.32 * log(1.0 - 0.96 * fract(place * 64.0));
@@ -718,8 +747,8 @@ static StreakPlace ae3d_shaders_lit_splash_place(int which, float3 point, float 
     float high0 = tall * grown * own * (0.75 + 0.5 * fract(place * 4096.0)) * (0.2 + 3.2 * age * (1.0 - age));
     float wide = ring ? across * grown * own * (0.2 + 1.8 * age) : wide0;
     float high = ring ? wide : high0;
-    float3 stands = ring ? cross(right, float3(0.0, 1.0, 0.0)) : up;
-    float3 foot = ring ? float3(0.0, 0.005 + 0.001 * off, 0.0) : up * (high0 * 0.5);
+    float3 stands = ring ? cross(right, faces) : up;
+    float3 foot = ring ? faces * (0.005 + 0.001 * off) : up * (high0 * 0.5);
     float3 past = draw.streak.xyz - forward * dot(draw.streak.xyz, forward);
     float gone = length(past);
     float3 dir = gone > 0.0001 ? past / gone : float3(0.0);
@@ -1074,6 +1103,7 @@ vertex ae_lit_plain_vertex_out ae_lit_plain_vertex_vertex(
     }
     float3 flip_next = float3(0.0, 0.0, -1.0);
     float2 tex_coord = inTexCoord;
+    float4 splat = float4(float3(1.0, 0.0, 0.0), 0.0);
     if (draw.instanced != 0 && draw.points != 0) {
         float4 point = ae3d_shaders_lit_drift_place(instanceModel[0], draw);
         particle_alpha = instanceExtras.x;
@@ -1121,6 +1151,7 @@ vertex ae_lit_plain_vertex_out ae_lit_plain_vertex_vertex(
             float sy = length(draw.model[1].xyz) * point.w;
             float sz = length(draw.model[2].xyz) * point.w;
             model_matrix = float4x4(float4(right * sx, 0.0), float4(up * sy, 0.0), float4(forward * sz, 0.0), float4(point.xyz + up * (sy * draw.lift), 1.0));
+            splat = float4(point.xyz + up * (sy * draw.lift), 0.5 * sy);
         }
         if (lands < 0.5 && draw.billboard != 3) {
             model_matrix = float4x4(float4(0.0), float4(0.0), float4(0.0), float4(point.xyz, 1.0));
@@ -1232,7 +1263,7 @@ vertex ae_lit_plain_vertex_out ae_lit_plain_vertex_vertex(
     ae_out.MaskUV = mask_uv;
     ae_out.ParticleAlpha = particle_alpha;
     ae_out.FlipNext = flip_next;
-    ae_out.Splat = float4(float3(1.0, 0.0, 0.0), 0.0);
+    ae_out.Splat = splat;
     ae_out.HookData = handed;
     ae_out.ae_position.y = -ae_out.ae_position.y;
     return ae_out;

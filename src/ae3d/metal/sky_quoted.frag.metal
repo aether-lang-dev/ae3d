@@ -245,6 +245,10 @@ static float3 ae3d_shaders_skydome_sky_discs(float3 dir, int kind, float3 sky_su
     return add * (1.0 - clamp(overcast, 0.0, 1.0));
 }
 
+static float4 ae3d_shaders_skydome_of_most(float2 v, float cover) {
+    return float4(float3(v.x, v.y, 0.0), cover > 0.5 ? 1.0 : 0.0);
+}
+
 static float2 ae3d_shaders_skydome_velocity(float4 now, float4 prev, float2 nudge) {
     if (now.w <= 0.0 || prev.w <= 0.0) {
         return float2(0.0);
@@ -297,6 +301,6 @@ fragment ae_sky_frag_out ae_sky_fragment(
         clouds = cloud_buffer.sample(ae_smp_cloud_buffer, (ae_frag_coord.xy / screen_size));
     }
     ae_out.out_colour = float4(radiance * (1.0 - clouds.w) + clouds.rgb, 1.0);
-    ae_out.out_velocity = float4(ae3d_shaders_skydome_velocity(clip_now, clip_prev, float2(0.0)), 0.0, 0.0);
+    ae_out.out_velocity = ae3d_shaders_skydome_of_most(ae3d_shaders_skydome_velocity(clip_now, clip_prev, float2(0.0)), 1.0);
     return ae_out;
 }

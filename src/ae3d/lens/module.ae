@@ -27,6 +27,7 @@
 // inside, a visor, a canopy, a shop's window.
 //
 //   l = lens.on_glass(e, sheet)          // a model of thin glass (core.model_thin_glass)
+//   l = lens.on_glass_out(e, sheet, out) // one that does not tell which side the weather is on
 //   lens.set_rain(l, 10.0)
 //
 // They are held to the sheet and go by its own way through the air.
@@ -42,7 +43,7 @@ import ae3d.geometry
 import ae3d.shaders.pane
 
 exports (
-    Lens, MOST, lens_new, lens_free, visor, windscreen, on_glass, set_size, set_shape, set_grip, set_focus, set_rain, set_dust, set_insects, add_insect, set_dirt_colour,
+    Lens, MOST, lens_new, lens_free, visor, windscreen, on_glass, on_glass_out, set_size, set_shape, set_grip, set_focus, set_rain, set_dust, set_insects, add_insect, set_dirt_colour,
     set_air, set_air_from_camera, set_gusts, set_drying, add_drop, splash, add_water, add_dirt, wipe, clear, step, drops, drop_x, drop_y,
     drop_radius, drop_speed, drop_lean_x, drop_lean_y, water_at, dirt_at, clean, WIDE, TALL, least_seen, marks_shown, drops_shown, sheet_shown
 )
@@ -154,6 +155,9 @@ struct Lens {
     way_u: Vec3
     way_v: Vec3
     way_out: Vec3
+    // Metres between its two faces, 0 for a sheet of one; less than nothing
+    // where U, V and the way out are a left hand's.
+    faces: float
     unwiped: float                   // seconds since it was last wiped
     stroke: int                      // the number the last cleaning left (another)
 }
@@ -215,6 +219,7 @@ lens_new(e: *Engine, width: float) -> *Lens {
     l.behaviour = null
     l.sheet = null
     l.picture = 0
+    l.faces = 0.0
     if e != null {
         b = engine.behaviour_new("lens", l as ptr)
         b.late_update = on_late
@@ -245,24 +250,33 @@ windscreen(e: *Engine) -> *Lens {
 // over it and whose normals point to the weather: its size and its ways are the
 // mesh's. The rain that lands on it, the wind over it and what throws its
 // drops about are those of the model as it moves. Free it before the model.
-// Null for a model whose mesh has no such U and V.
+//
+// A pane made as it is, of two faces with the same U and V and a cut edge
+// round them (#2157), has its drops on the outer face alone and shows them once,
+// through the glass from the inner. The outer is the larger of the two, which
+// on a bent pane is the one outside the bend.
+//
+// Null where the mesh does not tell: it has no such U and V, or its normals
+// point every way, or its two faces are as large as one another, as a flat
+// pane's are. on_glass_out takes the last two.
 on_glass(e: *Engine, sheet: @keep *Model) -> *Lens {
+    return on_glass_out(e, sheet, core.vec3(0.0, 0.0, 0.0))
+}
+
+// The same with the weather's side given: `out` points to it in the model's own
+// space. It says which side, and need not be square to the glass.
+on_glass_out(e: *Engine, sheet: @keep *Model, out: Vec3) -> *Lens {
     if sheet == null || sheet.mesh == null { return null }
-    ways = calloc(9, 8)
-    laid = sheet_ways(sheet.mesh, ways)
-    w = (ways as float[])[0..9]
-    u = core.vec3(w[0], w[1], w[2])
-    v = core.vec3(w[3], w[4], w[5])
-    out = core.vec3(w[6], w[7], w[8])
-    free(ways)
-    if !laid { return null }
+    laid = sheet_laid(sheet.mesh, out)
+    if !laid.told { return null }
     size = sheet_scale(sheet)
-    l = lens_new(e, core.v3_len(u) * size)
-    set_size(l, core.v3_len(u) * size, core.v3_len(v) * size)
+    l = lens_new(e, core.v3_len(laid.u) * size)
+    set_size(l, core.v3_len(laid.u) * size, core.v3_len(laid.v) * size)
     l.sheet = sheet as ptr
-    l.way_u = core.v3_normalize(u)
-    l.way_v = core.v3_normalize(v)
-    l.way_out = core.v3_normalize(out)
+    l.way_u = core.v3_normalize(laid.u)
+    l.way_v = core.v3_normalize(laid.v)
+    l.way_out = core.v3_normalize(laid.out)
+    l.faces = laid.apart * size
     set_focus(l, 0.0)
     // Its marks lie under its drops in the one picture its material takes.
     free(l.shown)
@@ -275,14 +289,28 @@ on_glass(e: *Engine, sheet: @keep *Model) -> *Lens {
     return l
 }
 
-// How a mesh lays its U and V: how far it goes over the whole of each and its
-// normal, each the mean over its triangles by their share of the sheet.
-fn sheet_ways(mesh: ptr, into: ptr) -> bool {
-    w = (into as float[])[0..9]
+// The triangles of a mesh whose U, V and normal are one hand's: how far it goes
+// over the whole of each of U and V, its normal, its place and its U and V, each
+// the mean by the triangles' share of the sheet; that share and their area.
+struct Face {
+    u: Vec3
+    v: Vec3
+    out: Vec3
+    at: Vec3
+    at_u: float
+    at_v: float
+    share: float
+    area: float
+}
+
+// The two sides of a pane with the same U and V are two hands, since only their
+// normals differ: `hand` 1 is where U, V and the normal are a right one's.
+fn face_of(mesh: ptr, hand: float) -> Face {
+    nothing = core.vec3(0.0, 0.0, 0.0)
+    got = Face { u: nothing, v: nothing, out: nothing, at: nothing, at_u: 0.0, at_v: 0.0, share: 0.0, area: 0.0 }
     indexed = geometry.mesh_index_count(mesh) > 0
     corners = geometry.mesh_vertex_count(mesh)
     if indexed { corners = geometry.mesh_index_count(mesh) }
-    whole = 0.0
     for t in 0..corners / 3 {
         a = t * 3
         b = t * 3 + 1
@@ -292,32 +320,122 @@ fn sheet_ways(mesh: ptr, into: ptr) -> bool {
             b = geometry.mesh_index_at(mesh, b)
             c = geometry.mesh_index_at(mesh, c)
         }
-        p = core.vec3(geometry.mesh_pos_x(mesh, a), geometry.mesh_pos_y(mesh, a), geometry.mesh_pos_z(mesh, a))
-        ab = core.v3_sub(core.vec3(geometry.mesh_pos_x(mesh, b), geometry.mesh_pos_y(mesh, b), geometry.mesh_pos_z(mesh, b)), p)
-        ac = core.v3_sub(core.vec3(geometry.mesh_pos_x(mesh, c), geometry.mesh_pos_y(mesh, c), geometry.mesh_pos_z(mesh, c)), p)
-        u1 = geometry.mesh_u(mesh, b) - geometry.mesh_u(mesh, a)
-        v1 = geometry.mesh_v(mesh, b) - geometry.mesh_v(mesh, a)
-        u2 = geometry.mesh_u(mesh, c) - geometry.mesh_u(mesh, a)
-        v2 = geometry.mesh_v(mesh, c) - geometry.mesh_v(mesh, a)
+        u0 = geometry.mesh_u(mesh, a)
+        v0 = geometry.mesh_v(mesh, a)
+        u1 = geometry.mesh_u(mesh, b) - u0
+        v1 = geometry.mesh_v(mesh, b) - v0
+        u2 = geometry.mesh_u(mesh, c) - u0
+        v2 = geometry.mesh_v(mesh, c) - v0
         turned = u1 * v2 - u2 * v1
         share = core.abs_of(turned)
+        // A cut edge that has one place of the picture along it has no share.
         if share <= 0.0 { continue }
+        p = place(mesh, a)
+        ab = core.v3_sub(place(mesh, b), p)
+        ac = core.v3_sub(place(mesh, c), p)
+        n = core.v3_add(core.v3_add(normal(mesh, a), normal(mesh, b)), normal(mesh, c))
+        flat = core.v3_cross(ab, ac)
+        if core.v3_dot(flat, n) * turned * hand < 0.0 { continue }
+        if hand < 0.0 && core.v3_dot(flat, n) == 0.0 { continue }
         du = core.v3_mul(core.v3_sub(core.v3_mul(ab, v2), core.v3_mul(ac, v1)), share / turned)
         dv = core.v3_mul(core.v3_sub(core.v3_mul(ac, u1), core.v3_mul(ab, u2)), share / turned)
-        w[0] = w[0] + du.x
-        w[1] = w[1] + du.y
-        w[2] = w[2] + du.z
-        w[3] = w[3] + dv.x
-        w[4] = w[4] + dv.y
-        w[5] = w[5] + dv.z
-        w[6] = w[6] + geometry.mesh_norm_x(mesh, a) * share
-        w[7] = w[7] + geometry.mesh_norm_y(mesh, a) * share
-        w[8] = w[8] + geometry.mesh_norm_z(mesh, a) * share
-        whole = whole + share
+        got.u = core.v3_add(got.u, du)
+        got.v = core.v3_add(got.v, dv)
+        got.out = core.v3_add(got.out, core.v3_mul(n, share / 3.0))
+        got.at = core.v3_add(got.at, core.v3_mul(core.v3_add(p, core.v3_mul(core.v3_add(ab, ac), 1.0 / 3.0)), share))
+        got.at_u = got.at_u + (u0 + (u1 + u2) / 3.0) * share
+        got.at_v = got.at_v + (v0 + (v1 + v2) / 3.0) * share
+        got.share = got.share + share
+        got.area = got.area + core.v3_len(flat)
     }
-    if whole <= 0.0 { return false }
-    for k in 0..9 { w[k] = w[k] / whole }
-    return true
+    if got.share > 0.0 {
+        k = 1.0 / got.share
+        got.u = core.v3_mul(got.u, k)
+        got.v = core.v3_mul(got.v, k)
+        got.out = core.v3_mul(got.out, k)
+        got.at = core.v3_mul(got.at, k)
+        got.at_u = got.at_u * k
+        got.at_v = got.at_v * k
+    }
+    return got
+}
+
+fn place(mesh: ptr, k: int) -> Vec3 {
+    return core.vec3(geometry.mesh_pos_x(mesh, k), geometry.mesh_pos_y(mesh, k), geometry.mesh_pos_z(mesh, k))
+}
+
+fn normal(mesh: ptr, k: int) -> Vec3 {
+    return core.vec3(geometry.mesh_norm_x(mesh, k), geometry.mesh_norm_y(mesh, k), geometry.mesh_norm_z(mesh, k))
+}
+
+// How a mesh lays its U and V as a sheet of glass: how far it goes over the
+// whole of each, its way out, and the metres between its faces, 0 for one
+// face and less than nothing where the outer is a left hand's (core's
+// material_set_glass_faces).
+struct Laid {
+    told: bool
+    u: Vec3
+    v: Vec3
+    out: Vec3
+    apart: float
+}
+
+// Normals whose mean is shorter than this point every way.
+const NO_WAY = 0.05
+// Two faces nearer in size than this share of them are as large as one another.
+const AS_LARGE = 0.0001
+
+fn sheet_laid(mesh: ptr, out: Vec3) -> Laid {
+    nothing = core.vec3(0.0, 0.0, 0.0)
+    unknown = Laid { told: false, u: nothing, v: nothing, out: nothing, apart: 0.0 }
+    given = core.v3_len(out) > 0.0
+    outer = face_of(mesh, 1.0)
+    inner = face_of(mesh, 0.0 - 1.0)
+    hand = 1.0
+    if inner.share > outer.share {
+        was = outer
+        outer = inner
+        inner = was
+        hand = 0.0 - 1.0
+    }
+    if outer.share <= 0.0 { return unknown }
+    if inner.share < outer.share * 0.5 {
+        // One face, by its normals or by the way given.
+        if core.v3_len(outer.out) < NO_WAY {
+            // Laid twice over, it is two faces whose pictures are each other's
+            // mirror: a place on it is two places in the world.
+            if !given || outer.share > 2.5 { return unknown }
+            return Laid { told: true, u: outer.u, v: outer.v, out: out, apart: 0.0 }
+        }
+        way = outer.out
+        if given && core.v3_dot(way, out) < 0.0 { way = core.v3_mul(way, 0.0 - 1.0) }
+        return Laid { told: true, u: outer.u, v: outer.v, out: way, apart: 0.0 }
+    }
+    // Two. Which is the outer: the one that faces the way given, or the larger.
+    ahead = core.v3_dot(outer.out, out) - core.v3_dot(inner.out, out)
+    if !given {
+        mine = outer.area / outer.share
+        other = inner.area / inner.share
+        ahead = mine - other
+        if core.abs_of(ahead) < (mine + other) * AS_LARGE { return unknown }
+    }
+    if ahead == 0.0 { return unknown }
+    if ahead < 0.0 {
+        was = outer
+        outer = inner
+        inner = was
+        hand = 0.0 - hand
+    }
+    square = core.v3_dot(outer.out, outer.out)
+    if square < NO_WAY * NO_WAY { return unknown }
+    // How far apart, at the same U and V: over the whole of them the way from
+    // face to face is the glass's thickness along the normal.
+    across = core.v3_add(core.v3_mul(inner.u, outer.at_u - inner.at_u), core.v3_mul(inner.v, outer.at_v - inner.at_v))
+    apart = core.v3_dot(core.v3_sub(core.v3_sub(outer.at, inner.at), across), outer.out) / square
+    // The outer lies inside the other: their normals point into the glass.
+    if apart < 0.0 - 0.0001 { return unknown }
+    if apart < 0.00001 { apart = 0.00001 }
+    return Laid { told: true, u: outer.u, v: outer.v, out: outer.out, apart: apart * hand }
 }
 
 // How many times larger the model is drawn than its mesh, the mean of its ways.
@@ -337,8 +455,14 @@ fn way_in_world(m: *Model, way: Vec3) -> Vec3 {
 // The sheet's materials given its drops, `picture` 0 for none.
 fn sheet_wears(l: *Lens, picture: int) {
     m = l.sheet as *Model
+    // A model drawn as its own mirror has the other hand.
+    c = m.model_matrix
+    faces = l.faces
+    if core.v3_dot(core.v3_cross(core.vec3(c.m0, c.m1, c.m2), core.vec3(c.m4, c.m5, c.m6)), core.vec3(c.m8, c.m9, c.m10)) < 0.0 { faces = 0.0 - faces }
     for k in 0..core.model_material_count(m) {
-        core.material_set_glass_drops(core.model_material_at(m, k), picture, l.width, l.height)
+        mat = core.model_material_at(m, k)
+        core.material_set_glass_drops(mat, picture, l.width, l.height)
+        core.material_set_glass_faces(mat, faces)
     }
 }
 

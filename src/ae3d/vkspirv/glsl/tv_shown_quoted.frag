@@ -32,14 +32,25 @@ void main() {
         }
         float line = floor(r * 0.5);
         vec2 p = vec2(at.x, (line + 0.5) * size.w);
+        vec2 between = vec2(at.x, clamp(r * 0.5 + 0.5, 0.5, tube.x * 0.5 - 0.5) * size.w);
         float off = (r - row) / tube.y;
         float w = exp(0.0 - 0.5 * off * off) * 0.39894228 / tube.y;
         if (r - 2.0 * line < 0.5) {
             vec3 c = texture(even, p).rgb;
-            sum = sum + c * c * (w * tube.z);
+            vec3 own = c * c;
+            if (tube.z < 1.0) {
+                vec3 o = texture(odd, between).rgb;
+                own = own * tube.z + o * o * (1.0 - tube.z);
+            }
+            sum = sum + own * w;
         } else {
             vec3 c = texture(odd, p).rgb;
-            sum = sum + c * c * (w * tube.w);
+            vec3 own = c * c;
+            if (tube.w < 1.0) {
+                vec3 o = texture(even, between).rgb;
+                own = own * tube.w + o * o * (1.0 - tube.w);
+            }
+            sum = sum + own * w;
         }
     }
     FragColor = vec4(vec3(sqrt(min(sum.x, 1.0)), sqrt(min(sum.y, 1.0)), sqrt(min(sum.z, 1.0))), 1.0);

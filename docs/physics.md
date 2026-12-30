@@ -53,6 +53,13 @@ to the object's local place under its parent
 (`object_set_world_position`); a group can be moved and its bodies still
 fall where it is.
 
+A world takes memory for contacts as they come, so the first step of a big
+crash pays for it as well. `physics.set_contact_room(n)` before `attach` takes
+it when the world is made, for that world and those of the scenes loaded
+after it. `physics.most_contacts(p)` says how many a world has held at once:
+play the busiest moment, read it, ask for it. `AE3D_PROFILE=1` prints it as
+the world goes. The steps are the same to the bit either way (#2178).
+
 | | |
 |---|---|
 | `rigidbody(o, DYNAMIC \| KINEMATIC \| STATIC)` | the component; a collider on an object without one makes a static body |
@@ -619,7 +626,10 @@ not bodies at all but a model each, stepped with the world.
   touches its peak for one step leaves nothing, and a mark comes in and goes
   out with no edge across the road; `smoke(c, seed)` puffs from each tyre from 1.2 of its peak, full at
   2, weighted by the power its patch turns to heat (full at 50 kW), so a
-  slow slide does not billow. A lock-up is a blue-grey haze seen through:
+  slow slide does not billow. Both ask the ground: `vehicle.set_surface_smoke(v,
+  material, share)` and `vehicle.set_surface_marks(v, material, share)` give
+  a ground's share of a road's, 1 unless told. A gravel bed gives way under a
+  tyre before it burns, so give it 0 (#2175). A lock-up is a blue-grey haze seen through:
   born about the tread's width, grown to about the wheel's size, gone in 0.35
   to 0.7 s. A tyre sliding on builds it over 1.5 s (`SMOKE_BUILD`) to a spin's
   thick cloud, up to 4 m and 2.6 s, less the faster the car goes
@@ -642,7 +652,9 @@ not bodies at all but a model each, stepped with the world.
   a soaked road is `1 - (1 - a)^w` from one of wetness `w` (Beer and Lambert),
   a thin even mist ([before and after](images/spray-damp-road.webp)). `thins` in the look says how much of the missing water
   thins the puffs, 1 all of it; what it leaves makes them fewer, down to 0,
-  which costs less to draw on a damp road and shows them apart. The drops are mostly 0.1 mm and
+  which costs less to draw on a damp road and shows them apart. `carries`, 0.05, is
+  the least share of that water a puff has: at wetness 0.01 there are a fifth as
+  many puffs with 0.05 each. The drops are mostly 0.1 mm and
   under (TRL's spray studies; Weir, Strange and Heffley, FHWA 1978), the
   air's within 0.03 s (Stokes), so the spray is a mist that rises a metre
   or so, hangs in the wake and settles at 0.3 m/s: the car behind drives
@@ -1525,11 +1537,12 @@ kerbs as mesh colliders, its crates, bins and benches as dynamic bodies
 with the convex hull of their own mesh (built to the vertex budget a hull
 holds: a bevelled crate is 56 corners and more edges than the limit, so
 its hull is the tightest 32-vertex one); a car is built from hulls and
-driven on wheel joints; thirteen bystanders -- the pipeline's zombie
-figure, skin and clothes weighted to a rig of its own for each, worn by
-a ragdoll -- stand on the pavements and in the road or walk the
-pavements on the export's gait cycle, sprung or driven until the car's
-hit events name them, and fall as their ragdolls fall. The street is
+driven on wheel joints; thirteen bystanders, people on the animation
+pipeline (`ae3d.character`, the models of `resources/people`) with their
+bodies in the world, stand on the pavements and in the road or walk the
+pavements and turn back at the end of their stretch. They step round each
+other, step out a nudge from the car (`character.set_met`), go down awake
+from a hit, and get up after three seconds to walk on. The street is
 five blocks into a fog whole by 230 m; `AE3D_CAMX/Y/Z` and
 `AE3D_AIMX/Y/Z` place the camera by number. The chase camera hangs on a
 boom from over the car (`physics.camera_boom`) against the world's

@@ -52,14 +52,25 @@ fragment ae_tv_shown_frag_out ae_tv_shown_fragment(
         }
         float line = floor(r * 0.5);
         float2 p = float2(at.x, (line + 0.5) * size.w);
+        float2 between = float2(at.x, clamp(r * 0.5 + 0.5, 0.5, tube.x * 0.5 - 0.5) * size.w);
         float off = (r - row) / tube.y;
         float w = exp(0.0 - 0.5 * off * off) * 0.39894228 / tube.y;
         if (r - 2.0 * line < 0.5) {
             float3 c = even.sample(ae_smp_even, p).rgb;
-            sum = sum + c * c * (w * tube.z);
+            float3 own = c * c;
+            if (tube.z < 1.0) {
+                float3 o = odd.sample(ae_smp_odd, between).rgb;
+                own = own * tube.z + o * o * (1.0 - tube.z);
+            }
+            sum = sum + own * w;
         } else {
             float3 c = odd.sample(ae_smp_odd, p).rgb;
-            sum = sum + c * c * (w * tube.w);
+            float3 own = c * c;
+            if (tube.w < 1.0) {
+                float3 o = even.sample(ae_smp_even, between).rgb;
+                own = own * tube.w + o * o * (1.0 - tube.w);
+            }
+            sum = sum + own * w;
         }
     }
     ae_out.FragColor = float4(float3(sqrt(min(sum.x, 1.0)), sqrt(min(sum.y, 1.0)), sqrt(min(sum.z, 1.0))), 1.0);
