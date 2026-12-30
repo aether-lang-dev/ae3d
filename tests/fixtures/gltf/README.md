@@ -17,4 +17,8 @@ None of these is a face. The face fixture, a CC0 VRoid figure with eye joints an
 
 `texture_transform.gltf`: six quads whose materials scale, turn and move their pictures (`KHR_texture_transform`), name another UV set in it, or do none of these, and two extensions no reader has. It names no image. Written for ae3d's tests; the repository's licence.
 
+## The arm in another unit, and in another up (#2129, #2194)
+
+`arm_centimetres.*` and `arm_z_up.*` are `arm.*` as exporters write it: the joints in centimetres under a node of scale 0.01, and in an armature whose own up is along z under a node that tilts it. Loaded, both stand joint for joint where `arm` does (`tests/test_gltf.ae`). `tools/make_gltf_fixture.ae` writes all three; the repository's licence.
+
 The other files here (`Fox.glb`, `arm.*`, `embedded.glb`, `humanoid.glb`, `ik_man.glb`, `sparse_*.gltf`) predate this README.
