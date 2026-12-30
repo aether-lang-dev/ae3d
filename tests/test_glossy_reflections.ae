@@ -1,0 +1,489 @@
+// The reflections of rough surfaces, one ray of the lobe a pixel, gathered and
+// spread (#1643, ae3d.shaders.glossy). A glowing green wall two metres wide
+// stands on a brushed metal floor in the dark, so what the floor shows is its
+// reflection and nothing else, and the picture's numbers are light again
+// through its transfer curve alone.
+//
+//   - the wall's edge is sharp in the floor at its foot and wide at its top,
+//     where a ray down the lobe's middle draws both alike;
+//   - a filtered frame is the mean of many frames of bare rays, whose own
+//     grain is many times what is left in it;
+//   - so it is from a camera that goes by, in the frame it gets there;
+//   - a post as thin as a hand in a wet, uneven road under a grey sky, with the
+//     temporal pass nudging the picture as a game has it, stands still there: a
+//     pixel changes by less than a level of 255 from a frame to the next;
+//   - and off again, the floor is what it was.
+//
+// It says what the two passes cost. Skips where there is no Vulkan or no ray
+// query, as test_ray_reflections does.
+
+import std.mem
+import std.math
+import ae3d.core
+import ae3d.vulkan
+import ae3d.vkframe
+import ae3d.loader
+import ae3d.png
+
+extern exit(code: int)
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+const WIDTH = 640
+const HEIGHT = 360
+// How many frames of bare rays the truth is the mean of, how many a history
+// is given to fill, and how many steps the camera takes to its place.
+const MEAN_OF = 256
+const FILL = 48
+const STEPS = 40
+const STEP = 0.05
+const ROUGH = 0.3
+
+var failures = 0
+
+check(name: string, ok: bool) {
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        println("  FAIL ${name}")
+        failures = failures + 1
+    }
+}
+
+// The light of each of the picture's 256 levels.
+light_of(level: int) -> float {
+    v = level / 255.0
+    if v <= 0.04045 { return v / 12.92 }
+    return math.pow((v + 0.055) / 1.055, 2.4)
+}
+
+// The light of every pixel's green.
+read(pixels: ptr, into: float[]) {
+    levels = calloc(256, 8) as float[]
+    i = 0
+    while i < 256 {
+        levels[i] = light_of(i)
+        i = i + 1
+    }
+    i = 0
+    while i < WIDTH * HEIGHT {
+        into[i] = levels[mem.get_byte(pixels, i * 4 + 1)]
+        i = i + 1
+    }
+    free(levels as ptr)
+}
+
+keep(pixels: ptr, name: string) {
+    if core.env_int("AE3D_KEEP", 0) == 1 { _k = png.write("build/scratch/glossy_${name}.png", pixels, WIDTH, HEIGHT) }
+}
+
+keep_light(of: float[], name: string) {
+    if core.env_int("AE3D_KEEP", 0) != 1 { return }
+    pixels = calloc(WIDTH * HEIGHT, 4)
+    i = 0
+    while i < WIDTH * HEIGHT {
+        v = of[i] * 12.92
+        if of[i] > 0.0031308 { v = 1.055 * math.pow(of[i], 1.0 / 2.4) - 0.055 }
+        mem.set_byte(pixels, i * 4 + 1, (v * 255.0 + 0.5) as int)
+        mem.set_byte(pixels, i * 4 + 3, 255)
+        i = i + 1
+    }
+    keep(pixels, name)
+    free(pixels)
+}
+
+// How wide the wall's edge at x = 1 is in the floor, in metres, where the
+// floor shows `high` metres up: from a tenth of what is inside it to nine
+// tenths.
+edge(of: float[], cam: *Camera, high: float) -> float {
+    inside = lit_at(of, cam, 0.0, high)
+    if inside < 0.01 { return 0.0 }
+    first = -1.0
+    last = -1.0
+    x = 0.0
+    while x < 3.0 {
+        v = lit_at(of, cam, x, high) / inside
+        if first < 0.0 && v < 0.9 { first = x }
+        if last < 0.0 && v < 0.1 { last = x }
+        x = x + 0.01
+    }
+    if first < 0.0 || last < 0.0 { return 3.0 }
+    return last - first
+}
+
+lit_at(of: float[], cam: *Camera, x: float, high: float) -> float {
+    p = core.camera_world_to_screen(cam, core.vec3(x, 0.0 - high, 0.0), WIDTH, HEIGHT)
+    px = p.x as int
+    py = p.y as int
+    if px < 0 || py < 0 || px >= WIDTH || py >= HEIGHT { return 0.0 }
+    return of[py * WIDTH + px]
+}
+
+// The mean difference a pixel of the floor before the wall, in parts of the
+// mean light there.
+apart(a: float[], b: float[], from_row: int) -> float {
+    sum = 0.0
+    all = 0.0
+    i = from_row * WIDTH
+    while i < WIDTH * HEIGHT {
+        d = a[i] - b[i]
+        if d < 0.0 { d = 0.0 - d }
+        sum = sum + d
+        all = all + b[i]
+        i = i + 1
+    }
+    return sum / all
+}
+
+// The mean of MEAN_OF frames of bare rays from where the camera is.
+truth(backend: *Backend, cam: *Camera, light: *Light, into: float[], one: float[]) {
+    vkframe.set_glossy_filter(false)
+    i = 0
+    while i < WIDTH * HEIGHT {
+        into[i] = 0.0
+        i = i + 1
+    }
+    k = 0
+    while k < MEAN_OF {
+        core.backend_render(backend, cam, light)
+        read(core.backend_frame_pixels(backend), one)
+        i = 0
+        while i < WIDTH * HEIGHT {
+            into[i] = into[i] + one[i] / (MEAN_OF as float)
+            i = i + 1
+        }
+        k = k + 1
+    }
+    vkframe.set_glossy_filter(true)
+}
+
+look(cam: *Camera, x: float) {
+    core.camera_set_position(cam, core.vec3(x, 1.6, 6.0))
+    core.camera_look_at(cam, core.vec3(x * 0.5, 0.0, 0.0))
+}
+
+// A road of asphalt with stones in it, 23 m of it, and a dark post 8 cm wide
+// and 3 m tall where the wall stood, before a grey sky.
+const BUMPS = 512
+var g_seed: long = 88172645463325252
+wet_road(backend: *Backend) -> (*Model, *Model) {
+    // Each 4.5 cm leans its own way, by up to 0.06 along either axis.
+    pixels = calloc(BUMPS * BUMPS, 4)
+    i = 0
+    while i < BUMPS * BUMPS {
+        g_seed = g_seed * 6364136223846793005 + 1442695040888963407
+        mem.set_byte(pixels, i * 4, 120 + (((g_seed >> 33) & 15) as int))
+        mem.set_byte(pixels, i * 4 + 1, 120 + (((g_seed >> 41) & 15) as int))
+        mem.set_byte(pixels, i * 4 + 2, 255)
+        mem.set_byte(pixels, i * 4 + 3, 255)
+        i = i + 1
+    }
+    _w = png.write("build/glossy_bumps.png", pixels, BUMPS, BUMPS)
+    free(pixels)
+    road = loader.plane(24, 1.0)
+    core.model_set_position(road, 0.0 - 12.0, 0.0, 0.0 - 12.0)
+    core.model_plastic(road, 0.05, 0.05, 0.05, 0.376)
+    core.material_set_normal_path(road.material, "build/glossy_bumps.png")
+    core.model_update_matrix(road)
+    core.backend_add_model(backend, road)
+    post = loader.cube(1.0)
+    core.model_set_scale(post, 0.08, 3.0, 0.08)
+    core.model_set_position(post, 0.0, 1.5, 0.0)
+    core.model_matte(post, 0.0, 0.0, 0.0)
+    core.model_set_specular(post, 0.0, 0.0, 0.0)
+    core.model_update_matrix(post)
+    core.backend_add_model(backend, post)
+    core.backend_set_clear_color(backend, 0.5, 0.5, 0.5)
+    return road, post
+}
+
+// The pixels the post is seen in the road at, from its foot to 2 m up it, and
+// a quarter of a metre to each side: the first and last column, and row.
+struct Box {
+    x0: int
+    x1: int
+    y0: int
+    y1: int
+}
+in_road(cam: *Camera) -> Box {
+    left = core.camera_world_to_screen(cam, core.vec3(0.0 - 0.25, 0.0 - 0.05, 0.0), WIDTH, HEIGHT)
+    right = core.camera_world_to_screen(cam, core.vec3(0.25, 0.0 - 2.0, 0.0), WIDTH, HEIGHT)
+    return Box { x0: left.x as int, x1: right.x as int, y0: left.y as int, y1: right.y as int }
+}
+
+// How much each pixel of it changes from a frame to the next over ten, in
+// levels of 255, once a history is full: on the whole, and the most any does.
+ten_frames(backend: *Backend, cam: *Camera, light: *Light, was: ptr) -> (float, int) {
+    b = in_road(cam)
+    sum = 0
+    n = 0
+    most = 0
+    k = 0
+    while k < FILL + 10 {
+        core.backend_render(backend, cam, light)
+        k = k + 1
+        if k < FILL { continue }
+        pixels = core.backend_frame_pixels(backend)
+        y = b.y0
+        while y <= b.y1 {
+            x = b.x0
+            while x <= b.x1 {
+                at = (y * WIDTH + x) * 4 + 1
+                v = mem.get_byte(pixels, at)
+                if k > FILL {
+                    d = v - mem.get_byte(was, at)
+                    if d < 0 { d = 0 - d }
+                    if d > most { most = d }
+                    sum = sum + d
+                    n = n + 1
+                }
+                mem.set_byte(was, at, v)
+                x = x + 1
+            }
+            y = y + 1
+        }
+    }
+    return sum / (n as float), most
+}
+
+// The same over ten frames of driving up to it, a tenth of a metre each: how
+// much what the post does to a pixel changes from a frame to the next, in
+// levels of 255. What it does is the frame less the same one without it, so
+// the road's own grain going by is not in it. Eight times eight frames a
+// drive, so both are nudged alike.
+const DRIVE = 64
+driving(backend: *Backend, cam: *Camera, light: *Light, post: *Model) -> float {
+    look(cam, 0.0)
+    b = in_road(cam)
+    wide = b.x1 - b.x0 + 1
+    size = wide * (b.y1 - b.y0 + 1)
+    bare_road = calloc(size * 10, 4) as int[]
+    pass = 0
+    sum = 0
+    while pass < 2 {
+        post.visible = pass == 1
+        k = 0
+        while k < DRIVE {
+            core.camera_set_position(cam, core.vec3(0.0, 1.6, 6.0 + 0.1 * (DRIVE - 1 - k)))
+            core.backend_render(backend, cam, light)
+            f = k - DRIVE + 10
+            k = k + 1
+            if f < 0 { continue }
+            pixels = core.backend_frame_pixels(backend)
+            i = 0
+            while i < size {
+                v = mem.get_byte(pixels, ((b.y0 + i / wide) * WIDTH + b.x0 + i % wide) * 4 + 1)
+                if pass == 0 {
+                    bare_road[f * size + i] = v
+                } else {
+                    // What the post does, kept in the road's place.
+                    bare_road[f * size + i] = v - bare_road[f * size + i]
+                    if f > 0 {
+                        d = bare_road[f * size + i] - bare_road[(f - 1) * size + i]
+                        if d < 0 { d = 0 - d }
+                        sum = sum + d
+                    }
+                }
+                i = i + 1
+            }
+        }
+        pass = pass + 1
+    }
+    free(bare_road as ptr)
+    look(cam, 0.0)
+    return sum / (size * 9.0)
+}
+
+// How many levels darker the road is where the post is seen in it than at the
+// two sides, over the metre above its foot.
+darker(pixels: ptr, cam: *Camera) -> float {
+    b = in_road(cam)
+    middle = (b.x0 + b.x1) / 2
+    sum = 0
+    n = 0
+    y = b.y0
+    while y <= (b.y0 + b.y1) / 2 {
+        row = y * WIDTH
+        sum = sum + mem.get_byte(pixels, (row + b.x0) * 4 + 1) + mem.get_byte(pixels, (row + b.x1) * 4 + 1)
+        sum = sum - 2 * mem.get_byte(pixels, (row + middle) * 4 + 1)
+        n = n + 2
+        y = y + 1
+    }
+    return sum / (n as float)
+}
+
+main() {
+    if !vulkan.available() {
+        println("glossy_reflections: SKIP no Vulkan driver (${vulkan.last_error()})")
+        return
+    }
+    vulkan.set_samples(1)
+    renderer = vulkan.renderer_new()
+    backend = vulkan.backend(renderer)
+    if !core.backend_init(&backend, null, WIDTH, HEIGHT) {
+        println("glossy_reflections: SKIP Vulkan would not start (${vulkan.last_error()})")
+        vulkan.renderer_free(renderer)
+        return
+    }
+    if !vulkan.renderer_ray_query(renderer) {
+        check("where no rays are traced it is refused, and says why", !vulkan.renderer_set_glossy(renderer, true) &&
+              core.text(vulkan.renderer_glossy_refused(renderer)) != "")
+        println("glossy_reflections: SKIP the device does not trace rays (no VK_KHR_ray_query)")
+        core.backend_cleanup(&backend)
+        vulkan.renderer_free(renderer)
+        if failures > 0 { exit(1) }
+        return
+    }
+    floor = loader.plane(24, 1.0)
+    core.model_set_position(floor, 0.0 - 12.0, 0.0, 0.0 - 12.0)
+    core.model_metallic(floor, 1.0, 1.0, 1.0, ROUGH)
+    core.model_update_matrix(floor)
+    core.backend_add_model(&backend, floor)
+    wall = loader.cube(1.0)
+    core.model_set_scale(wall, 2.0, 3.0, 0.1)
+    core.model_set_position(wall, 0.0, 1.5, 0.0 - 0.05)
+    core.model_matte(wall, 0.0, 0.0, 0.0)
+    core.model_set_specular(wall, 0.0, 0.0, 0.0)
+    core.model_set_emissive(wall, 0.0, 0.6, 0.0, 1.0)
+    core.model_update_matrix(wall)
+    core.backend_add_model(&backend, wall)
+    core.backend_set_clear_color(&backend, 0.0, 0.0, 0.0)
+    vulkan.renderer_set_gi(renderer, core.GI_SKY)
+    core.backend_set_shadows(&backend, false)
+    // Neutral's curve is a straight line for a colour with nothing of red and
+    // blue under 0.76.
+    vulkan.renderer_set_tone_mapper(renderer, 1)
+    vulkan.renderer_set_ray_reflections(renderer, 12.0, 0.6)
+    light = core.light_sun(core.vec3(0.0, 1.0, 0.0))
+    light.intensity = 0.0
+    cam = core.camera_new(WIDTH, HEIGHT)
+    core.camera_set_fov(cam, 50.0)
+    look(cam, 0.0)
+
+    mean = calloc(WIDTH * HEIGHT, 8) as float[]
+    one = calloc(WIDTH * HEIGHT, 8) as float[]
+    before = calloc(WIDTH * HEIGHT, 8) as float[]
+    k = 0
+    while k < 4 {
+        core.backend_render(&backend, cam, light)
+        k = k + 1
+    }
+    read(core.backend_frame_pixels(&backend), before)
+    keep(core.backend_frame_pixels(&backend), "off")
+    top_was = edge(before, cam, 1.5)
+    println("  one ray down the middle: the edge is ${edge(before, cam, 0.1)} m wide at the foot, ${top_was} m at 1.5 m up")
+
+    check("it is taken", vulkan.renderer_set_glossy(renderer, true) && vulkan.renderer_glossy(renderer))
+    k = 0
+    while k < 100000 && vulkan.renderer_glossy(renderer) && !vulkan.renderer_glossy_drawn(renderer) {
+        core.backend_render(&backend, cam, light)
+        k = k + 1
+    }
+    check("and the frames are drawn with it after a while (${k}) (${core.text(vulkan.renderer_glossy_refused(renderer))})", vulkan.renderer_glossy_drawn(renderer))
+    truth(&backend, cam, light, mean, one)
+    keep(core.backend_frame_pixels(&backend), "ray")
+    keep_light(mean, "still_mean")
+    foot_row =(core.camera_world_to_screen(cam, core.vec3(0.0, 0.0, 0.0), WIDTH, HEIGHT).y as int) + 2
+    bare = apart(one, mean, foot_row)
+    k = 0
+    while k < FILL {
+        core.backend_render(&backend, cam, light)
+        k = k + 1
+    }
+    read(core.backend_frame_pixels(&backend), one)
+    keep(core.backend_frame_pixels(&backend), "still")
+    still = apart(one, mean, foot_row)
+    foot = edge(one, cam, 0.1)
+    top = edge(one, cam, 1.5)
+    foot_mean = edge(mean, cam, 0.1)
+    top_mean = edge(mean, cam, 1.5)
+    println("  filtered: ${foot} m at the foot, ${top} m at 1.5 m up; the rays' mean: ${foot_mean} and ${top_mean}")
+    println("  off the rays' mean by ${still} of the light a pixel, one frame of rays by ${bare}")
+    println("  ms of the device: history ${vulkan.renderer_stage_ms(renderer, 23)}, filter ${vulkan.renderer_stage_ms(renderer, 24)}")
+    check("the wall's edge widens with its height in a brushed floor", top > foot * 3.0 && top > top_was * 3.0)
+    check("as wide as the lobe makes it", top > top_mean * 0.75 && top < top_mean * 1.25)
+    // What its 32 frames alone would leave is a part in the root of 32.
+    check("a still frame has less of the rays' grain than its history would leave it", still * 5.66 < bare)
+
+    // Past the wall, to a place the truth is then taken from.
+    k = 0
+    while k <= STEPS {
+        look(cam, STEP * k)
+        core.backend_render(&backend, cam, light)
+        k = k + 1
+    }
+    read(core.backend_frame_pixels(&backend), before)
+    keep(core.backend_frame_pixels(&backend), "passing")
+    truth(&backend, cam, light, mean, one)
+    bare = apart(one, mean, foot_row)
+    keep_light(mean, "passing_mean")
+    passing = apart(before, mean, foot_row)
+    println("  going by: off the rays' mean by ${passing}, one frame of rays by ${bare}")
+    // Eight frames would leave it a part in the root of 8.
+    check("a frame from a moving camera has less of it than eight frames would leave", passing * 2.83 < bare)
+
+    // A post in a wet road.
+    floor.visible = false
+    wall.visible = false
+    road, post = wet_road(&backend)
+    vulkan.renderer_set_wetness(renderer, 0.96)
+    vulkan.renderer_set_taa(renderer, true)
+    look(cam, 0.0)
+    was = calloc(WIDTH * HEIGHT, 4)
+    vkframe.set_glossy_filter(false)
+    ray_mean, _m = ten_frames(&backend, cam, light, was)
+    ray_dark = darker(core.backend_frame_pixels(&backend), cam)
+    keep(core.backend_frame_pixels(&backend), "post_ray")
+    vkframe.set_glossy_filter(true)
+    post_mean, post_most = ten_frames(&backend, cam, light, was)
+    post_dark = darker(core.backend_frame_pixels(&backend), cam)
+    keep(core.backend_frame_pixels(&backend), "post")
+    println("  a post in a wet road: ${post_dark} levels darker than the road beside it, ${ray_dark} by one frame of rays")
+    println("  a pixel of it changes by ${post_mean} levels from a frame to the next, ${post_most} at most; one frame of rays by ${ray_mean}")
+    check("a thin post stands still in a wet road, to a level of 255 a frame", post_mean < 1.0)
+    check("and is there to be seen", post_dark > 2.0)
+    driven = driving(&backend, cam, light, post)
+    keep(core.backend_frame_pixels(&backend), "post_driven")
+
+    check("it goes off", !vulkan.renderer_set_glossy(renderer, false) && !vulkan.renderer_glossy_drawn(renderer))
+    sharp_mean, sharp_most = ten_frames(&backend, cam, light, was)
+    keep(core.backend_frame_pixels(&backend), "post_sharp")
+    println("  with one ray down the middle by ${sharp_mean}, ${sharp_most} at most")
+    sharp_driven = driving(&backend, cam, light, post)
+    keep(core.backend_frame_pixels(&backend), "post_driven_sharp")
+    println("  driving up to it, by ${driven} filtered and ${sharp_driven} with one ray down the middle")
+    check("driving up to it, it flickers less than half as much as with one ray", driven * 2.0 < sharp_driven)
+    free(was)
+    vulkan.renderer_set_taa(renderer, false)
+    vulkan.renderer_set_wetness(renderer, 0.0)
+    floor.visible = true
+    wall.visible = true
+    road.visible = false
+    post.visible = false
+    core.backend_set_clear_color(&backend, 0.0, 0.0, 0.0)
+    k = 0
+    while k < 4 {
+        core.backend_render(&backend, cam, light)
+        k = k + 1
+    }
+    read(core.backend_frame_pixels(&backend), one)
+    check("and the edge is as it was", edge(one, cam, 1.5) < top_was * 1.05 + 0.02 && edge(one, cam, 1.5) > top_was * 0.95 - 0.02)
+
+    free(mean as ptr)
+    free(one as ptr)
+    free(before as ptr)
+    core.backend_cleanup(&backend)
+    vulkan.renderer_free(renderer)
+    core.model_free(floor)
+    core.model_free(wall)
+    core.model_free(road)
+    core.model_free(post)
+    core.light_free(light)
+    core.camera_free(cam)
+    if failures == 0 {
+        println("glossy_reflections: all checks passed")
+    } else {
+        println("glossy_reflections: ${failures} failure(s)")
+        exit(1)
+    }
+}
