@@ -191,7 +191,7 @@ handover.set_despawn(pool, 8.0)      // a killed one lies this long
 - **The pool gives them back.** One lying still gets up after `set_get_up` seconds by the way that suits how it lies. On its feet it walks on, and after `set_settle` seconds in the bank's own walk it is the crowd's again, at the phase whose pose is nearest.
 - **With everyone in use**, the farthest one on their feet goes back first. When all are down, the strike is refused and the member stays in the crowd.
 
-`tests/test_handover.ae` holds it (2026-12-29, 400 members, Windows): a frame after a member is handed over its worst joint is 1.6 mm from where the crowd draws it, and the person given back is 0.8 mm from the pose the crowd takes up, because it is eased onto that pose over its last 0.3 s first. A frame of the crowd costs 13 us without a pool, 20 us with twelve people kept ready and 2.2 ms with twelve of them handed over at once.
+`tests/test_handover.ae` holds it (2026-12-29, 400 members, Windows): a frame after a member is handed over its worst joint is 1.6 mm from where the crowd draws it, and the person given back is 0.8 mm from the pose the crowd takes up, because it is eased onto that pose over its last 0.3 s first. A frame of the crowd costs 13 us without a pool, 20 us with twelve people kept ready and 2.2 ms with twelve of them handed over at once. That is what twelve people walking cost whoever moves them: handed over, one costs 0.98 times the same person walked by the game.
 
 ### The crowd's own feet and heading
 
