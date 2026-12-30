@@ -26,7 +26,8 @@
 // against the volume's exact shape by aephysics's GJK, layer mask and all.
 // Asked of engine models (overlap.models, overlap.model), each model -- or
 // each instance of an instanced model -- is its bounding sphere, tested
-// exactly. A cone of the physics world is the sector's inscribed polytope:
+// exactly; the sphere round all its instances is asked first, and those round
+// its clusters. A cone of the physics world is the sector's inscribed polytope:
 // within 2.5% of the radius at its cap, never past the sector (cone_points).
 //
 // The answer goes into an Overlaps made once with room for `capacity` hits:
@@ -51,7 +52,7 @@ exports (
     SPHERE, BOX, CAPSULE, CONE, MOST_EXCLUDED, CONE_POINTS, SCRATCH_POINTS,
     overlaps, overlaps_new, overlaps_free, overlap_mask, overlap_exclude, overlap_include, overlap_statics, overlap_moving, overlap_clear_excluded,
     sphere, box, capsule, cone,
-    hit_count, hit_missed, hit_distance, hit_point, hit_object, hit_model, hit_instance, hit_ragdoll, hit_bone, hit_static,
+    hit_count, hit_missed, copies_asked, hit_distance, hit_point, hit_object, hit_model, hit_instance, hit_ragdoll, hit_bone, hit_static,
     mask_of, excluded, wants_static, wants_moving, begin, offer, hit_new,
     point_distance, reference_distance, reference_point, touches_sphere, volume_bounds_lower, volume_bounds_upper,
     cone_points, scratch_points,
@@ -112,6 +113,7 @@ struct Overlaps {
     capacity: int
     count: int
     missed: int                    // hits past the capacity, left out
+    asked: int                     // the copies of instanced models the query was put to, one by one
     hits: ptr                      // OverlapHit[capacity], nearest first
     mask: long                     // the physics layers seen (all by default)
     excluded: ptr[]                // ptr[MOST_EXCLUDED]
@@ -447,6 +449,7 @@ hit_at(h: *Overlaps, k: int) -> *OverlapHit { return (h.hits + k * sizeof(Overla
 begin(h: *Overlaps) {
     h.count = 0
     h.missed = 0
+    h.asked = 0
 }
 
 before(a: OverlapHit, b: OverlapHit) -> bool {
@@ -474,6 +477,11 @@ offer(h: *Overlaps, hit: @keep OverlapHit) {
 
 hit_count(h: *Overlaps) -> int { if h == null { return 0 } return h.count }
 hit_missed(h: *Overlaps) -> int { if h == null { return 0 } return h.missed }
+
+// How many copies of instanced models the last query was put to one by one:
+// those of a model whose sphere it touches, and of its clusters, once the
+// renderer has cut it into some, those it touches.
+copies_asked(h: *Overlaps) -> int { if h == null { return 0 } return h.asked }
 valid(h: *Overlaps, k: int) -> bool { return h != null && k >= 0 && k < h.count }
 hit_distance(h: *Overlaps, k: int) -> float { if !valid(h, k) { return 0.0 - 1.0 } return hit_at(h, k).distance }
 hit_point(h: *Overlaps, k: int) -> Vec3 { if !valid(h, k) { return core.vec3(0.0, 0.0, 0.0) } return hit_at(h, k).point }
@@ -512,20 +520,83 @@ gather(h: *Overlaps, m: *Model, v: Volume, order: int) {
     if m == null || excluded(h, m as ptr) { return }
     if m.is_instanced && m.instances != null && geometry.inst_count(m.instances) > 0 {
         shape = core.model_copy_shape(m)
-        travels = core.model_drifts(m)
         count = core.model_instances_shown(m)
+        // The model as a whole first: a query away from it is one sphere's
+        // work, however many copies it has.
+        all = core.model_copies_sphere(m, &shape)
+        if all.w >= 0.0 && !reaches(v, all.x, all.y, all.z, all.w) { return }
+        if core.model_drifts(m) {
+            gather_travelling(h, m, v, order, &shape, count)
+            return
+        }
+        clusters = core.model_copies_clusters(m, &shape)
+        if clusters != null {
+            gather_clusters(h, m, v, order, &shape, count, clusters)
+            return
+        }
         i = 0
         while i < count {
-            at = geometry.inst_copy_sphere(m.instances, i, &shape)
-            middle = core.vec3(at.x, at.y, at.z)
-            // One that travels by itself, where it is now.
-            if travels { middle = core.model_drift_point(m, i) }
-            offer_sphere(h, v, middle, at.radius, m, i, order)
+            offer_copy(h, m, v, order, &shape, i)
             i = i + 1
         }
         return
     }
     offer_sphere(h, v, m.bounding_center, m.bounding_radius, m, 0 - 1, order)
+}
+
+// Of a stream cut into clusters, the copies of those the volume touches. Hits
+// go by their distance and then by their number, so the order they are found
+// in says nothing.
+gather_clusters(h: *Overlaps, m: *Model, v: Volume, order: int, shape: *CopyShape, count: int, c: *InstClusters) {
+    spheres = (c.spheres as f32[])[0..c.clusters * 4]
+    first = (c.first as int[])[0..c.clusters + 1]
+    places = (c.order as int[])[0..c.count]
+    k = 0
+    while k < c.clusters {
+        if reaches(v, spheres[k * 4] as float, spheres[k * 4 + 1] as float, spheres[k * 4 + 2] as float, spheres[k * 4 + 3] as float) {
+            p = first[k]
+            while p < first[k + 1] {
+                if places[p] < count { offer_copy(h, m, v, order, shape, places[p]) }
+                p = p + 1
+            }
+        }
+        k = k + 1
+    }
+}
+
+// Points that travel by themselves, each where it is now.
+gather_travelling(h: *Overlaps, m: *Model, v: Volume, order: int, shape: *CopyShape, count: int) {
+    if geometry.inst_is_points(m.instances) == 0 {
+        // No points: none is anywhere (core.model_drift_point).
+        i = 0
+        while i < count {
+            h.asked = h.asked + 1
+            offer_sphere(h, v, core.model_drift_point(m, i), geometry.inst_copy_sphere(m.instances, i, shape).radius, m, i, order)
+            i = i + 1
+        }
+        return
+    }
+    rows = core.model_drift_rows(m)
+    points = (geometry.inst_point_data(m.instances) as f32[])[0..geometry.inst_count(m.instances) * geometry.POINT_FLOATS]
+    i = 0
+    while i < count {
+        h.asked = h.asked + 1
+        offer_sphere(h, v, core.model_drift_point_by(m, &rows, points, i), geometry.inst_copy_sphere(m.instances, i, shape).radius, m, i, order)
+        i = i + 1
+    }
+}
+
+offer_copy(h: *Overlaps, m: *Model, v: Volume, order: int, shape: *CopyShape, i: int) {
+    at = geometry.inst_copy_sphere(m.instances, i, shape)
+    h.asked = h.asked + 1
+    offer_sphere(h, v, core.vec3(at.x, at.y, at.z), at.radius, m, i, order)
+}
+
+// Whether the volume may touch anything in the sphere at (x, y, z) of
+// `radius`, which is kept in 32-bit floats: past it by a millionth of its
+// numbers, ten times what those round by.
+reaches(v: Volume, x: float, y: float, z: float, radius: float) -> bool {
+    return touches_sphere(v, core.vec3(x, y, z), radius + 0.000001 * (absf(x) + absf(y) + absf(z) + radius))
 }
 
 offer_sphere(h: *Overlaps, v: Volume, centre: Vec3, radius: float, m: *Model, instance: int, order: int) {

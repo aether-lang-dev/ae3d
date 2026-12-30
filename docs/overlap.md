@@ -114,6 +114,18 @@ or a point instance's place and scale), tested exactly. `hit_model` and
 `hit_instance` name what was hit. Models have no layers; the exclude list
 applies.
 
+A model of many copies is asked as a whole first: a query that does not touch
+the sphere round them all costs one test, whether it has 100 copies or
+120,000. Points that travel by themselves (`core.model_set_drift`, a rain) are
+in their box wherever they are now, so one sphere round the box does for
+them. A query that touches it goes to the copies one by one, and of a mesh's
+copies that a renderer has cut into clusters
+([instance uploads](instance-uploads.md)) only to those in the clusters it
+touches. A field whose copies have moved since it was last drawn, or whose
+mesh has changed, is asked copy by copy until it is drawn again. The hits
+are the same each way; `overlap.copies_asked(hits)` says how many copies the
+last query was put to.
+
 ## The order, and room
 
 Hits are in order of distance from the volume's reference to the nearest
@@ -148,7 +160,10 @@ just inside and just outside its faces, edges, corners, a cone's rim, edge
 and apex; a cone's polytope inside its sector; models found at exactly the
 sum of the radii and not 1e-6 m past, nearest first, ties in list order,
 excluded models passed over, room for one keeping the nearest and counting
-the rest, an instanced model's instances each found; in the physics world,
+the rest, an instanced model's instances each found; a stream of travelling
+points and a field of 4,096 copies, in clusters and not, against every copy
+asked by itself, none asked where the query is away from them, a copy moved
+and a mesh grown since the clusters were cut still found; in the physics world,
 balls and a wall found by each volume at exactly the distance they touch
 and not a millimetre short, with the distance and point each is at;
 layers, exclusions, statics, moving bodies and triggers; a mesh's and a
