@@ -2694,8 +2694,10 @@ fainter (Garg and Nayar: a drop `w` wide that goes at `v` past a shutter open
 for `T` hides `w / (v T)` of what is behind it). `rest` is the length whose
 opacity is the model's; one `n` times as long has an nth of it, whether the
 shutter was open longer or the camera goes faster (#2123). So a longer shutter
-has longer, paler lines and a shorter one few clear strokes, with the same
-light in all. A streak goes down to 0.04 of the opacity, and to 0.1 where it is
+has longer, paler lines and no more light for it. A line shorter than `rest` is
+no whiter than the model says, so a very short shutter does lose light: the
+weather's rain has a `rest` of 8 cm, which a hard rain crosses in about 1/110 s.
+A streak goes down to 0.04 of the opacity, and to 0.1 where it is
 under a pixel wide, which is where most of them are; past that nobody would see
 it, so there are as many fewer, and the pixels covered, which are the cost, stop
 growing with the speed.
