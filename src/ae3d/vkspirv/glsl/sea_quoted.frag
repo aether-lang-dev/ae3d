@@ -72,6 +72,7 @@ struct Water {
     float crest_strength;
     float shadow_intensity;
     float shadow_softness;
+    float glitter;
 };
 struct ShadowCascades {
     int on;
@@ -794,7 +795,8 @@ void main() {
     if (water.sky_capture == 1) {
         sky_lit = texture(sky_irradiance, ae3d_shaders_sea_sea_oct_uv(vec3(0.0, 1.0, 0.0), 16.0)).rgb / 3.14159265;
     }
-    float roughness = eye.wide_lights != 0 ? 1.0 : mix(0.07, 0.22, far);
+    float near_rough = clamp(water.glitter, 0.07, 1.0);
+    float roughness = eye.wide_lights != 0 ? 1.0 : mix(near_rough, max(near_rough, 0.22), far);
     float alpha_r = roughness * roughness;
     float alpha2 = alpha_r * alpha_r;
     float denom = n_dot_h * n_dot_h * (alpha2 - 1.0) + 1.0;

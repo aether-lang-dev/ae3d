@@ -4,6 +4,7 @@
 layout(std140, set = 0, binding = 0) uniform Params {
     int kind;
     vec4 env_look;
+    vec4 env_second;
     vec3 sky_sun;
     vec3 cloud_sun;
     vec3 cloud_sun_colour;
@@ -235,7 +236,12 @@ void main() {
     vec3 radiance = vec3(0.0);
     if (kind == 3) {
         vec2 uv = ae3d_shaders_envmap_equirect_uv(dir, env_look.z, env_look.y);
-        radiance = max(textureLod(skybox, uv, env_look.w).rgb * env_look.x, vec3(0.0));
+        vec3 seen = textureLod(skybox, uv, env_look.w).rgb * env_look.x;
+        if (env_second.z > 0.0) {
+            vec2 uv2 = ae3d_shaders_envmap_equirect_uv(dir, env_second.y, env_look.y);
+            seen = seen * (1.0 - env_second.z) + textureLod(cloud_buffer, uv2, env_second.w).rgb * env_second.x * env_second.z;
+        }
+        radiance = max(seen, vec3(0.0));
     } else {
         vec3 behind = ae3d_shaders_skydome_sky_at(dir, skybox, kind, sky_sun, cloud_sun, cloud_sun_colour, turbidity, flat_colour, overcast, overcast_colour);
         vec3 discs = ae3d_shaders_skydome_sky_discs(dir, kind, sky_sun, cloud_sun, cloud_sun_colour, overcast, sun_radius);

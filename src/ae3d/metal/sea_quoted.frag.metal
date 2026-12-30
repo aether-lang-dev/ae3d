@@ -137,7 +137,8 @@ struct Water {
     float crest_strength;
     float shadow_intensity;
     float shadow_softness;
-    char ae_pad5[8];
+    float glitter;
+    char ae_pad5[4];
 };
 static_assert(sizeof(Water) == 512, "Water: std140");
 static_assert(__builtin_offsetof(Water, time) == 0, "Water.time: std140");
@@ -173,6 +174,7 @@ static_assert(__builtin_offsetof(Water, crest_colour) == 480, "Water.crest_colou
 static_assert(__builtin_offsetof(Water, crest_strength) == 492, "Water.crest_strength: std140");
 static_assert(__builtin_offsetof(Water, shadow_intensity) == 496, "Water.shadow_intensity: std140");
 static_assert(__builtin_offsetof(Water, shadow_softness) == 500, "Water.shadow_softness: std140");
+static_assert(__builtin_offsetof(Water, glitter) == 504, "Water.glitter: std140");
 
 struct ShadowCascades {
     int on;
@@ -984,7 +986,8 @@ fragment ae_sea_frag_out ae_sea_fragment(
     if (water.sky_capture == 1) {
         sky_lit = sky_irradiance.sample(ae_smp_sky_irradiance, ae3d_shaders_sea_sea_oct_uv(float3(0.0, 1.0, 0.0), 16.0)).rgb / 3.14159265;
     }
-    float roughness = eye.wide_lights != 0 ? 1.0 : mix(0.07, 0.22, far);
+    float near_rough = clamp(water.glitter, 0.07, 1.0);
+    float roughness = eye.wide_lights != 0 ? 1.0 : mix(near_rough, max(near_rough, 0.22), far);
     float alpha_r = roughness * roughness;
     float alpha2 = alpha_r * alpha_r;
     float denom = n_dot_h * n_dot_h * (alpha2 - 1.0) + 1.0;
