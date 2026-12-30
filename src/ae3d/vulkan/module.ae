@@ -81,6 +81,8 @@ import ae3d.shelter
 import ae3d.shelter (Shelter, ShelterStats)
 import ae3d.vkshelter
 import ae3d.soaking
+import ae3d.bodyboxes
+import ae3d.bodyboxes (BodyBoxes)
 
 exports (
     VKRenderer, SubmissionCounts,
@@ -369,6 +371,16 @@ struct VKRenderer {
     // in. The tiles are the world's, so the views share them.
     shelter: ptr
     shelter_singles: ptr
+    // The figures over them, and their boxes (#2011, ae3d.bodyboxes): the
+    // cube's mesh and the stream of its copies on the device, 0 until there is
+    // one, and how many there are.
+    shelter_figures: ptr
+    // And the water with waves (#2011).
+    shelter_seas: ptr
+    bodies: ptr
+    body_mesh: int
+    body_copies: int
+    body_count: int
     shelter_batches: ptr
     shelter_batch_count: int
     shelter_frame: int
@@ -588,6 +600,12 @@ renderer_new() -> *VKRenderer {
     r.lamp_batch_count = 0
     r.shelter = shelter.new() as ptr
     r.shelter_singles = list.new()
+    r.shelter_figures = list.new()
+    r.shelter_seas = list.new()
+    r.bodies = bodyboxes.boxes_new() as ptr
+    r.body_mesh = 0
+    r.body_copies = 0
+    r.body_count = 0
     r.shelter_batches = list.new()
     r.shelter_batch_count = 0
     r.shelter_frame = 0 - 1
@@ -634,6 +652,9 @@ renderer_free(r: *VKRenderer) {
     free_batches(r.lamp_batches)
     free_batches(r.shelter_batches)
     if r.shelter_singles != null { list.free(r.shelter_singles) }
+    if r.shelter_figures != null { list.free(r.shelter_figures) }
+    if r.shelter_seas != null { list.free(r.shelter_seas) }
+    bodyboxes.boxes_free(r.bodies as *BodyBoxes)
     shelter.free(r.shelter as *Shelter)
     if r.batch_heads != null { free(r.batch_heads) }
     if r.light_grid != null { lightgrid.grid_free(r.light_grid as *LightGrid) }
@@ -3401,6 +3422,8 @@ gather_casters(r: *VKRenderer, set: int) {
     with_lamps = !shelters && (set == CASTS_LAMPS || !rays) && r.lamp_shadows != null && lampshadows.slot_count(r.lamp_shadows as *LampShadows) > 0
     if shelters {
         list.clear(r.shelter_singles)
+        list.clear(r.shelter_figures)
+        list.clear(r.shelter_seas)
         r.shelter_batch_count = 0
     } else if set == CASTS_LAMPS {
         if r.lamp_singles == null { r.lamp_singles = list.new() }
@@ -3453,7 +3476,15 @@ gather_casters(r: *VKRenderer, set: int) {
         if shelters {
             core.model_sync_transform(m)
             sphere = caster_sphere(m)
-            if !shelter.reaches_any(r.shelter as *Shelter, core.vec3(sphere.x, sphere.y, sphere.z), sphere.w) || !core.model_shelters(m) {
+            near = shelter.reaches_any(r.shelter as *Shelter, core.vec3(sphere.x, sphere.y, sphere.z), sphere.w)
+            if near && core.model_bodied(m) { list.add_raw(r.shelter_figures, m as ptr) }
+            if !near || !(core.model_shelters(m) || core.model_crowns(m)) {
+                i = i + 1
+                continue
+            }
+            // A sea's waves are its vertex shader's: over what stands, by that.
+            if sea_waves(m) {
+                list.add_raw(r.shelter_seas, m as ptr)
                 i = i + 1
                 continue
             }
@@ -3866,7 +3897,12 @@ fn met_tiles(r: *VKRenderer, m: *Model) -> long {
 }
 
 fn tile_met(r: *VKRenderer, a: int, m: *Model, centre: Vec3, radius: float) -> bool {
-    if g_met_mode == 2 && sheds_none(m) && shelter.tile(r.shelter as *Shelter, a).sheds { return false }
+    if g_met_mode == 2 {
+        kind = shelter.tile(r.shelter as *Shelter, a).kind
+        if kind == shelter.SHEDS && sheds_none(m) { return false }
+        // A crown is in the tile that has them alone.
+        if kind != shelter.CROWNED && core.model_crowns(m) { return false }
+    }
     return reaches_tile(r, g_met_mode, a, 0, centre, radius)
 }
 
@@ -4357,6 +4393,7 @@ draw_shelter(r: *VKRenderer, cam: *Camera) {
         }
         m.shelter_tile = 0
         m.shelter_sheds = 0
+        m.shelter_crowned = 0
         if here && core.model_sheltered(m) {
             centre = m.bounding_center
             reach = m.bounding_radius
@@ -4373,6 +4410,7 @@ draw_shelter(r: *VKRenderer, cam: *Camera) {
                 if m.billboard == core.BILLBOARD_SPLASH && core.soaks_wanted() {
                     m.shelter_sheds = shelter.row_of(s, shelter.place_shedding(s, placed)) + 1
                 }
+                m.shelter_crowned = shelter.row_of(s, shelter.place_crowned(s, placed)) + 1
             }
         }
         i = i + 1
@@ -4386,6 +4424,7 @@ draw_shelter(r: *VKRenderer, cam: *Camera) {
         r.shelter_frame = r.frames
         r.shelter_revision = s.revision
     }
+    body_boxes(r, s, cam)
     corners = (s.corners as int[])[0..shelter.TILES * 2]
     moves = (s.moves as int[])[0..shelter.TILES]
     count = 0
@@ -4418,6 +4457,7 @@ draw_shelter(r: *VKRenderer, cam: *Camera) {
             }
             // One that is to be read later has nothing over it yet.
             if shelter.used_now(s, k) {
+                if body_over(r, s, k) || sea_over(r, s, k) { over = true }
                 if shelter.set_moved(s, k, over) {
                     corners[count] = k
                     count = count + 1
@@ -4449,6 +4489,20 @@ draw_shelter(r: *VKRenderer, cam: *Camera) {
         }
         casts_all(r, LAYER_MOVING, true)
         casts_drawn(r)
+        // Over them the figures' boxes and the seas, by this thread alone.
+        k = 0
+        while k < shelter.TILES && (r.body_count > 0 || list.size(r.shelter_seas) > 0) {
+            if moves[k] == 1 {
+                t = shelter.tile(s, k)
+                vkdesc.set_program(core.SHADER_CUSTOM)
+                vkframe.shadow_viewport(t.x, t.y, t.side)
+                space = shelter.matrix(s, k)
+                vkdesc.set_clip_mat4(vkscene.OFF_LIGHTSPACEMATRIX, &space)
+                body_draw(r)
+                sea_draw(r, s, k)
+            }
+            k = k + 1
+        }
         vkframe.shadow_end()
         vkframe.shelter_done()
     }
@@ -4460,6 +4514,107 @@ draw_shelter(r: *VKRenderer, cam: *Camera) {
     }
     vkdesc.set_program(core.SHADER_CUSTOM)
     vkdesc.set_clip_mat4(vkscene.OFF_LIGHTSPACEMATRIX, &r.shadow_space)
+}
+
+// The boxes of the figures near `cam` (#2011, ae3d.bodyboxes), as a stream of
+// copies of a cube: no thinner than a texel of the coarsest tile it reads.
+fn body_boxes(r: *VKRenderer, s: *Shelter, cam: *Camera) {
+    r.body_count = 0
+    if list.size(r.shelter_figures) == 0 { return }
+    b = r.bodies as *BodyBoxes
+    bodyboxes.boxes_begin(b, cam.position)
+    i = 0
+    while i < list.size(r.shelter_figures) {
+        m = list.get_raw(r.shelter_figures, i) as *Model
+        sphere = caster_sphere(m)
+        bodyboxes.boxes_offer(b, m, core.vec3(sphere.x, sphere.y, sphere.z), sphere.w)
+        i = i + 1
+    }
+    texel = 0.0
+    k = 0
+    while k < shelter.TILES {
+        if shelter.used_now(s, k) {
+            t = shelter.tile(s, k)
+            if 2.0 * t.half / (t.side as float) > texel { texel = 2.0 * t.half / (t.side as float) }
+        }
+        k = k + 1
+    }
+    n = bodyboxes.boxes_fill(b, texel)
+    if n == 0 { return }
+    if r.body_mesh == 0 { r.body_mesh = vkmesh.mesh_upload(b.cube) }
+    if r.body_copies == 0 || !vkmesh.update_instances(r.body_copies, b.instances, vkframe.frame_slot()) {
+        if r.body_copies != 0 { vkmesh.mesh_free(r.body_copies) }
+        r.body_copies = vkmesh.upload_instances(b.instances)
+    }
+    if r.body_mesh != 0 && r.body_copies != 0 { r.body_count = n }
+}
+
+// Whether one of them is in tile `k`.
+fn body_over(r: *VKRenderer, s: *Shelter, k: int) -> bool {
+    if r.body_count == 0 { return false }
+    b = r.bodies as *BodyBoxes
+    i = 0
+    while i < bodyboxes.boxes_figures(b) {
+        if shelter.reaches(s, k, bodyboxes.boxes_middle(b, i), bodyboxes.boxes_radius(b, i)) { return true }
+        i = i + 1
+    }
+    return false
+}
+
+// All of them into the tile the draws land in, by the sides turned to the sky.
+fn body_draw(r: *VKRenderer) {
+    if r.body_count == 0 { return }
+    identity = core.mat4_ident()
+    vkdesc.set_mat4(vkscene.OFF_MODEL, &identity)
+    vkdesc.set_int(vkscene.OFF_ISINSTANCED, 1)
+    vkdesc.set_int(vkscene.OFF_INSTANCEPOINTS, 0)
+    vkdesc.set_int(vkscene.OFF_ISSKINNED, 0)
+    vkdesc.set_float(vkscene.OFF_MATERIALCUTOUT, 0.0)
+    set_clip_uniforms(null)
+    set_wound_uniforms(null)
+    set_damage_uniforms(null)
+    set_sway_uniforms(null)
+    set_meadow_uniforms(null)
+    vkframe.set_shelter_faces(true)
+    vkframe.shadow_draw(r.body_mesh, 0, r.body_copies, r.body_count, 0, 0 - 1)
+    vkframe.set_shelter_faces(false)
+}
+
+// Whether `m` is a sea, drawn with the waves its own vertex shader gives it.
+fn sea_waves(m: *Model) -> bool {
+    return core.shader_valid(&m.shader) && m.shader.kind == core.SHADER_WATER && !m.is_instanced && vkframe.shelter_water_ready()
+}
+
+fn sea_over(r: *VKRenderer, s: *Shelter, k: int) -> bool {
+    i = 0
+    while i < list.size(r.shelter_seas) {
+        sphere = caster_sphere(list.get_raw(r.shelter_seas, i) as *Model)
+        if shelter.reaches(s, k, core.vec3(sphere.x, sphere.y, sphere.z), sphere.w) { return true }
+        i = i + 1
+    }
+    return false
+}
+
+// The seas over tile `k` into it, as its surface stands in this frame.
+fn sea_draw(r: *VKRenderer, s: *Shelter, k: int) {
+    n = list.size(r.shelter_seas)
+    if n == 0 { return }
+    space = shelter.matrix(s, k)
+    vkdesc.set_program(vkdesc.PROGRAM_WATER)
+    i = 0
+    while i < n {
+        m = list.get_raw(r.shelter_seas, i) as *Model
+        sphere = caster_sphere(m)
+        if shelter.reaches(s, k, core.vec3(sphere.x, sphere.y, sphere.z), sphere.w) {
+            apply_shading(r, m, vkdesc.PROGRAM_WATER)
+            sent = m.model_matrix
+            vkdesc.set_mat4(vkscene.OFF_MODEL, &sent)
+            vkdesc.set_clip_mat4(vkscene.OFF_VIEWPROJECTION, &space)
+            vkframe.shelter_water(m.vbo)
+        }
+        i = i + 1
+    }
+    vkdesc.set_program(core.SHADER_CUSTOM)
 }
 
 // The first `count` tiles its corners name, copied from the still layer to the
@@ -4500,9 +4655,11 @@ shelter_contents(r: *VKRenderer, s: *Shelter, k: int) -> bool {
     i = 0
     while i < alone {
         it = met_at(i)
+        m = it.model as *Model
         if (it.tiles & met_bit(2, k, 0)) != 0 {
-            m = it.model as *Model
             shelter.include(s, m, m.id, 1)
+        } else if tree_over(s, k, m) {
+            shelter.include_tree(s)
         }
         i = i + 1
     }
@@ -4515,15 +4672,25 @@ shelter_contents(r: *VKRenderer, s: *Shelter, k: int) -> bool {
         draws = 1
         while j < batch.count {
             it = met_at(first + j)
+            m = it.model as *Model
             if (it.tiles & met_bit(2, k, 0)) != 0 {
-                shelter.include(s, it.model as *Model, batch.mesh, draws)
+                shelter.include(s, m, batch.mesh, draws)
                 draws = 0
+            } else if tree_over(s, k, m) {
+                shelter.include_tree(s)
             }
             j = j + 1
         }
         i = i + 1
     }
     return s.pending_moves
+}
+
+// Whether `m` is a tree over tile `k`, which has no crowns in it.
+fn tree_over(s: *Shelter, k: int, m: *Model) -> bool {
+    if !core.model_crowns(m) { return false }
+    sphere = caster_sphere(m)
+    return shelter.reaches(s, k, core.vec3(sphere.x, sphere.y, sphere.z), sphere.w)
 }
 
 // The shelter's tiles and what has been drawn into them since the start
@@ -4815,7 +4982,7 @@ cast_model(r: *VKRenderer, m: *Model) {
     if m.shadow_vbo != 0 { vbo = m.shadow_vbo }
     // Of what sheds the rain only that part of it (ae3d.soaking), whole at
     // every distance.
-    if m.shed_vbo != 0 && g_tile_r != null && g_tile_mode == 2 && shelter.tile(r.shelter as *Shelter, g_tile_a).sheds {
+    if m.shed_vbo != 0 && g_tile_r != null && g_tile_mode == 2 && shelter.tile(r.shelter as *Shelter, g_tile_a).kind == shelter.SHEDS {
         shadow_cut(r, m, null, m.shed_vbo, false, null, 1, false, instances)
         return
     }
@@ -5101,7 +5268,7 @@ shadow_batch_for(r: *VKRenderer, set: int, m: *Model) -> *VKBatch {
         // and by the same faces.
         if b.mesh == m.vbo && moves_in(set, b.first as *Model) == moves_in(set, m) &&
            (b.first as *Model).casts_shadow == m.casts_shadow &&
-           (set != CASTS_SHELTER || sheds_none(b.first as *Model) == sheds_none(m)) &&
+           (set != CASTS_SHELTER || (sheds_none(b.first as *Model) == sheds_none(m) && core.model_crowns(b.first as *Model) == core.model_crowns(m))) &&
            core.model_sway_equals(b.first as *Model, m) && cut_alike(r, b.first as *Model, m) {
             return b
         }
@@ -7270,7 +7437,10 @@ set_drift_uniforms(m: *Model) {
     set_row(vkscene.OFF_POINTDRIFTWAY, d.way)
     // And what is over it (#2003): none for a model that does not ask.
     over = 0
-    if core.model_sheltered(m) { over = m.shelter_tile + 16 * m.shelter_sheds }
+    if core.model_sheltered(m) {
+        over = m.shelter_tile + 16 * m.shelter_sheds
+        if m.shelter_crowned > 0 { over = over + 256 * m.shelter_crowned + 4096 * ((core.crown_share() * 255.0 + 0.5) as int) }
+    }
     vkdesc.set_int(vkscene.OFF_POINTSHELTER, over)
     vkdesc.set_float(vkscene.OFF_POINTSHELTERFALL, m.shelter_fall)
 }
@@ -11421,6 +11591,11 @@ renderer_cleanup(r: *VKRenderer) {
     r.shelter_batches = null
     r.shelter_batch_count = 0
     r.shelter_frame = 0 - 1
+    if r.body_copies != 0 { vkmesh.mesh_free(r.body_copies) }
+    if r.body_mesh != 0 { vkmesh.mesh_free(r.body_mesh) }
+    r.body_copies = 0
+    r.body_mesh = 0
+    r.body_count = 0
     r.batches = null
     r.shadow_batches = null
     r.lamp_batches = null
