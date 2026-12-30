@@ -234,7 +234,7 @@ GPU_SUITES="test_cluster_prepass test_direct_light test_mesh_swap test_ray_recor
     test_crowd_prepass test_lamps_in_gloss test_passes_apart test_plain_pixels test_wet_road
     test_figure test_fly_look test_fog test_gameobjects test_gi test_gltf_crowd test_hdr test_hierarchy
     test_hud_layout test_hud_vector test_fonts test_menu_scroll test_framebuffer_scale test_impostor test_instance_colours test_instance_positions test_interpolation
-    test_instance_streams test_instances test_lamp_clusters
+    test_instance_streams test_instances test_lamp_clusters test_mirror test_texture_stream
     test_camera_path test_cpucanvas_drawn test_environment test_lit_hooks_drawn test_world_text
     test_lamp_shadows test_dim_lamps test_lights test_mesh_edit test_model_mesh
     test_motion test_offscreen test_overlay test_particles_drawn test_gpu_particles test_physics

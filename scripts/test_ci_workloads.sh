@@ -148,7 +148,7 @@ check_split() {
             if grep -Eq '^// ci: opengl|API_GL|^import ae3d[.](gl|offscreen)$' "tests/$suite.ae"; then return 1; fi
             grep -Fq platform.API_VULKAN "tests/$suite.ae"
         done
-        for suite in test_camera_path test_contact_history test_cpucanvas_drawn test_environment test_frame_limits test_lit_hooks_drawn test_world_text; do
+        for suite in test_camera_path test_contact_history test_cpucanvas_drawn test_environment test_frame_limits test_lit_hooks_drawn test_mirror test_texture_stream test_world_text; do
             if [ "$AE3D_CI_GPU" = 0 ]; then
                 if grep -Fxq "tests/$suite.ae" "$tmp/whole"; then return 1; fi
             else
