@@ -267,8 +267,8 @@ The feature list in full, with the reasoning behind each. The [README](../README
   follows it: a cloud lit from behind the eye shows at 204 where a white
   wall square to the same sun shows at 225 (one scattering left it at 0.3
   of the sun). The noise is baked
-  once at start into a 2D and two 3D textures (`ae3d.cloudnoise`), so the
-  march is a fetch a sample. The march runs in a cloud pass of its own
+  once at start, over the job pool, into a 2D and two 3D textures
+  (`ae3d.cloudnoise`), so the march is a fetch a sample. The march runs in a cloud pass of its own
   before the scene, at half the frame's size, half the steps a frame with
   the dither turned every frame, each texel folded at an eighth into its
   history read back from where its direction was last frame (#317): the
