@@ -208,6 +208,7 @@ struct Draw {
     int last_places;
     int shelter;
     float shelter_fall;
+    int apart;
     vec4 streak;
     vec4 drift_low;
     vec4 drift_size;
@@ -1830,9 +1831,9 @@ vec4 ae3d_shaders_lit_occlusion_read(vec2 uv, float w) {
     return abs(found.y - w) > 0.05 * w ? vec4(0.0) : vec4(vec3(found.x, found.z, found.w), 1.0);
 }
 
-vec2 ae3d_shaders_lit_screen_occlusion() {
+vec2 ae3d_shaders_lit_screen_occlusion(bool apart) {
     vec4 clip_prev = eye.history >= 2 ? ClipNow : ClipPrev;
-    if (eye.history == 0 || clip_prev.w <= 0.0) {
+    if (eye.history == 0 || eye.history >= 2 && apart || clip_prev.w <= 0.0) {
         return vec2(1.0);
     }
     vec2 uv = clip_prev.xy / clip_prev.w * 0.5 + vec2(0.5);
@@ -2647,7 +2648,7 @@ void main() {
             lo = lo + lit * shade;
         }
     }
-    vec2 by_screen = ae3d_shaders_lit_screen_occlusion();
+    vec2 by_screen = ae3d_shaders_lit_screen_occlusion(blend_kind != 0 || draw.apart != 0);
     float shut = baked * by_screen.x;
     SkyLit under = ae3d_shaders_lit_sky_lit(norm, view_dir, about, albedo, f0, f90, adjusted, metal, ndotv, again);
     vec3 around_lit = ae3d_shaders_lit_coat_sky(vec4(0.0), under.light, view_dir, coat_n, coat, coat_rough) * shut;

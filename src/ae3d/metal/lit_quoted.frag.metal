@@ -430,7 +430,8 @@ struct Draw {
     int last_places;
     int shelter;
     float shelter_fall;
-    char ae_pad0[12];
+    int apart;
+    char ae_pad0[8];
     float4 streak;
     float4 drift_low;
     float4 drift_size;
@@ -465,6 +466,7 @@ static_assert(__builtin_offsetof(Draw, streak_rest) == 260, "Draw.streak_rest: s
 static_assert(__builtin_offsetof(Draw, last_places) == 264, "Draw.last_places: std140");
 static_assert(__builtin_offsetof(Draw, shelter) == 268, "Draw.shelter: std140");
 static_assert(__builtin_offsetof(Draw, shelter_fall) == 272, "Draw.shelter_fall: std140");
+static_assert(__builtin_offsetof(Draw, apart) == 276, "Draw.apart: std140");
 static_assert(__builtin_offsetof(Draw, streak) == 288, "Draw.streak: std140");
 static_assert(__builtin_offsetof(Draw, drift_low) == 304, "Draw.drift_low: std140");
 static_assert(__builtin_offsetof(Draw, drift_size) == 320, "Draw.drift_size: std140");
@@ -2114,9 +2116,9 @@ static float4 ae3d_shaders_lit_occlusion_read(float2 uv, float w, texture2d<floa
     return abs(found.y - w) > 0.05 * w ? float4(0.0) : float4(float3(found.x, found.z, found.w), 1.0);
 }
 
-static float2 ae3d_shaders_lit_screen_occlusion(constant Eye& eye, float4 ClipNow, float4 ClipPrev, texture2d<float> occlusion_map, sampler ae_smp_occlusion_map) {
+static float2 ae3d_shaders_lit_screen_occlusion(bool apart, constant Eye& eye, float4 ClipNow, float4 ClipPrev, texture2d<float> occlusion_map, sampler ae_smp_occlusion_map) {
     float4 clip_prev = eye.history >= 2 ? ClipNow : ClipPrev;
-    if (eye.history == 0 || clip_prev.w <= 0.0) {
+    if (eye.history == 0 || eye.history >= 2 && apart || clip_prev.w <= 0.0) {
         return float2(1.0);
     }
     float2 uv = clip_prev.xy / clip_prev.w * 0.5 + float2(0.5);
@@ -2894,7 +2896,7 @@ fragment ae_lit_frag_out ae_lit_fragment(
             lo = lo + lit * shade;
         }
     }
-    float2 by_screen = ae3d_shaders_lit_screen_occlusion(eye, ClipNow, ClipPrev, occlusion_map, ae_smp_occlusion_map);
+    float2 by_screen = ae3d_shaders_lit_screen_occlusion(blend_kind != 0 || draw.apart != 0, eye, ClipNow, ClipPrev, occlusion_map, ae_smp_occlusion_map);
     float shut = baked * by_screen.x;
     SkyLit under = ae3d_shaders_lit_sky_lit(norm, view_dir, about, albedo, f0, f90, adjusted, metal_, ndotv, again, world, shading, sky_irradiance, ae_smp_sky_irradiance, sky_light, ae_smp_sky_light, brdf_lut, ae_smp_brdf_lut, material, FragPos, reflections, reflection_maps, ae_smp_reflection_maps);
     float3 around_lit = ae3d_shaders_lit_coat_sky(float4(0.0), under.light, view_dir, coat_n, coat, coat_rough, world, shading, sky_light, ae_smp_sky_light, brdf_lut, ae_smp_brdf_lut, FragPos, reflections, reflection_maps, ae_smp_reflection_maps) * shut;
