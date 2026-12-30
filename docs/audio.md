@@ -811,12 +811,15 @@ for the speed the first loop was made at.
 
 A dry road is a ground too (#1563), material 0 where none was given. Its
 sound does not move up with the speed as a gravel's does: TRRL's LR 601
-measured one spectrum at every speed, level by third octaves to 800 Hz and
-falling 30 dB a decade over that. `car.road_wave(frames)` is that spectrum,
-most of a rolling car's sound under 100 Hz; `car.road_level(speed, mass,
-engine_db, rough)` is how loud it is against an engine heard at `engine_db`
+measured one spectrum at every speed. `car.road_wave(frames)` is a car's on a
+smooth road as IMAGINE measured it (deliverable D11, 2006, figure 24, light
+vehicles at 70 km/h; #2174): most at 1 kHz, 14 dB under that at 250 Hz and at
+4 kHz. `car.road_wave(frames, true)` is a rough road's, LR 601's: level by third octaves
+to 800 Hz and falling 30 dB a decade over that, so more of a rumble.
+`car.road_level(speed, mass, engine_db, rough)` is how loud it is against an engine heard at `engine_db`
 (unweighted, 7.5 m away, full load), from the same report's 15 + 30 log10
-(km/h) + 7 log10 (t) dB(A), 4 more on a coarse surface. Give the loop with
+(km/h) + 7 log10 (t) dB(A), 4 more on a coarse surface. Tell both the same of
+the road. Give the loop with
 its own law and not pitched:
 
 ```aether
