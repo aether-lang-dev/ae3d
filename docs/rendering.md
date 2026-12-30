@@ -4600,9 +4600,10 @@ power less 0.00003 for each millimetre an hour.
 
 `core.water_roughness(still, wind)` is the wind's part, nothing without one: the
 slopes' mean square grows by 0.00512 for each metre a second at 12.5 m, as C.
-Cox and W. Munk measured it from the sun's glitter (JOSA 44, 1954; the numbers
-as the [Ocean Optics Web Book](https://www.oceanopticsbook.info/view/surfaces/cox-munk-sea-surface-slope-statistics)
-gives them, the paper itself not read), and adds to what the water has. Theirs is the open sea, where waves have room to grow. A
+Cox and W. Munk measured it from the sun's glitter (JOSA 44, 1954, from 1 to
+14 m/s; read in the paper, and the same on the [Ocean Optics Web
+Book](https://www.oceanopticsbook.info/view/surfaces/cox-munk-sea-surface-slope-statistics)'s
+page), and adds to what the water has. Theirs is the open sea, where waves have room to grow. A
 puddle has none, and a road's film a millimetre deep hardly moves, so the
 engine does not put the scene's wind on them by itself: a game gives it as much
 of the wind as the water feels.
