@@ -2314,13 +2314,17 @@ they are without it (left) and with `AE3D_GLOSSY=1` (right).*
 - A denoiser (above) makes the reflections itself, and this rests while one is
   on. Turning it on makes the scene's pipelines a second time, as there.
 
-| `examples/atrium.ae`, 1920x1080, RTX 4070 Ti, GPU ms, one run after the other | Off | On |
-|---|---|---|
-| `opaque` | 1.79 | 2.07 |
-| `mirror_history` | 0.03 | 0.31 |
-| `mirror_filter` | 0 | 0.42 |
+| `examples/atrium.ae`, 1920x1080, RTX 4070 Ti, GPU ms | Off | On, no ray sent at what glows | On |
+|---|---|---|---|
+| `opaque` | 1.79 | 2.33 | 3.2 |
+| `mirror_history` | 0.03 | 0.30 | 0.30 |
+| `mirror_filter` | 0 | 0.44 | 0.44 |
 
-About 1 ms in all. The images take 108 MB at that size, and are made only when
+About 1.3 ms in all, and 0.9 more with the ray at what glows, in a hall of
+satin stone with glowing panels, lines and steps in it. (Off was
+measured on an earlier version, the other two one run after the other.) The
+race in the rain of `examples/race_track.ae` pays 0.3 for that ray: 0.87 and
+1.16 of `opaque`. The images take 108 MB at that size, and are made only when
 it is asked for.
 
 What is left (#2125): a silhouette seen at a grazing angle is beaded, where a
@@ -2333,8 +2337,8 @@ over a second.
 
 *`benchmarks/bench_rain_rings.ae`, 16 lamps over a wet road in the rain, both
 filtered: by the lobe's own rays alone (left) and with one more sent at a lamp
-(right). At 1920x1080 on an RTX 4070 Ti it is 0.18 ms dearer with 16 lamps and
-0.23 ms with 64: a pixel looks at 8 of the list a frame and at others in the next.*
+(right). At 1920x1080 on an RTX 4070 Ti it is 0.16 ms dearer with 16 lamps and
+0.22 ms with 64: a pixel looks at 8 of the list a frame and at others in the next.*
 
 ![A thin post in a wet road, four times as bright: one ray a pixel, and filtered](images/glossy-post.webp)
 
