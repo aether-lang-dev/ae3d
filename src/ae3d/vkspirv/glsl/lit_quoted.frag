@@ -1500,6 +1500,10 @@ vec3 ae3d_shaders_lit_wet_through(vec3 a) {
     return vec3(0.5145 * a.x / (1.0 - 0.475 * a.x), 0.5145 * a.y / (1.0 - 0.475 * a.y), 0.5145 * a.z / (1.0 - 0.475 * a.z));
 }
 
+float ae3d_shaders_lit_film_rough(float variance) {
+    return sqrt(sqrt(0.00000625 + 2.0 * variance));
+}
+
 vec3 ae3d_shaders_lit_sent_on(vec3 f0, float ndotv, float rough) {
     if (shading.multiple_scattering == 0) {
         return vec3(1.0);
@@ -2419,6 +2423,7 @@ void main() {
     Grain grain = ae3d_shaders_lit_grain_of(norm, uv, brush, aniso, way);
     float adjusted0 = max(sqrt(rough * rough + normal_variance), 0.08);
     float adjusted = adjusted0;
+    float over = 1.0;
     float level = clamp(norm.y, 0.0, 1.0);
     float wet = world.wetness * level * level;
     if (draw.points != 0 && blend_kind != 0) {
@@ -2434,7 +2439,8 @@ void main() {
         float film = wet * (1.0 - material.porosity);
         albedo = albedo6 * (1.0 - soak - 0.35 * film) + ae3d_shaders_lit_wet_through(albedo6) * soak;
         float soaked = adjusted0 * mix(1.0, 0.6, soak);
-        adjusted = max(mix(soaked, 0.05, film), 0.08);
+        adjusted = max(mix(soaked, ae3d_shaders_lit_film_rough(normal_variance), film), 0.08);
+        over = max(mix(soaked, 0.05, film), 0.08);
         wet_mirror = film * 0.7;
     } else {
         wet_mirror = 0.0;

@@ -1753,6 +1753,10 @@ vec3 ae3d_shaders_lit_wet_through(vec3 a) {
     return vec3(0.5145 * a.x / (1.0 - 0.475 * a.x), 0.5145 * a.y / (1.0 - 0.475 * a.y), 0.5145 * a.z / (1.0 - 0.475 * a.z));
 }
 
+float ae3d_shaders_lit_film_rough(float variance) {
+    return sqrt(sqrt(0.00000625 + 2.0 * variance));
+}
+
 vec3 ae3d_shaders_lit_sent_on(vec3 f0, float ndotv, float rough) {
     if (shading.multiple_scattering == 0) {
         return vec3(1.0);
@@ -2165,29 +2169,48 @@ bool ae3d_shaders_lit_coat_leads(vec3 f0, float f90, float rough, float ndotv, f
     return ae3d_shaders_lit_coat_mirrors(coat, coat_rough, coat_n, v) > ae3d_shaders_lit_luminance(ae3d_shaders_lit_base_mirrors(f0, f90, rough, ndotv, coat, coat_n, v));
 }
 
-vec3 ae3d_shaders_lit_lobe_way(vec3 n, vec3 v, float rough, vec3 face, vec3 white) {
+vec3 ae3d_shaders_lit_lobe_way(vec3 n, vec3 v, float rough, vec3 face, vec3 white, float f0, float f90) {
     vec3 side = normalize(cross(n, abs(n.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));
     vec3 up = cross(side, n);
     float a = rough * rough;
-    vec3 eye_at = normalize(vec3(a * dot(v, side), a * dot(v, up), max(dot(v, n), 0.001)));
-    float turn = 6.2831853 * white.x;
-    float z = (1.0 - white.y) * (1.0 + eye_at.z) - eye_at.z;
-    float ring = sqrt(clamp(1.0 - z * z, 0.0, 1.0));
-    vec3 half_way = vec3(ring * cos(turn), ring * sin(turn), z) + eye_at;
-    vec3 facet = normalize(side * (a * half_way.x) + up * (a * half_way.y) + n * max(half_way.z, 0.0001));
-    vec3 way = reflect(-v, facet);
-    float under = dot(way, face);
-    if (under < 0.0) {
-        way = way - face * (2.0 * under);
+    float nv = max(dot(v, n), 0.001);
+    vec3 eye_at = normalize(vec3(a * dot(v, side), a * dot(v, up), nv));
+    float eye_shut = sqrt(1.0 + a * a * (1.0 / (nv * nv) - 1.0));
+    vec3 taken = reflect(-v, n);
+    float all = 0.0;
+    float k = 0.0;
+    while (k < 16.0) {
+        float turn = 6.2831853 * (white.x + k / 16.0);
+        float z = (1.0 - fract(white.y + k * 0.6180339887)) * (1.0 + eye_at.z) - eye_at.z;
+        float ring = sqrt(clamp(1.0 - z * z, 0.0, 1.0));
+        vec3 half_way = vec3(ring * cos(turn), ring * sin(turn), z) + eye_at;
+        vec3 facet = normalize(side * (a * half_way.x) + up * (a * half_way.y) + n * max(half_way.z, 0.0001));
+        vec3 way = reflect(-v, facet);
+        float under = dot(way, face);
+        float share = 0.0;
+        if (under > 0.0) {
+            float graze = 1.0 - clamp(dot(v, facet), 0.0, 1.0);
+            float low = max(dot(way, n), 0.001);
+            float shut = sqrt(1.0 + a * a * (1.0 / (low * low) - 1.0));
+            share = (f0 + (f90 - f0) * graze * graze * graze * graze * graze) * (1.0 + eye_shut) / (shut + eye_shut);
+        }
+        all = all + share;
+        if (share > 0.0 && fract(white.z + k * 0.7548776662) * all <= share) {
+            taken = way;
+        }
+        if (all <= 0.0) {
+            taken = way - face * (2.0 * min(under, 0.0));
+        }
+        k = k + 1.0;
     }
-    return way;
+    return taken;
 }
 
 vec3 ae3d_shaders_lit_even_noise(int salt) {
     vec2 at = floor(gl_FragCoord.xy);
     vec3 from = ae3d_shaders_lit_cell_random(vec3(at.x, at.y, float(salt)));
     float turn = float((eye.ray_frame % 1024));
-    return vec3(fract(from.x + turn * 0.7548776662), fract(from.y + turn * 0.5698402910), from.z);
+    return vec3(fract(from.x + turn * 0.7548776662), fract(from.y + turn * 0.5698402910), fract(from.z + turn * 0.6180339887));
 }
 
 vec3 ae3d_shaders_skyprobe_oct_decode(vec2 p) {
@@ -3265,6 +3288,7 @@ void main() {
     Grain grain = ae3d_shaders_lit_grain_of(norm, uv, brush, aniso, way);
     float adjusted0 = max(sqrt(rough * rough + normal_variance), 0.08);
     float adjusted = adjusted0;
+    float over = 1.0;
     float level = clamp(norm.y, 0.0, 1.0);
     float wet = world.wetness * level * level;
     if (draw.points != 0 && blend_kind != 0) {
@@ -3280,7 +3304,8 @@ void main() {
         float film = wet * (1.0 - material.porosity);
         albedo = albedo6 * (1.0 - soak - 0.35 * film) + ae3d_shaders_lit_wet_through(albedo6) * soak;
         float soaked = adjusted0 * mix(1.0, 0.6, soak);
-        adjusted = max(mix(soaked, 0.05, film), 0.08);
+        adjusted = max(mix(soaked, ae3d_shaders_lit_film_rough(normal_variance), film), 0.08);
+        over = max(mix(soaked, 0.05, film), 0.08);
         wet_mirror = film * 0.7;
     } else {
         wet_mirror = 0.0;
@@ -3442,23 +3467,24 @@ void main() {
             coat_first = 1;
         }
     }
-    if (reflections.reach > 0.01 && adjusted < rough_limit && world.gi_off == 0 && shading.ibl != 0) {
+    float ray_rough = min(adjusted, over);
+    if (reflections.reach > 0.01 && ray_rough < rough_limit && world.gi_off == 0 && shading.ibl != 0) {
         vec3 reflected_dir = reflect(-view_dir, about);
         vec3 face = normalize(Normal);
         if (dot(face, view_dir) < 0.0) {
             face = -face;
         }
         if (ae3d_shaders_lit_guides_wanted()) {
-            reflected_dir = ae3d_shaders_lit_lobe_way(about, view_dir, adjusted, face, ae3d_shaders_lit_white_noise(1));
+            reflected_dir = ae3d_shaders_lit_lobe_way(about, view_dir, adjusted, face, ae3d_shaders_lit_white_noise(1), ae3d_shaders_lit_luminance(f0), f90);
         }
         if (ae3d_shaders_lit_mirrors_apart()) {
             if (coat_first == 0) {
-                reflected_dir = ae3d_shaders_lit_lobe_way(about, view_dir, adjusted, face, ae3d_shaders_lit_even_noise(1));
+                reflected_dir = ae3d_shaders_lit_lobe_way(about, view_dir, adjusted, face, ae3d_shaders_lit_even_noise(1), ae3d_shaders_lit_luminance(f0), f90);
             }
         }
         if (dot(face, reflected_dir) > 0.0) {
             Mirrored hit_light = ae3d_shaders_lit_mirror_light(face, reflected_dir, adjusted, pixel_cone);
-            float fade = 1.0 - smoothstep(rough_limit * 0.5, rough_limit, adjusted);
+            float fade = 1.0 - smoothstep(rough_limit * 0.5, rough_limit, ray_rough);
             bounce = vec4(hit_light.light.xyz, hit_light.light.w * fade);
             if (bounce.w > 0.0) {
                 bounce_reach = hit_light.far;
@@ -3473,11 +3499,11 @@ void main() {
             coat_face = -coat_face;
         }
         if (ae3d_shaders_lit_guides_wanted()) {
-            coat_dir = ae3d_shaders_lit_lobe_way(coat_n, view_dir, coat_rough, coat_face, ae3d_shaders_lit_white_noise(2));
+            coat_dir = ae3d_shaders_lit_lobe_way(coat_n, view_dir, coat_rough, coat_face, ae3d_shaders_lit_white_noise(2), 0.04, 1.0);
         }
         if (ae3d_shaders_lit_mirrors_apart()) {
             if (coat_first == 1) {
-                coat_dir = ae3d_shaders_lit_lobe_way(coat_n, view_dir, coat_rough, coat_face, ae3d_shaders_lit_even_noise(2));
+                coat_dir = ae3d_shaders_lit_lobe_way(coat_n, view_dir, coat_rough, coat_face, ae3d_shaders_lit_even_noise(2), 0.04, 1.0);
             }
         }
         if (dot(coat_face, coat_dir) > 0.0) {
@@ -3552,9 +3578,10 @@ void main() {
     }
     if (ae3d_shaders_lit_mirrors_apart()) {
         float mirror_rough = coat_first == 1 ? coat_rough : adjusted;
+        float asks = coat_first == 1 ? coat_rough : ray_rough;
         vec3 shows = vec3(0.0);
         vec3 weight = vec3(0.0);
-        if (reflections.reach > 0.01 && mirror_rough < rough_limit && world.gi_off == 0 && shading.ibl != 0 && material.glass_ior <= 1.0) {
+        if (reflections.reach > 0.01 && asks < rough_limit && world.gi_off == 0 && shading.ibl != 0 && material.glass_ior <= 1.0) {
             if (coat_first == 1) {
                 float share = ae3d_shaders_lit_coat_mirrors(coat, coat_rough, coat_n, view_dir);
                 vec3 below = under.light * (1.0 - coat * ae3d_shaders_lit_coat_fresnel(clamp(dot(coat_n, view_dir), 0.001, 1.0)));
