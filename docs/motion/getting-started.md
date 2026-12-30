@@ -127,6 +127,15 @@ faced = steps(e, hero, m, 120, still, core.vec3(0.0 - 1.0, 0.0, 0.0))   // no ve
 
 A facing with no velocity turns it on the spot: the eyes lead, then the chest, then the hips, and the feet step round in one pivot for up to about 180 degrees (#984), or round the hips in place where someone stands across the pivot's arc (#1308).
 
+<!-- example: examples/docs/first_walk.ae#hurt -->
+```aether
+character.hurt(hero, 0, 0.5)             // the left leg bears half its load from now on: it limps
+limped = steps(e, hero, m, 240, core.vec3(0.0 - 1.2, 0.0, 0.0), still)
+character.hurt(hero, 0, 1.0)             // and is sound again
+```
+
+A leg that hurts is spared on whatever gait plays, with no limping take ([character.md](character.md), "A hurt leg").
+
 ## What it did
 
 The program prints what `ae3d.metrics` read off the drawn skeleton ([measuring.md](measuring.md)). Run on 2026-11-19 at `bea4c991`:
