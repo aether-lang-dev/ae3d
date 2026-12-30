@@ -88,9 +88,29 @@ one pose, whatever its phase. A mesh that lost its skin by mistake is therefore
 drawn, standing as its vertices are; one that reaches outside the sphere the
 bank's poses stay in, as a mesh in a bind pose of another size or turn does, is
 refused (`core.instance_lod_refusal()`). A crowd that sits, stands or waits takes a still level well; one that walks would
-slide there, and its motion vectors leave the walk out. Seen as a jump, the
+slide there, and its motion vectors leave the walk out. How far off that may be
+is below. Seen as a jump, the
 change is faded as any level's (`core.model_set_instance_lod_fade`). A level is
 still by its mesh alone, so posed levels may come before it.
+
+From how far (#2183), for a figure of 1.8 m, a lens of 45 degrees and 1080 lines;
+for another, by its height on the screen:
+
+| The crowd | A still level from | Its height there | What is lost |
+|---|---|---|---|
+| sits, stands, waits | 70 m | 33 pixels | a hand's sway, a pixel in all |
+| walks | 200 m | 12 pixels | legs a pixel wide or less; the feet are 6 pixels from where they should be at most, and each goes on by 0.4 a frame |
+
+![Walkers 100 m off (above) and 200 m off (below): posed on the left, one still level on the right](images/still-walk.webp)
+
+*The same walkers, posed (left) and at a still level (right), five times as large
+at 100 m and ten times at 200.*
+
+A still of a walk does not tell the two apart at 200 m, and at 100 only by the
+legs being alike. Moving, a walker looked at alone against bare ground does: at
+200 m 44 pixels of it still go through more than 20 levels of 255 in a cycle, at
+100 m 159. Among others it is not picked out. Nearer than that a walking crowd
+keeps its posed levels.
 
 The same 4,000 people as below, their two levels posed or standing still
 (`benchmarks/bench_posed_levels`, RTX 4070 Ti, 1920x1080, 4x MSAA, the sun's
