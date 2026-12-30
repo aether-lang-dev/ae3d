@@ -149,8 +149,10 @@ grass.grass_field_free(e, f)
 - **In the rain** (#2196). Where the scene is wet (`engine.set_wetness`, the
   weather's) the blades darken by the rule of any surface that takes water in and
   by one porosity with the ground they grow on, 1 as made: wet through, a dark
-  green keeps about half its light. All of a blade is as wet as level ground,
-  however it stands. `grass_field_set_porosity(f, 0.7)` keeps three tenths of the
+  green keeps about half its light. A blade is as wet as level ground, whatever
+  it stands on: bare ground on a slope is less so, by the square of its normal's
+  height, so on a slope of 30 degrees the ground is three quarters wet and its
+  grass all of it, and the grass is the darker there. `grass_field_set_porosity(f, 0.7)` keeps three tenths of the
   water on the blades' upper sides, where the sky and the lights shine in it as
   they do in a wet road's film: lawns glisten toward a low sun. They are then
   lighter than ground of porosity 1. A third number says how rough that water is
