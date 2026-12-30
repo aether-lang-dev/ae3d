@@ -526,7 +526,11 @@ not bodies at all but a model each, stepped with the world.
   misses. `vehicle.set_speed_limiter(v, m_s)` holds a road speed by the
   same cut, as a pit lane's limiter does with the foot flat; 0 is none. It
   cuts nothing `LIMITER_BAND` (0.5 m/s) under its speed, everything at it
-  and in proportion between, so a car comes up to it and not past it. It
+  and in proportion between, so a car comes up to it and not past it. Where
+  one step at full pull gains more than the band, the band is that gain. The
+  speed it goes by is `vehicle.rolled_speed(v)`: what the car comes to once
+  its driven wheels and engine roll with it, since wheels that slip carry
+  speed the road has not had yet. It
   cuts and never brakes: faster than its speed, or downhill, a car is
   slowed by its drag and its engine alone. `vehicle.engine_cut(v)` is the
   share that misses now, the greater of the two. With `engine_throttle`
@@ -1402,6 +1406,18 @@ where it was taken: no speed up or down is left of it. Until its first move of
 either kind the world stands a character where it is, under gravity;
 `character_drive(controller)` says that something moves it from now on, for one
 put in the air before that first move (a peer's copy of a figure mid-vault).
+
+What a character carries is met by the world too:
+`character_set_load(controller, a, b, radius)` gives the controller a second
+capsule from `a` to `b`, in the object's own axes from the feet, so it turns as
+the figure does. A walker with a box before the chest stops with the box at the
+wall, a turn beside one moves it off as far as the box needs, and
+`character_reach` says how far it can go with it. Where there is no room for
+both, the figure's own capsule stays out of the walls and the box is left in
+them, for [`ae3d.beside`](motion/ikrig.md) to draw in. A radius of 0 puts it
+down. The thing's own collider is let through with `character_pass_object`.
+`tests/test_carried_load.ae` walks a box at a wall, turns one beside a wall and
+takes one through a door.
 
 The mover is Box3D's, driven the way its documentation lays out (`reference/box3d/docs/character.md` in aephysics):
 - cast the capsule along what is left of the move and move as far as the world allows;
