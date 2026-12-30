@@ -533,11 +533,21 @@ not bodies at all but a model each, stepped with the world.
   for no more than 0.3 m of road to pass between two (a contact patch's
   length) and for the hop to turn no more than 0.62 rad in one. Through the
   step the chassis answers (below).
-  Give the
-  chassis body the sprung mass (the car's less four unsprung): the wheels
-  weigh on their own tyres. `wheel(v, k).deflection` is the squeeze, for
-  drawing the tyre. Unset, a wheel meets the road as a rigid radius, as
-  before, to the bit. It costs about 2.4 µs a wheel a step.
+  **Mass contract (#2233).** Give the body the complete car's mass,
+  centre and inertia tensor, including every attached wheel. Callers
+  that used to subtract the unsprung mass must include it again. Set
+  each spring's static compression from the load it supports above the
+  wheel. The tyre supports the full corner load. A 600 kg car with four
+  20 kg hubs still accelerates as 600 kg along the road. In heave its
+  springs support 520 kg. The solver projects each wheel's independent
+  travel onto heave, pitch and roll in the car's frame and solves the
+  three responses together, including asymmetric corners. The vehicle
+  uses that response during tyre substeps and applies its mean reaction
+  in the world step. Removing a wheel removes its contribution on the
+  next step. A caller that detaches the wheel as a body must remove
+  that mass and inertia from the chassis once, as `ae3d.car` does.
+  `wheel(v, k).deflection` gives the squeeze for drawing. With tyre
+  ride disabled the wheel continues to use its rigid radius.
 
   Stepped at a game's 1/60 s it holds (#1310). Before, the road was met
   by one ray a step, its rise carried on from the step before, and each
@@ -713,7 +723,7 @@ Held to numbers (`tests/test_tyre.ae`, `test_vehicle.ae`, `test_car.ae`,
   the whole car; held and dropped 2 mm, a front wheel hops at 23.345 Hz
   where sqrt((k_t + k_s) / m_u) / 2 pi gives 23.337; at 30 m/s down 200 m
   of an ISO 8608 class A road (2.8 mm rms) the chassis's vertical
-  acceleration is 1.91 m/s² rms against 2.04 from a pitch-plane car (heave,
+  acceleration is 1.97 m/s² rms against 1.98 from a pitch-plane car (heave,
   pitch and two unsprung masses) integrated beside it; a restored car steps
   on to the bit. Without it, `test_vehicle` reads the same to the digit.
 - **The ground it stands on** (#1692): each tyre reads the velocity of the

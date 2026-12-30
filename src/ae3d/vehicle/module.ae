@@ -31,10 +31,10 @@
 //   the chassis gets; the wheel hops at sqrt((k_t + k_s) / m_u) / 2 pi.
 //   The road under it is the ray's, rising or falling at the rate the
 //   ray's distance changed over the step before. Unset, the wheel meets
-//   the road as a rigid radius, as before. Set, the chassis body is the
-//   sprung mass alone (the car's less its corners' unsprung): the wheels
-//   weigh on their own tyres, as a real car's do, and the car heaves on
-//   its sprung mass.
+//   the road as a rigid radius, as before. In both modes give the body
+//   the whole car's mass, centre and inertia, wheels included (#2233).
+//   Ride removes only the wheels' independent motion along the struts
+//   from the chassis response. They still travel and turn with the car.
 //
 //   Aero: drag and lift areas (Cd A and Cl A, m squared, downforce
 //   positive), the downforce split front and rear by the centre of
@@ -376,6 +376,16 @@ struct Answer {
     inv_inertia: Matrix3
     force: Vec3
     torque: Vec3
+}
+
+// The body's independent response along the struts (#2233). Coordinates
+// are heave, rotation about the car's right axis, rotation about its nose.
+struct RideMass {
+    right: Vec3
+    nose: Vec3
+    gravity: Vec3
+    reaction: Matrix3
+    sum: Vec3
 }
 
 struct Vehicle {
@@ -1819,11 +1829,14 @@ step_own(v: *Vehicle, dt: float) {
         k = k + 1
     }
     steps = s.sub_steps
-    if ride_start(v, xf, grounds, mounts, up, dt) { steps = ride_steps(v, xf, dt) }
+    rides = ride_start(v, xf, grounds, mounts, up, dt)
+    if rides { steps = ride_steps(v, xf, dt) }
 
     // Aero, at the air's speed along the car and the ride height, each
     // share kept in the air it moves through.
-    weight = math.mul_sv(dynamics.body_get_mass(body) * dynamics.body_get_gravity_scale(body), physics_world.get_gravity(v.world))
+    gravity = physics_world.get_gravity(v.world)
+    scale = dynamics.body_get_gravity_scale(body)
+    weight = math.mul_sv(dynamics.body_get_mass(body) * scale, gravity)
     answer = Answer { centre: centre, up: up, inv_mass: 0.0, inv_inertia: math.mat3_zero(), force: weight, torque: math.vec3_zero() }
     // A chassis a game holds or carries (kinematic) answers nothing.
     if dynamics.body_get_type(body) == dynamics.BODY_DYNAMIC {
@@ -1896,18 +1909,37 @@ step_own(v: *Vehicle, dt: float) {
     }
 
     // The wheels and the drivetrain, sub-stepped.
+    response = RideMass { right: math.vec3_zero(), nose: ahead, gravity: math.vec3_zero(),
+                          reaction: math.mat3_zero(), sum: math.vec3_zero() }
+    if rides {
+        response.right = math.cross(ahead, up)
+        response.gravity = math.mul_sv(scale, gravity)
+        if answer.inv_mass > 0.0 {
+            // Every mass falls alike. Solve the coupled response to the
+            // non-gravitational loads, then integrate free fall once.
+            answer.force = math.sub(answer.force, weight)
+            response.reaction = ride_response(v, &answer, response.right, ahead)
+        }
+    }
     h = dt / (steps as float)
     spin_before = v.engine_spin
     sub = 0
     heard = 0.0
     while sub < steps {
-        wheels_substep(v, &answer, sub, h)
+        wheels_substep(v, &answer, sub, h, if rides { &response } else { null })
         heard = heard + load_now(v)
         if v.blip_left > 0.0 { v.blip_left = v.blip_left - h }
         sub = sub + 1
     }
     v.heard = heard / (steps as float)
     ride_end(v, dt, steps)
+    if rides && answer.inv_mass > 0.0 {
+        // Apply the same mean reaction that changed the contact speeds
+        // inside this step. The ground still receives the tyre load.
+        mean = math.mul_sv(1.0 / (steps as float), response.sum)
+        dynamics.body_apply_force_to_center(body, math.mul_sv(mean.x, up), true)
+        dynamics.body_apply_torque(body, math.add(math.mul_sv(mean.y, response.right), math.mul_sv(mean.z, ahead)), true)
+    }
 
     // Reaction to the change of crank speed (#1844). Take the net
     // change over all the substeps: the clutch can pass some or all
@@ -2002,7 +2034,7 @@ step_own(v: *Vehicle, dt: float) {
 // between two sub-steps' grounds less the mount's own. The sub-steps are as
 // many as ride_steps asks. `grounds`: each ray's ground below its mount at
 // the step's start; `mounts`: each mount's speed along the up then. Each
-// wheel weighs its mass under GRAVITY along `up`'s share of the vertical.
+// wheel follows the world's gravity projected onto its strut.
 // Integrated semi-implicitly (the speed, then the place by it), the strut's
 // ends held to its travel: met, the wheel goes on with the chassis. Their
 // means are the tyres' loads and the struts' pushes; the strut's length, the
@@ -2074,14 +2106,50 @@ ride_push(v: *Vehicle, k: int, i: int, h: float) -> (float, float) {
     return f, bear
 }
 
+// At a mount r from the centre, a unit strut force gives the heave
+// force and two moments p = (1, (r x up).right, (r x up).nose).
+// Conversely p.a is its acceleration under those three body motions.
+// The wheel has that motion in the rigid body's inertia but accelerates
+// independently along its strut. Its vertical inertia m p p^T therefore
+// leaves the rigid response. With H the sum of these terms and D the
+// whole body's inverse inertia in these coordinates, solve
+//
+//     a = a_rigid + D H a,   reaction = H (I - D H)^-1 a_rigid.
+//
+// Compute the matrix once per pose. This retains the off-diagonal
+// heave/rotation terms for unequal corners, including a missing wheel.
+// A hub's distance along the strut drops out of its moment arm.
+ride_response(v: *Vehicle, a: *Answer, right: Vec3, nose: Vec3) -> Matrix3 {
+    held = math.mat3_zero()
+    for k in 0..WHEELS {
+        c = spec_corner(v.spec, k)
+        if riding_at(v, k, c) {
+            arm = math.cross(math.sub(wheel_of(v, k).mount_at, a.centre), a.up)
+            p = math.vec3(1.0, math.dot(arm, right), math.dot(arm, nose))
+            m = math.mul_sv(c.unsprung, p)
+            held.cx = math.add(held.cx, m)
+            held.cy = math.add(held.cy, math.mul_sv(p.y, m))
+            held.cz = math.add(held.cz, math.mul_sv(p.z, m))
+        }
+    }
+    pitch = math.mul_mv(a.inv_inertia, right)
+    roll = math.mul_mv(a.inv_inertia, nose)
+    gives = Matrix3 {
+        cx: math.vec3(a.inv_mass, 0.0, 0.0),
+        cy: math.vec3(0.0, math.dot(right, pitch), math.dot(nose, pitch)),
+        cz: math.vec3(0.0, math.dot(right, roll), math.dot(nose, roll))
+    }
+    return math.mul_mm(held, math.invert_matrix(math.sub_mm(math.mat3_identity(), math.mul_mm(gives, held))))
+}
+
 // Riding wheel k moved over a sub-step of `h` by its strut's push and its
-// tyre's load `bear`, its mount having gained `gained` m/s along `up`.
-ride_move(v: *Vehicle, k: int, bear: float, gained: float, up: Vec3, h: float) {
+// tyre's load `bear`, its mount having gained `gained` m/s along the strut.
+ride_move(v: *Vehicle, k: int, bear: float, gained: float, gravity: float, h: float) {
     c = spec_corner(v.spec, k)
     w = wheel_of(v, k)
     lengths = (v.lengths as float[])[0..WHEELS]
     w.mount_speed = w.mount_speed + gained
-    w.rise = w.rise + h * ((bear - w.strut_now) / c.unsprung - GRAVITY * up.y)
+    w.rise = w.rise + h * ((bear - w.strut_now) / c.unsprung + gravity)
     length = lengths[k] + h * (w.mount_speed - w.rise)
     if length < 0.0 {
         length = 0.0
@@ -2284,7 +2352,7 @@ strut_push(v: *Vehicle, k: int) -> float {
 // slips, the wheels' and the engine's spin under them and the drivetrain's
 // couplings, the slips relaxed toward the new spin and the speed the chassis
 // has by then under them and the rest of the step's forces (`a`).
-wheels_substep(v: *Vehicle, a: *Answer, i: int, h: float) {
+wheels_substep(v: *Vehicle, a: *Answer, i: int, h: float, ride: *RideMass) {
     s = v.spec
     force = a.force
     torque = a.torque
@@ -2348,7 +2416,16 @@ wheels_substep(v: *Vehicle, a: *Answer, i: int, h: float) {
         k = k + 1
     }
     // The chassis answers, and each contact goes on with it.
+    if ride != null && a.inv_mass > 0.0 {
+        spin = math.mul_mv(a.inv_inertia, torque)
+        base = math.vec3(a.inv_mass * math.dot(force, a.up), math.dot(spin, ride.right), math.dot(spin, ride.nose))
+        reaction = math.mul_mv(ride.reaction, base)
+        ride.sum = math.add(ride.sum, reaction)
+        force = math.add(force, math.mul_sv(reaction.x, a.up))
+        torque = math.add(torque, math.add(math.mul_sv(reaction.y, ride.right), math.mul_sv(reaction.z, ride.nose)))
+    }
     gained_v = math.mul_sv(a.inv_mass * h, force)
+    if ride != null && a.inv_mass > 0.0 { gained_v = math.add(gained_v, math.mul_sv(h, ride.gravity)) }
     gained_w = math.mul_sv(h, math.mul_mv(a.inv_inertia, torque))
     k = 0
     while k < WHEELS {
@@ -2356,7 +2433,7 @@ wheels_substep(v: *Vehicle, a: *Answer, i: int, h: float) {
         c = spec_corner(s, k)
         if riding_at(v, k, c) {
             gained = math.add(gained_v, math.cross(gained_w, math.sub(w.mount_at, a.centre)))
-            ride_move(v, k, w.reading.load, math.dot(gained, a.up), a.up, h)
+            ride_move(v, k, w.reading.load, math.dot(gained, a.up), math.dot(ride.gravity, a.up), h)
         }
         if w.reading.contact {
             gained = math.add(gained_v, math.cross(gained_w, math.sub(w.reading.point, a.centre)))
