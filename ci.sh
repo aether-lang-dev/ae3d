@@ -401,6 +401,14 @@ if [ "${1:-}" = --list-workload ]; then
     exit 0
 fi
 
+# Settings exercises the platform bindings used by the shared library.
+# In run 52754440029 a missing export invalidated the library. All six
+# Linux shards spent their 54 minutes rebuilding from source. Detect the
+# same error in the type checker before building the library or its users.
+if [ "${GITHUB_ACTIONS:-}" = true ]; then
+    ae check tests/test_settings.ae || exit 1
+fi
+
 # A suite, example or benchmark that hangs should fail this step by name rather
 # than stall the job until the runner's own six-hour limit: one did, on Linux,
 # for three and a half hours, and the log said nothing at all. Not every
