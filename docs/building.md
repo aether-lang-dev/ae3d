@@ -136,7 +136,7 @@ cflags = "-ffp-contract=off"
 ```
 
 ae3d exports `src/ae3d` (`[package] modules`), so `import ae3d.core` resolves
-with no `--lib`. A game that imports `ae3d.scene2d` names ae2d the same way
+with no `--lib`. A game that imports `ae3d.scene2d` or `ae3d.aevg` names ae2d the same way
 (`"github.com/aether-lang-dev/ae2d" = "0.1.0"`, patched to
 `ext/ae3d/deps/ae2d`); one that does not needs nothing of it. Two lines restate what ae3d's own manifest says, because a
 dependency's manifest does not reach its consumer: the aephysics dependency
