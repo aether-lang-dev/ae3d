@@ -4,9 +4,9 @@
 [ae2d](https://github.com/aether-lang-dev/ae2d) scene. ae2d is a package of
 its own (the submodule `deps/ae2d`): a picture held as records, and a
 rasteriser that turns the records into pixels on the CPU. It imports nothing
-but Aether's standard library. aether-ui's AeVG can draw with
-the same package (its own renderer, `AETHER_UI_VG=own`), and then a page is
-the same pixels in a window there and here. Neither aether-ui nor ae3d
+but Aether's standard library. AeVG, the drawing language in the same
+repository, can draw with it here (below) and in an aether-ui window (its own
+renderer, `AETHER_UI_VG=own`), the same pixels in both. Neither aether-ui nor ae3d
 depends on the other. <https://aether-lang-dev.github.io/ae2d/> shows it.
 
 It is not the HUD. `ae3d.hud` and `hudvg` are the engine's overlay and stay
@@ -166,11 +166,56 @@ triangles that meet without gaps and never cover a place twice.
 `examples/page_shapes.ae` has a label round a can, a compass coming apart, a
 flag, a box with a page on each face and a floor of forty-nine pages.
 
-## A picture from an SVG, with no SVG loader here
+## Drawn in AeVG's words
 
-ae3d has no SVG reader and does not need one. aether-ui's `apps/svg_bake`
-reads the SVG with AeVG's loader and writes Aether source that imports only
-`ae2d.scene`:
+```aether
+import vg (rect, circle, g, text, fill, transform, bind_fill, bind_text, on_click)
+import ae3d.aevg
+
+sign = aevg.new(e, 512, 256)                   // once the engine has started
+aevg.draw(sign) {
+    rect(0, 0, 512, 256) { fill("#101820") }
+    g() {
+        transform("translate(256 128)")
+        circle(0, 0, 60) {
+            bind_fill() callback { return door_colour() }
+            on_click() callback |x: float, y: float| { door_open() }
+        }
+        text(80, 8, "") { fill("#fff"); bind_text() callback { return "${floor}" } }
+    }
+}
+scene2d.screen(aevg.page(sign), monitor)       // or paint, show, or pageshapes.new(aevg.page(sign), 2.0)
+
+aevg.update(sign)                              // every frame
+scene2d.refresh(aevg.page(sign))
+```
+
+AeVG is a drawing language in ae2d's repository (`deps/ae2d/vg`): SVG's shapes
+and groups as Aether, each with what it is bound to and what a click on it does
+in its own block. `ae3d.aevg` puts such a drawing on a page. `draw` is called
+once. `update` reads the bindings, moves the animations on and gives the page
+its shapes again; what is as it was is not drawn or sent again.
+
+`aevg.pointer(sign, hit, x, y, pressed)` takes what `scene2d.point` answers, or
+`pageshapes.at`, and the click, the hover or the drag goes to the shape there.
+`wheel`, `key` and `on_key` are the rest of the input, `cursor` the pointer a
+shape asks for.
+
+The page's items are the drawing's: one put there by hand goes at the next
+update. A text that names no family is in the system's serif face, as in SVG;
+`vg.use_font` gives the program's own for all of them. `vg.icon_open` reads an
+SVG as the program runs, and `icon` places it. Nothing of aether-ui comes with
+any of this. `examples/aevg_panel.ae` is a panel worked with the mouse, on a
+slab and on a flag; `tests/test_aevg.ae` holds the page to AeVG's own picture,
+byte for byte.
+
+A program that does not import `ae3d.aevg` has none of it built in.
+
+## A picture from an SVG, baked
+
+A picture that never changes need not be read as the program runs. aether-ui's
+`apps/svg_bake` reads the SVG with AeVG's loader and writes Aether source that
+imports only `ae2d.scene`:
 
     svg_bake compass.svg compass module.ae 512
 
