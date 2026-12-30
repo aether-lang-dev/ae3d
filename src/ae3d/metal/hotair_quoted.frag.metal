@@ -26,21 +26,23 @@ struct ae_Params {
     char ae_pad1[12];
     float4 look;
     float4 grain;
+    float4 eddies;
     float2 texel;
     char ae_pad2[8];
     float4x4 view_projection;
     HotAir air;
 };
-static_assert(sizeof(ae_Params) == 2288, "ae_Params: std140");
+static_assert(sizeof(ae_Params) == 2304, "ae_Params: std140");
 static_assert(__builtin_offsetof(ae_Params, inv_view_projection) == 0, "ae_Params.inv_view_projection: std140");
 static_assert(__builtin_offsetof(ae_Params, view_pos) == 64, "ae_Params.view_pos: std140");
 static_assert(__builtin_offsetof(ae_Params, layer) == 80, "ae_Params.layer: std140");
 static_assert(__builtin_offsetof(ae_Params, mirage) == 96, "ae_Params.mirage: std140");
 static_assert(__builtin_offsetof(ae_Params, look) == 112, "ae_Params.look: std140");
 static_assert(__builtin_offsetof(ae_Params, grain) == 128, "ae_Params.grain: std140");
-static_assert(__builtin_offsetof(ae_Params, texel) == 144, "ae_Params.texel: std140");
-static_assert(__builtin_offsetof(ae_Params, view_projection) == 160, "ae_Params.view_projection: std140");
-static_assert(__builtin_offsetof(ae_Params, air) == 224, "ae_Params.air: std140");
+static_assert(__builtin_offsetof(ae_Params, eddies) == 144, "ae_Params.eddies: std140");
+static_assert(__builtin_offsetof(ae_Params, texel) == 160, "ae_Params.texel: std140");
+static_assert(__builtin_offsetof(ae_Params, view_projection) == 176, "ae_Params.view_projection: std140");
+static_assert(__builtin_offsetof(ae_Params, air) == 240, "ae_Params.air: std140");
 
 struct ae_hotair_in {
     float2 uv [[user(locn0)]];
@@ -81,6 +83,36 @@ static float ae3d_shaders_composite_haze_noise(float2 p) {
     return mix(mix(ae3d_shaders_composite_haze_hash(i), ae3d_shaders_composite_haze_hash(i + float2(1.0, 0.0)), f.x), mix(ae3d_shaders_composite_haze_hash(i + float2(0.0, 1.0)), ae3d_shaders_composite_haze_hash(i + float2(1.0, 1.0)), f.x), f.y);
 }
 
+static float2 ae3d_shaders_hotair_eddy_ripple(float2 at, float reach, float lens, float largest, float pixel, float2 gone) {
+    float least = lens * 0.8;
+    float level_ = log2(reach / least);
+    float top = floor(level_);
+    float cells = exp2(top + 1.0);
+    float rise = level_ - top;
+    float octave = top;
+    float2 sum = float2(0.0, 0.0);
+    float weight = 0.0;
+    int j = 0;
+    while (j < 12) {
+        float size = reach / cells;
+        float far = size / (largest * 0.175);
+        if (far > 2.6 && j > 0) {
+            break;
+        }
+        float share = rise * exp(log2(size / lens) * -0.2079 - far * far);
+        float2 q = (at + float2(gone.x + gone.y * 0.35 * cos(octave * 2.4), gone.y)) * cells + float2(octave * 37.17);
+        float seen = clamp(1.0 / (cells * pixel) - 1.0, 0.0, 1.0);
+        float2 n = float2(ae3d_shaders_composite_haze_noise(q), ae3d_shaders_composite_haze_noise(q + float2(17.3, 5.9))) - float2(0.5);
+        sum = sum + n * (sqrt(share) * seen);
+        weight = weight + share;
+        cells = cells * 0.5;
+        rise = 1.0;
+        octave = octave - 1.0;
+        j = j + 1;
+    }
+    return sum / sqrt(max(weight, 0.000001));
+}
+
 static float2 ae3d_shaders_hotair_air_ripple(float2 q, float finer) {
     float2 coarse = float2(ae3d_shaders_composite_haze_noise(q), ae3d_shaders_composite_haze_noise(q + float2(17.3, 5.9)));
     float2 p = q * 2.0 + float2(41.7, 23.1);
@@ -107,6 +139,7 @@ fragment ae_hotair_frag_out ae_hotair_fragment(
     constant float& mirage = ae_params.mirage;
     constant float4& look = ae_params.look;
     constant float4& grain = ae_params.grain;
+    constant float4& eddies = ae_params.eddies;
     constant float2& texel = ae_params.texel;
     constant float4x4& view_projection = ae_params.view_projection;
     constant HotAir& air = ae_params.air;
@@ -121,11 +154,16 @@ fragment ae_hotair_frag_out ae_hotair_fragment(
         float start = view_pos.y - layer.x;
         float end = start + dir.y * reach;
         float hot = ae3d_shaders_hotair_layer_length(start, end, reach, layer.y);
-        float2 at = float2((uv.x * 2.0 - 1.0) * look.x + look.z, (1.0 - uv.y * 2.0) * look.y + look.w) * grain.x;
+        float2 angle = float2((uv.x * 2.0 - 1.0) * look.x + look.z, (1.0 - uv.y * 2.0) * look.y + look.w);
+        float2 at = angle * grain.x;
         float graze = 0.0 - dir.y;
         float2 ripple = float2(0.0, 0.0);
         if (hot > layer.w || graze > 0.0 && graze < mirage * 1.3) {
-            ripple = ae3d_shaders_hotair_air_ripple(float2(at.x * 0.5 - grain.w, at.y - grain.z), grain.y);
+            if (eddies.x > 0.0) {
+                ripple = ae3d_shaders_hotair_eddy_ripple(angle, max(reach, 1.0), eddies.x, eddies.y, 2.0 * look.y * texel.y, float2(0.0 - eddies.z, 0.0 - eddies.w));
+            } else {
+                ripple = ae3d_shaders_hotair_air_ripple(float2(at.x * 0.5 - grain.w, at.y - grain.z), grain.y);
+            }
         }
         float wander = layer.z * sqrt(max(hot - layer.w, 0.0) * 0.01) * 4.5;
         offset = float2(ripple.x * wander / (2.0 * look.x), ripple.y * wander / (2.0 * look.y));

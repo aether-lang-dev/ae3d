@@ -2570,6 +2570,20 @@ engine.set_hot_source(e, slot, foot, top, 0.12, 1.0, clock)
   less than `start` metres (20) moves at all. The ripple belongs to the
   directions it is seen in, not to the screen, so it stays put as the camera
   turns, and it rises and goes with the wind.
+  How wide the ripple is belongs to the lens: what crosses the air less than its
+  opening apart sways as one. Give it, and one picture has small ripples far off
+  and large ones nearer:
+
+  ```ae
+  engine.set_hot_ground(e, 0.0, 0.5, 0.35, 20.0, 0.1, 5.0)   // seen through a 0.1 m lens, eddies up to 5 m
+  ```
+
+  The share two points' wander has in common then follows the law the wander's
+  size comes from (Kolmogorov's spectrum, the tilt over a round opening) within
+  0.05: with eddies up to 50 openings it is 0.75 half an opening apart, 0.48 at
+  one, 0.25 at two and nothing at ten. Cells under two pixels, a wide lens's far
+  ground, bend nothing. Without an opening the ripple is about 14 pixels wide at
+  every distance.
 - **The mirage.** Under `sqrt(2 (n - 1) dT / T)` of grazing, 7 thousandths of a
   radian at 30 degrees, the hot layer bends a ray back up: the far road shows
   the sky and what stands beyond it upside down, as if wet. It mirrors the
