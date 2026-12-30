@@ -2122,6 +2122,9 @@ if [ -n "${CI:-}" ]; then
     export AE3D_BENCH_FRAMES="${AE3D_BENCH_FRAMES:-10}"
     export AE3D_BENCH_CROWD="${AE3D_BENCH_CROWD:-4096}"
     export AE3D_BENCH_RECORD_WARM="${AE3D_BENCH_RECORD_WARM:-2}"
+    # Recording the full street twice at 1080p took over 300 s on llvmpipe.
+    # Keep all draws and frames, at the examples' 320 by 180 for this run.
+    export AE3D_BENCH_RECORD_DIVISOR="${AE3D_BENCH_RECORD_DIVISOR:-6}"
     export AE3D_BENCH_BLOCKS="${AE3D_BENCH_BLOCKS:-1}"
 fi
 if [ -n "${smoke_library:-}" ] && [ -n "${smoke_targets:-}" ]; then
