@@ -215,6 +215,7 @@ struct Draw {
     int last_places;
     int shelter;
     float shelter_fall;
+    int apart;
     vec4 streak;
     vec4 drift_low;
     vec4 drift_size;
@@ -2120,9 +2121,9 @@ vec4 ae3d_shaders_lit_occlusion_read(vec2 uv, float w) {
     return abs(found.y - w) > 0.05 * w ? vec4(0.0) : vec4(vec3(found.x, found.z, found.w), 1.0);
 }
 
-vec2 ae3d_shaders_lit_screen_occlusion() {
+vec2 ae3d_shaders_lit_screen_occlusion(bool apart) {
     vec4 clip_prev = eye.history >= 2 ? ClipNow : ClipPrev;
-    if (eye.history == 0 || clip_prev.w <= 0.0) {
+    if (eye.history == 0 || eye.history >= 2 && apart || clip_prev.w <= 0.0) {
         return vec2(1.0);
     }
     vec2 uv = clip_prev.xy / clip_prev.w * 0.5 + vec2(0.5);
@@ -3402,7 +3403,7 @@ void main() {
             lo = lo + lit * shade;
         }
     }
-    if (world.ray_occlusion > 0.0 && (eye.history < 3 || blend_kind != 0)) {
+    if (world.ray_occlusion > 0.0 && (eye.history < 3 || blend_kind != 0 || draw.apart == 1)) {
         float hidden = 0.0;
         if (traced && (draw.points == 0 || blend_kind == 0)) {
             hidden = ae3d_shaders_lit_ray_occluded();
@@ -3413,7 +3414,7 @@ void main() {
         }
         baked = min(baked, clamp(1.0 - world.ray_occlusion_strength * shut_in, 0.0, 1.0));
     }
-    vec2 by_screen = ae3d_shaders_lit_screen_occlusion();
+    vec2 by_screen = ae3d_shaders_lit_screen_occlusion(blend_kind != 0 || draw.apart != 0);
     float shut = eye.history == 3 ? min(baked, min(by_screen.x, by_screen.y)) : baked * by_screen.x;
     vec4 bounce = vec4(0.0);
     float bounce_reach = 65504.0;

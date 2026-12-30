@@ -54,7 +54,8 @@ struct Draw {
     int last_places;
     int shelter;
     float shelter_fall;
-    char ae_pad0[12];
+    int apart;
+    char ae_pad0[8];
     float4 streak;
     float4 drift_low;
     float4 drift_size;
@@ -89,6 +90,7 @@ static_assert(__builtin_offsetof(Draw, streak_rest) == 260, "Draw.streak_rest: s
 static_assert(__builtin_offsetof(Draw, last_places) == 264, "Draw.last_places: std140");
 static_assert(__builtin_offsetof(Draw, shelter) == 268, "Draw.shelter: std140");
 static_assert(__builtin_offsetof(Draw, shelter_fall) == 272, "Draw.shelter_fall: std140");
+static_assert(__builtin_offsetof(Draw, apart) == 276, "Draw.apart: std140");
 static_assert(__builtin_offsetof(Draw, streak) == 288, "Draw.streak: std140");
 static_assert(__builtin_offsetof(Draw, drift_low) == 304, "Draw.drift_low: std140");
 static_assert(__builtin_offsetof(Draw, drift_size) == 320, "Draw.drift_size: std140");

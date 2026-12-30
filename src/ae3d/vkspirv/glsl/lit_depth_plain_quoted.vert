@@ -36,6 +36,7 @@ struct Draw {
     int last_places;
     int shelter;
     float shelter_fall;
+    int apart;
     vec4 streak;
     vec4 drift_low;
     vec4 drift_size;

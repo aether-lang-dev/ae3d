@@ -4324,6 +4324,11 @@ under a panel of 8,192 triangles or more showed through it as a dark block.
 `tests/test_cluster_prepass` holds the picture to the one of the mesh drawn
 whole, and `benchmarks/bench_cluster_prepass` times it.
 
+What is left out takes no reading of the occlusion worked out from that depth,
+which is of whatever lies behind it (#2134). A model that is cut, faded,
+sectioned or wounded, and glass, trace their own by ray where occlusion is by
+ray; a crowd, an impostor, points and the foreground have none.
+
 A masked model is still drawn on its own, not merged with others of its
 mesh and material: each has its own mask texture, read at its own place in
 its UV space, and a merged draw binds one texture and carries a matrix a
