@@ -384,6 +384,15 @@ validation_targets() {
         echo "$name"
     done
 }
+# A throwaway: overlap queries of many copies (#2005), one Linux leg.
+case "$(uname -s) $TIER:$SHARD" in
+    Linux*" suites:0/6") ;;
+    *) echo "nothing to do on this runner"; exit 0 ;;
+esac
+suite_sources() { for t in test_overlap test_instances test_instance_positions test_instance_streams test_instance_uploads test_instance_cull test_instance_lod test_instance_draw_count test_shared_bounds test_geometry test_airgrid test_weather test_shelter test_rain_rings test_posed_levels test_crowd_render test_gltf_crowd test_pick_crowd test_cluster_cut; do echo "tests/$t.ae"; done; }
+validation_targets() { :; }
+benchmark_sources() { :; }
+
 
 if [ "${1:-}" = --list-validation ]; then
     if in_tier suites; then validation_targets "$(suite_sources)"; fi
@@ -1396,6 +1405,33 @@ if [ -s "$BUILD_DIR/runs" ]; then
 fi
 
 fi
+
+step "what the suite said"
+./build/test_overlap
+step "the new checks against rules left out"
+rule_out() { # NAME FILE SCRIPT
+    cp "$2" build/kept.txt
+    sed -i "$3" "$2"
+    if cmp -s "$2" build/kept.txt; then fail "$1 (nothing changed)"; return; fi
+    if ! ./build.sh tests/test_overlap.ae "$1" >build/$1.log 2>&1; then fail "$1 (build)"; tail -n 20 build/$1.log
+    elif ./build/$1 >build/$1.out 2>&1; then fail "$1 passed: its checks prove nothing"
+    else pass "$1 fails, as it has to"; fi
+    grep -E "FAIL|such a query" build/$1.out | head -12
+    cp build/kept.txt "$2"
+}
+O=src/ae3d/overlap/module.ae
+C=src/ae3d/core/module.ae
+rule_out no_sphere $O 's/if all.w >= 0.0 \&\& !reaches/if false \&\& !reaches/'
+rule_out no_clusters $O 's/if clusters != null {/if false {/'
+rule_out stale_clusters $C 's/m.instances == null || m.places_updated || m.drift_size.x/m.instances == null || m.drift_size.x/'
+rule_out any_shape $C 's/ || !geometry.clusters_fitted(c, shape) {/ {/'
+rule_out old_sphere $C 's/if travels || !geometry.inst_fitted(m.instances, shape) {/if travels {/'
+rule_out all_points $O 's/count = core.model_instances_shown(m)/count = geometry.inst_count(m.instances)/'
+rule_out one_cluster_short $O 's/while k < c.clusters {/while k < c.clusters - 1 {/'
+printf 'ci: %d failure(s)\n' "$failures"
+[ "$failures" -eq 0 ]
+exit
+
 
 if in_tier suites; then
 step "Vulkan under the validation layer, synchronization included"
