@@ -903,12 +903,20 @@ counts them (`car.engine_events`); given a sound (`car.sound_event(c,
 car.SHIFT, source)`) it plays it from its start:
 - **SHIFT:** the gear changed.
 - **LIMITER:** the revs reached the limiter with the throttle open, once
-  until they fall back off it.
+  until they fall back off it; or an ignition cut came in with it open
+  (`vehicle.set_speed_limiter`, `vehicle.set_ignition_cut`), once until it
+  lets go.
 - **BACKFIRE:** the throttle open past 0.7 snapped under 0.15 in one step at
   60% of the limiter's revs or more.
 
 While a gear changes and while the limiter cuts the fuel, the recorded
-engine is heard off load, as a real one is. `tests/test_car` drives a
+engine is heard off load, as a real one is. Under an ignition cut it is
+heard to miss: whole engine cycles (two turns of the crank) fire or do not,
+spread as evenly as the cut allows, so a cut of a third is every third one.
+Which cylinders a real limiter cuts, and in what order, is its maker's: this
+order is a choice. A voice a game makes itself reads the share with
+`car.chunk_cut`, beside the pedal in `car.chunk_throttle`.
+`tests/test_car` drives a
 formula car flat out in first to its 13800 rpm limiter, changes up and
 snaps the throttle shut: one limiter cut, one shift, one backfire, and no
 event before its cause.
