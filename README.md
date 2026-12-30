@@ -114,7 +114,7 @@ For a working project, start with [spinning_cube.ae](examples/spinning_cube.ae).
 
 | Area | What to try | Further reading |
 | :--- | :--- | :--- |
-| Rendering | Tune shadows, light budgets, temporal filtering and resolution in [Options](examples/options_menu.ae). | [Rendering](docs/rendering.md) · [Far trees as impostors](docs/rendering.md#impostors-of-still-models) · [Quality](docs/quality.md) · [Shader hooks](docs/lit-hooks.md) |
+| Rendering | Tune shadows, light budgets, temporal filtering and resolution in [Options](examples/options_menu.ae), or hang [mirrors](examples/mirrors.ae) in a room and a car. | [Rendering](docs/rendering.md) · [Far trees as impostors](docs/rendering.md#impostors-of-still-models) · [Mirrors](docs/rendering.md#mirrors-a-second-camera-on-a-models-glass-2119) · [Quality](docs/quality.md) · [Shader hooks](docs/lit-hooks.md) |
 | Characters | Inspect clips in the [animation viewer](tools/anim_viewer.ae) or follow a sprint on the [marked track](docs/motion/measuring.md#check-a-sprint-on-the-marked-track). | [Motion](docs/motion/README.md) · [Animation](docs/motion/animator.md) · [Crowds](docs/crowds.md) |
 | Physics | Explore rigid bodies, contacts and constraints with [aephysics](https://github.com/aether-lang-dev/aephysics). | [Physics](docs/physics.md) · [Overlap queries](docs/overlap.md) |
 | Worlds | Compare [smooth terrain](examples/smooth_terrain.ae) and [voxel terrain](examples/voxel_world.ae). | [Streaming](docs/streaming.md) · [Heightfields](docs/heightfields.md) · [Wind and grass](docs/wind-and-grass.md) |

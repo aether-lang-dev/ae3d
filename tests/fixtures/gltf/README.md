@@ -13,4 +13,8 @@ Three of Khronos' glTF sample models, committed as test fixtures only (`tests/te
 
 None of these is a face. The face fixture, a CC0 VRoid figure with eye joints and its own set of blend shapes, is in `../people/` with its terms; no face with ARKit's 52 shapes under CC0 or CC BY was found.
 
+## Pictures moved on their UVs (#2159)
+
+`texture_transform.gltf`: six quads whose materials scale, turn and move their pictures (`KHR_texture_transform`), name another UV set in it, or do none of these, and two extensions no reader has. It names no image. Written for ae3d's tests; the repository's licence.
+
 The other files here (`Fox.glb`, `arm.*`, `embedded.glb`, `humanoid.glb`, `ik_man.glb`, `sparse_*.gltf`) predate this README.

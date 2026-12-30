@@ -22,7 +22,7 @@ END = "// --- end of the generated state ---"
 SHARED = [
     "g_color_format", "g_scene_format", "g_color_space", "g_present_mode", "g_present_wanted",
     "g_present", "g_present_said", "g_depth_format",
-    "g_velocity_format", "g_samples", "g_can_capture", "g_cell", "g_view_pass", "g_motion_pass", "g_guided_passes",
+    "g_velocity_format", "g_samples", "g_can_capture", "g_cell", "g_view_pass", "g_motion_pass", "g_guided_passes", "g_lay_pass",
     "g_view_read", "g_view_read_bytes", "g_image_read", "g_image_read_bytes",
 ]
 
@@ -78,6 +78,8 @@ def block(vars_):
             lines.append("    %s = %s != 0" % (name, at))
         else:
             lines.append("    %s = %s" % (name, at))
+    # What other modules hold of the frame's targets follows them.
+    lines.append("    view_loaded()")
     lines += ["}", "", "// Every variable as a frame with nothing made has it.", "view_reset() {"]
     for name, kind, init in vars_:
         lines.append("    %s = %s" % (name, init))

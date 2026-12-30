@@ -281,8 +281,17 @@ For independent characters, `animator.set_independent_lod(a, true)`
 lets the caller predict and restore their root transforms around a
 batch of worker jobs. Only enable it when no other graph reads those
 temporary transforms and no behaviour moves the object before its
-animation turn. Parented or root-motion characters keep the serial
-path at reduced rates. Leave the option off for shared rigs.
+animation turn. Parented characters keep the serial path at reduced
+rates. Leave the option off for shared rigs.
+
+Characters moved by their takes' root motion, such as people on their
+way onto a slot, sitting down or getting up, are evaluated on the
+workers too, in three parts: their graphs on the workers, their roots'
+moves one after another on the calling thread, as a capsule goes through
+the physics world, then feet, look and hands on the workers. The poses
+are the same to the bit as on one thread (`tests/test_crew_pool.ae`,
+which prints what a step costs with `AE3D_CREW=<people>`). One under a
+parent keeps the serial path.
 
 The final pose report counts requested rates in walker-steps, including
 warmup. Protected steps are a subset of full rate. Movement and physics
