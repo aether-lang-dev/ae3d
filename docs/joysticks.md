@@ -40,7 +40,26 @@ go to rest; put back, in any port, it is itself again. `joystick.name_of`
 gives the name of one that is not plugged in, for a menu.
 
 A hat's four directions are buttons after the device's own: up, right, down,
-left. A gamepad is listed too (`d.gamepad`), by its raw axes.
+left. `joystick.hat_count(sticks, key)` says how many hats there are,
+`joystick.button_hat(sticks, key, which)` which of them a button is a way of
+(-1 for one of the device's own) and `joystick.button_way` which way
+(`HAT_UP`, `HAT_RIGHT`, `HAT_DOWN`, `HAT_LEFT`): a wheel's cross found without
+asking the player. A gamepad is listed too (`d.gamepad`), by its raw axes.
+
+## Moving a menu from one
+
+`ae3d.menu` reads the keys, the mouse and a mapped pad. A device of this page
+moves a menu by what the game says its gestures mean:
+
+```aether
+if input.raw_pressed(in, "menu down") { menu.press(engine.menus(e), menu.PRESS_DOWN) }
+if input.raw_pressed(in, "menu take") { menu.press(engine.menus(e), menu.PRESS_TAKE) }
+```
+
+`PRESS_UP`, `PRESS_DOWN`, `PRESS_LEFT`, `PRESS_RIGHT`, `PRESS_TAKE` and
+`PRESS_BACK` are each one press for the menu on top, taken at the next frame as
+a key going down is. The game's own actions read at rest while a menu is open,
+so ask for them with `input.raw_pressed`.
 
 ## A gamepad among them
 
