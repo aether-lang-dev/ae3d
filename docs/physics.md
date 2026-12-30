@@ -53,6 +53,13 @@ to the object's local place under its parent
 (`object_set_world_position`); a group can be moved and its bodies still
 fall where it is.
 
+A world takes memory for contacts as they come, so the first step of a big
+crash pays for it as well. `physics.set_contact_room(n)` before `attach` takes
+it when the world is made, for that world and those of the scenes loaded
+after it. `physics.most_contacts(p)` says how many a world has held at once:
+play the busiest moment, read it, ask for it. `AE3D_PROFILE=1` prints it as
+the world goes. The steps are the same to the bit either way (#2178).
+
 | | |
 |---|---|
 | `rigidbody(o, DYNAMIC \| KINEMATIC \| STATIC)` | the component; a collider on an object without one makes a static body |
@@ -619,7 +626,10 @@ not bodies at all but a model each, stepped with the world.
   touches its peak for one step leaves nothing, and a mark comes in and goes
   out with no edge across the road; `smoke(c, seed)` puffs from each tyre from 1.2 of its peak, full at
   2, weighted by the power its patch turns to heat (full at 50 kW), so a
-  slow slide does not billow. A lock-up is a blue-grey haze seen through:
+  slow slide does not billow. Both ask the ground: `vehicle.set_surface_smoke(v,
+  material, share)` and `vehicle.set_surface_marks(v, material, share)` give
+  a ground's share of a road's, 1 unless told. A gravel bed gives way under a
+  tyre before it burns, so give it 0 (#2175). A lock-up is a blue-grey haze seen through:
   born about the tread's width, grown to about the wheel's size, gone in 0.35
   to 0.7 s. A tyre sliding on builds it over 1.5 s (`SMOKE_BUILD`) to a spin's
   thick cloud, up to 4 m and 2.6 s, less the faster the car goes
