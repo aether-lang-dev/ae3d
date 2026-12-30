@@ -2857,7 +2857,7 @@ What it does, in the order it is done:
 | signal | brightness held to 5 MHz (4.2 for 525 lines) along a line and colour to 1.3, edges sharpened, and in a composite signal the colour on its carrier among the fine detail | `composite`, `bandwidth`, `colour_bandwidth`, `sharpness`, `line_sharpness` |
 | link | noise, sparks, torn lines, then the colour and whole fields, all from one number that comes and goes about what is asked | `link`, `held` |
 | set | the colour taken off the carrier: fine stripes turn to colour, edges of colour crawl with dots | `colour` |
-| tube | both fields' lines, the older's fading; the picture 4:3 with the sides black, or the frame's own for a game to draw on | `persistence`, `spot`, `aspect`, `sides` |
+| tube | both fields' lines, the older's giving way to the newest, so that what moves combs a little and nothing gets darker; the picture 4:3 with the sides black, or the frame's own for a game to draw on | `persistence`, `spot`, `aspect`, `sides` |
 
 The systems' numbers are those of Recommendation ITU-R BT.470-6 (tables 1 and
 2): the line and its blanking, the bandwidths, the carrier and its cycles from
