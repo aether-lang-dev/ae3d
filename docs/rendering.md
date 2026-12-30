@@ -3224,6 +3224,22 @@ what is under it as before; there are splashes only where something else is the
 first thing under the sky. While a scene has any such model the splashes have a
 second tile of the map, its texels the first's, drawn without them.
 
+A ground whose layers are several surfaces in one mesh says it of each (#2141):
+
+```aether
+core.model_set_layer_soaks(ground, 1, true)   // its grass takes the water in, its asphalt does not
+```
+
+A layer never told does as its model. Where layers meet, a drop splashes if those
+that shed the water have at least half of the weight there. The weights run
+evenly over a triangle, so that border is a straight line across each one it
+goes through: `ae3d.soaking` cuts the mesh along it once, and again when the mesh
+or its weights are written, and the second tile is drawn from the part that
+sheds. No shader is asked and no other pass draws it. The heights by which
+`model_set_layer_blend` sharpens a border in the picture are not in it: they move
+it by a stone or a tuft. A mesh posed by bones or by morph targets goes by its
+model alone. `tests/test_soaking.ae`, `tests/test_splashes.ae`.
+
 **Rings.** Water that lies on a surface (`engine.set_wetness`, what a
 material's porosity leaves of it) is ringed by the rain (#2012): the weather
 says how much comes down (`core.rain_rings_set(rate, seconds)`, millimetres an
@@ -4071,6 +4087,8 @@ in one mesh and one draw:
   `core.model_set_layer_scale(m, k, scale)` (`material_set_...`) change a
   layer's number while the game runs, for the next draw and with no map read
   again: a road that gets wet, smoother along the strips the water lies on.
+- `core.model_set_layer_soaks(m, k, on)` says that the rain goes into layer `k`
+  with no splash (*Splashes*), or that it does not, whatever its model does.
 - `core.mesh_set_splat(mesh, i, w0, w1, w2, w3)` gives a vertex its
   weights of the four, taken over their sum. They ride in the mesh's
   second stream as four bytes, beside the second UV set and the colour; a
