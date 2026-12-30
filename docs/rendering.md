@@ -2637,7 +2637,19 @@ light like any other and the frame's one exposure and curve apply to it.
   - **Integrate:** each column is integrated front to back, conserving energy
     across a slice (Hillaire 2015).
   - **Apply:** the scene is seen through the column at its depth; past
-    `reach`, it is seen through all of the column.
+    `reach`, through all of the column and then through the same medium in
+    closed form, to what the pixel shows (#1320).
+- **To the horizon.** `reach` is how far the shafts, the shadows and the lamps
+  are drawn, not where the air ends: a ground 30 km off is seen through 30 km of
+  it, so a short reach (the default 96 m) serves a view of any length. The far
+  air stands in the open, in the sun and in no lamp's light. How much of its
+  light is the sky's is the fog's own share (`core.fog_with_sky`, set with
+  `engine.set_fog`; every weather has all of it): at 1 the ground goes over to
+  the colour of the sky it meets, at 0 to the fog's own light.
+- **The sky** is not seen through the far air: it has the air in it already, and
+  more over it turned it grey. At a share of 1 the grid too leaves it as it is,
+  whatever the reach, but for the shadows and the lamps in it; at 0 it is seen
+  through the grid's fog and no more.
 - **Stable.** The cell's sample is jittered along its slice each frame and
   blended with the last frame's at the same world point (reprojected by the
   previous view-projection), nine parts history to one. A still camera's

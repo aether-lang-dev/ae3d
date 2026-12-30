@@ -75,8 +75,9 @@ fog keeps a tint of its own. The default is 0, the fog as it was. The sky is
 the one the scene is lit by (its clouds, its overcast, an environment map, or
 the clear colour where there is none), read from the map the lit shader already
 has: one read for a fogged pixel, none at 0. The scene's surfaces, its grass and
-the water take it, on Vulkan and OpenGL; the volumetric fog and the murk under
-water go by the fog's colour. The Environment component keeps it (`fog sky
+the water take it, on Vulkan and OpenGL, and so does the volumetric fog past its
+reach (#1320); within it, and in the murk under water, the light is the fog's
+colour. The Environment component keeps it (`fog sky
 light`), and every weather's fog has all of it (`ae3d.weather`).
 
 ![The same rain an hour before sunset; left the fog of one colour, right the fog lit by the sky](images/fog-sky.png)
