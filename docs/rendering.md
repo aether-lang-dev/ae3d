@@ -2377,6 +2377,24 @@ and 2 to 4 m before it (`tests/test_wet_road.ae`; the road black, the sky even):
   where the bumps are too small to be seen. A sealed wet road far off is
   rougher for it, with any reflections; `core.model_set_normal_strength` says
   how steep its bumps are.
+- A bump drawn by a normal map lies flat, so one that leans from a low eye is
+  drawn as large as one that leans to it. Of real ones the near side of the next
+  is in the way. The surroundings are mirrored in the bump the eye sees there
+  (`seen_normal`, #2190), found from the map's normal and the eye's height with
+  no ray and no texture more. An even sky off water, whose slopes are a
+  Gaussian's of 0.14 along an axis, by `tests/test_seen_bumps.ae`:
+
+  | the eye over the road | what such water sends | bumps drawn | by the map's own normals | bumps under a pixel | the same before |
+  |---|---|---|---|---|---|
+  | 1 degree | 0.43 | 0.41 | 0.78 | 0.39 | 0.24 |
+  | 4 | 0.37 | 0.34 | 0.68 | 0.34 | 0.21 |
+  | 8 | 0.28 | 0.27 | 0.54 | 0.28 | 0.17 |
+  | 15 | 0.17 | 0.17 | 0.31 | 0.18 | 0.11 |
+  | 25 | 0.08 | 0.08 | 0.12 | 0.08 | 0.06 |
+
+  The bumps under a pixel are a lobe a quarter as wide, squared, as their slopes'
+  variance is by the usual rule: GGX's long tail hides at a graze most of what
+  they send. What lights give directly, and a coat, still go by the map's normal.
 - How rough a level's hidden bumps are is worked out when its levels are made,
   from the slopes themselves, and kept in the map's alpha (`steep` and `halve`
   in `ae3d.blocks`; the slopes' second moments are those of Olano and Baker,
