@@ -105,7 +105,7 @@ exports (
     engine_reflection_probe_set_refresh, engine_reflection_probe_set_hidden_layers, engine_reflection_probe_set_shadows, engine_view_new, engine_view_free, engine_shows, engine_on_view, engine_off_view, SHADOW_DROP, MIRROR_NEAR, engine_view_render, engine_view_render_deferred, engine_view_set_shadows,
     engine_view_texture, engine_view_light, engine_view_pixels, engine_view_show, engine_view_show_light, engine_view_set_exposure, engine_view_blit,
     engine_gl_renderer, engine_vk_renderer, engine_mouse_x, engine_mouse_y, engine_mouse_down, engine_key_down,
-    engine_set_attachment_provider, engine_remove_attachment_provider, engine_on_free, engine_remove_on_free, engine_on_loading, engine_loading, engine_loading_share, engine_loading_steps, engine_loading_what, engine_loading_expect, engine_loading_step, engine_attachments, engine_models, engine_lights, engine_save_scene
+    engine_set_attachment_provider, engine_remove_attachment_provider, engine_on_free, engine_remove_on_free, engine_on_loading, engine_loading, engine_loading_share, engine_loading_steps, engine_loading_what, engine_loading_expect, engine_loading_step, engine_load, engine_keep, engine_kept, engine_attachments, engine_models, engine_lights, engine_save_scene
 )
 
 // A program is written the way a Unity or gopher3D game is: game objects
@@ -496,6 +496,14 @@ struct Engine {
     loading: *Loading
     loading_draw: fn(ptr)
     loading_context: ptr
+    // Another scene asked for (engine.load, #2128): what makes it, and
+    // whether one is waiting; whether one is being made now; and what stays
+    // through it (engine.keep).
+    next_scene: fn(ptr, *Engine)
+    next_context: ptr
+    next_asked: bool
+    switching: bool
+    kept: ptr                      // list of ptr, or null
     scene_written: bool            // AE3D_SCENE_OUT was answered, on the first frame
     // The input service (ae3d.input): the actions a game binds, polled
     // once a frame before the updates. The camera's own controls are
@@ -766,9 +774,12 @@ engine_add_scene(e: *Engine, scene: *Scene) -> *Behaviour {
 // the renderer went on drawing, and writing to, a freed model. A model the
 // object only borrows outlives it, and is its owner's.
 object_leaving(host: ptr, o: *GameObject) {
-    if host == null || o == null || !o.owns_model || o.model == null { return }
+    if host == null || o == null { return }
     e = host as *Engine
+    drop_from(e.kept, o as ptr)
+    if !o.owns_model || o.model == null { return }
     m = o.model as *Model
+    drop_from(e.kept, m as ptr)
     viewpoint.forget(e.viewpoint as *Viewpoint, m)
     texturestream.forget(e.textures as *TextureStream, m)
     if e.backend_state != null {
@@ -781,15 +792,7 @@ object_leaving(host: ptr, o: *GameObject) {
             i = i + 1
         }
     }
-    if e.pending_models == null { return }
-    i = 0
-    while i < list.size(e.pending_models) {
-        if list.get_raw(e.pending_models, i) == m as ptr {
-            list.remove(e.pending_models, i)
-            break
-        }
-        i = i + 1
-    }
+    _w = unqueue(e, m)
 }
 
 // The engine's own scene: what `object` puts objects in.
@@ -1197,8 +1200,7 @@ object(e: *Engine, name: string, model: *Model) -> *GameObject {
         // scene file, over the agent channel: a crate loaded from
         // Street_Crate0_0.obj and made "Crate" is a crate.
         core.model_set_name(model, name)
-        if e.running { e.backend_add_model(e.backend_state, model) }
-        else { list.add_raw(e.pending_models, model as ptr) }
+        engine_add_model(e, model)
     }
     behaviour.scene_add(e.scene as *Scene, o)
     components.attach_builtins(o)
@@ -1225,23 +1227,25 @@ destroy(e: *Engine, o: *GameObject) {
     if o.owns_model && o.model != null {
         viewpoint.forget(e.viewpoint as *Viewpoint, o.model as *Model)
         texturestream.forget(e.textures as *TextureStream, o.model as *Model)
-        if e.running {
-            e.backend_remove_model(e.backend_state, o.model as *Model)
-        } else {
-            // Not yet uploaded: out of the queue, or the first frame would
-            // hand the renderer a model the scene has freed by then.
-            pending = list.size(e.pending_models)
-            i = 0
-            while i < pending {
-                if list.get_raw(e.pending_models, i) == o.model {
-                    list.remove(e.pending_models, i)
-                    pending = 0
-                }
-                i = i + 1
-            }
-        }
+        // Not yet uploaded, out of the queue, or the first frame would hand
+        // the renderer a model the scene has freed by then.
+        if !unqueue(e, o.model as *Model) && e.running { e.backend_remove_model(e.backend_state, o.model as *Model) }
     }
     behaviour.scene_destroy_later(e.scene as *Scene, o)
+}
+
+// Model `m` out of what waits for the renderer; whether it was waiting.
+fn unqueue(e: *Engine, m: *Model) -> bool {
+    if e.pending_models == null { return false }
+    i = 0
+    while i < list.size(e.pending_models) {
+        if list.get_raw(e.pending_models, i) == m as ptr {
+            list.remove(e.pending_models, i)
+            return true
+        }
+        i = i + 1
+    }
+    return false
 }
 
 // The engine whose loop is running, for a script that has no other way to
@@ -2183,21 +2187,12 @@ engine_free(e: *Engine) {
     // A program's own steps counted for a run that never came.
     loading.free_loading(e.loading)
     e.loading = null
-    if e.on_free != null {
-        while list.size(e.on_free) > 0 {
-            h = list.get_raw(e.on_free, 0) as *FreeHook
-            let_go = h.let_go
-            state = h.state
-            let_go(state)
-            // A release that did not take its hook back is done with too.
-            if list.size(e.on_free) > 0 && list.get_raw(e.on_free, 0) == h as ptr {
-                list.remove(e.on_free, 0)
-                heap.free(h)
-            }
-        }
-        list.free(e.on_free)
-        e.on_free = null
-    }
+    // Nothing is kept past the engine's own end.
+    if e.kept != null { list.free(e.kept) }
+    e.kept = null
+    let_go_of_systems(e)
+    if e.on_free != null { list.free(e.on_free) }
+    e.on_free = null
     // The scene's objects, and the models they own, before the behaviours
     // (the scene's runner is one of them). An owned model leaves the
     // renderer the way engine.remove_model takes one out, so its buffers go
@@ -5868,7 +5863,7 @@ engine_light(e: *Engine) -> *Light {
 // is up.
 engine_add_model(e: *Engine, m: *Model) {
     if m == null { return }
-    if e.running {
+    if e.running && !e.switching {
         e.backend_add_model(e.backend_state, m)
     } else {
         list.add_raw(e.pending_models, m as ptr)
@@ -5881,19 +5876,9 @@ engine_remove_model(e: *Engine, m: *Model) {
     // its owner may free it next.
     texturestream.forget(e.textures as *TextureStream, m)
     viewpoint.forget(e.viewpoint as *Viewpoint, m)
-    if e.running {
-        e.backend_remove_model(e.backend_state, m)
-        return
-    }
+    drop_from(e.kept, m as ptr)
     // Not uploaded yet: out of the queue.
-    i = 0
-    while i < list.size(e.pending_models) {
-        if list.get_raw(e.pending_models, i) == m as ptr {
-            list.remove(e.pending_models, i)
-            return
-        }
-        i = i + 1
-    }
+    if !unqueue(e, m) && e.running { e.backend_remove_model(e.backend_state, m) }
 }
 
 engine_stop(e: *Engine) {
@@ -5926,6 +5911,7 @@ engine_on_free(e: *Engine, let_go: fn(ptr), state: @keep ptr) {
 }
 
 engine_remove_on_free(e: *Engine, state: ptr) {
+    drop_from(e.kept, state)
     if e.on_free == null { return }
     i = 0
     while i < list.size(e.on_free) {
@@ -6351,8 +6337,9 @@ fn pipelines_tick(context: ptr) {
         loading.many(e.loading, "shaders", made, asked, false)
     }
     // Once the engine runs, a script or a view may be between two of a
-    // frame's parts: no frame of the screen's there.
-    if e.running {
+    // frame's parts: no frame of the screen's there. Another scene is made
+    // between frames (engine.load).
+    if e.running && !e.switching {
         platform.poll_events()
         return
     }
@@ -6397,6 +6384,34 @@ fn to_opengl(e: *Engine) {
     e.api = platform.API_GL
     bind_backend(e, gl.backend(opengl_state))
     e.backend_set_overlay(e.backend_state, e.overlay)
+}
+
+// The models that wait, handed to the renderer: every texture they name
+// decoded together across the job pool first, for the renderer to take as each
+// model reaches it (#1386), as scene.load does: one at a time on this thread,
+// forty 2048 px textures held the first frame 0.5 s.
+fn take_up_models(e: *Engine) {
+    pending = list.size(e.pending_models)
+    loading.step(e.loading, "pictures")
+    loading_turn(e, true)
+    if pending > 0 {
+        wanted = strarr.new()
+        core.material_image_paths(e.pending_models, wanted)
+        core.preload_images(wanted)
+        strarr.free(wanted)
+    }
+    start_times_mark(e, "the textures' images decoded")
+    i = 0
+    while i < pending && !start_closed(e) {
+        loading.many(e.loading, "models", i, pending, true)
+        loading_turn(e, false)
+        e.backend_add_model(e.backend_state, list.get_raw(e.pending_models, i) as *Model)
+        i = i + 1
+    }
+    // What no model took (a texture the renderer already held) let go.
+    if pending > 0 { core.release_preloaded_images() }
+    list.clear(e.pending_models)
+    start_times_mark(e, "the models taken up, but for their meshes and textures")
 }
 
 engine_start(e: *Engine, x: int, y: int) -> bool {
@@ -6514,31 +6529,8 @@ engine_start(e: *Engine, x: int, y: int) -> bool {
     platform.window_set_cursor_mode(e.window, platform.CURSOR_NORMAL)
     e.running = true
     g_running = e as ptr
-    // What was made before the backend was up. Every texture they name
-    // decoded together across the job pool first, for the renderer to take
-    // as each model reaches it (#1386), as scene.load does: one at a time
-    // on this thread, forty 2048 px textures held the first frame 0.5 s.
-    pending = list.size(e.pending_models)
-    loading.step(e.loading, "pictures")
-    loading_turn(e, true)
-    if pending > 0 {
-        wanted = strarr.new()
-        core.material_image_paths(e.pending_models, wanted)
-        core.preload_images(wanted)
-        strarr.free(wanted)
-    }
-    start_times_mark(e, "the textures' images decoded")
-    i = 0
-    while i < pending && !start_closed(e) {
-        loading.many(e.loading, "models", i, pending, true)
-        loading_turn(e, false)
-        e.backend_add_model(e.backend_state, list.get_raw(e.pending_models, i) as *Model)
-        i = i + 1
-    }
-    // What no model took (a texture the renderer already held) let go.
-    if pending > 0 { core.release_preloaded_images() }
-    list.clear(e.pending_models)
-    start_times_mark(e, "the models taken up, but for their meshes and textures")
+    // What was made before the backend was up.
+    take_up_models(e)
     // The rain set before the backend was up, which it used to drop.
     if e.wetness > 0.0 { engine_set_wetness(e, e.wetness) }
     quality_started(e)
@@ -7341,6 +7333,263 @@ drawing_section() -> int {
     return g_drawing_section
 }
 
+// --- another scene (#2128) --------------------------------------------------------------------------------------
+//
+// A game goes from its menu to a level and back in one window: the scene that
+// is there let go of and another made in the same run, with the loading screen
+// of its start (engine.on_loading) meanwhile. Unity's SceneManager.LoadScene
+// and its DontDestroyOnLoad.
+
+// `build(context, e)` makes the next scene: asked for any time, a script's
+// update or a menu's too, it is called between this frame and the next, with
+// the engine as engine.run finds one: what `build` adds waits, and goes into
+// the renderer together after it, counted on the loading screen
+// (engine.loading_expect and loading_step count its own steps). The last one
+// asked for in a frame is the one made.
+//
+// Before it is called the scene that was there is gone:
+//
+//   - what let_go (engine.on_free) was given is let go of, oldest first: the
+//     physics, the sounds, and whatever a program gave it for its own scene.
+//     Give it yours before the scene's systems and it is told while they stand;
+//   - its objects are destroyed, with the models they own, and every model
+//     lent (engine.add_model) is out of the renderer, its owner's to free;
+//   - its behaviours, lights, decals, probes, animations and pushers are taken
+//     off, its menus closed; sky, hour, clouds, wind, fog and wetness are as a
+//     new engine's.
+//
+// The window, the renderer and its pipelines, the settings (quality, passes,
+// input, the clock's scale) stay, and the camera where it is. So does what
+// engine.keep was given.
+engine_load(e: *Engine, build: fn(ptr, *Engine), context: @keep ptr) {
+    if e == null || build == null { return }
+    e.next_scene = build
+    e.next_context = context
+    e.next_asked = true
+}
+
+// `thing` stays when another scene is loaded, until told otherwise (`on`
+// false): a game object with its model and what is parented to it, a model, a
+// light, a decal, a menu, a behaviour, or a system by its pointer (the
+// audio's, so its music plays on; the physics', with the bodies in it). An
+// object's scripts keep their states.
+engine_keep(e: *Engine, thing: @keep ptr, on: bool = true) {
+    if e == null || thing == null { return }
+    if on {
+        if engine_kept(e, thing) { return }
+        if e.kept == null { e.kept = list.new() }
+        list.add_raw(e.kept, thing)
+        return
+    }
+    drop_from(e.kept, thing)
+}
+
+engine_kept(e: *Engine, thing: ptr) -> bool { return e != null && in_list(e.kept, thing) }
+
+fn in_list(l: ptr, p: ptr) -> bool {
+    if l == null { return false }
+    i = 0
+    while i < list.size(l) {
+        if list.get_raw(l, i) == p { return true }
+        i = i + 1
+    }
+    return false
+}
+
+// Whether model `m`, or one it is parented to, is kept or of `stay`.
+fn model_stays(e: *Engine, m: *Model, stay: ptr) -> bool {
+    at = m
+    while at != null {
+        if engine_kept(e, at as ptr) || in_list(stay, at as ptr) { return true }
+        at = core.model_parent(at)
+    }
+    return false
+}
+
+// The systems given to engine.on_free that are not kept, let go of in the
+// order they came. Each takes its hook back as it goes.
+fn let_go_of_systems(e: *Engine) {
+    i = 0
+    while e.on_free != null && i < list.size(e.on_free) {
+        h = list.get_raw(e.on_free, i) as *FreeHook
+        state = h.state
+        if engine_kept(e, state) {
+            i = i + 1
+        } else {
+            let_go = h.let_go
+            let_go(state)
+            // A release that did not take its hook back is done with too, and
+            // one that took others' with it is looked for from the first.
+            if in_list(e.on_free, h as ptr) {
+                drop_from(e.on_free, h as ptr)
+                heap.free(h)
+            }
+            i = 0
+        }
+    }
+}
+
+fn drop_from(l: ptr, p: ptr) {
+    if l == null { return }
+    i = list.size(l) - 1
+    while i >= 0 {
+        if list.get_raw(l, i) == p { list.remove(l, i) }
+        i = i - 1
+    }
+}
+
+// The scene that is there let go of, but for what is kept.
+fn leave_scene(e: *Engine) {
+    let_go_of_systems(e)
+    scene = e.scene as *Scene
+    // The kept objects, with those parented to one, and their models.
+    models = list.new()
+    i = 0
+    while i < behaviour.scene_count(scene) {
+        o = behaviour.scene_object(scene, i)
+        if o != null && engine_kept(e, o as ptr) && o.model != null { list.add_raw(models, o.model) }
+        i = i + 1
+    }
+    objects = list.new()
+    i = 0
+    while i < behaviour.scene_count(scene) {
+        o = behaviour.scene_object(scene, i)
+        if o != null && (engine_kept(e, o as ptr) || (o.model != null && model_stays(e, o.model as *Model, models))) {
+            list.add_raw(objects, o as ptr)
+            if o.model != null && !in_list(models, o.model) { list.add_raw(models, o.model) }
+        }
+        i = i + 1
+    }
+    // The menus of the scene, and what was drawn over it.
+    closed = list.new()
+    m = menu.pop(e.menus as *MenuStack)
+    while m != null {
+        if engine_kept(e, m as ptr) { list.add_raw(closed, m as ptr) }
+        m = menu.pop(e.menus as *MenuStack)
+    }
+    i = list.size(closed) - 1
+    while i >= 0 {
+        menu.push(e.menus as *MenuStack, list.get_raw(closed, i) as *Menu)
+        i = i - 1
+    }
+    list.free(closed)
+    hud.clear(e.overlay as *Hud)
+    // Its behaviours: the records are the engine's, as engine.free has it. Not
+    // the runner of the engine's own scene.
+    i = 0
+    while i < list.size(e.behaviours) {
+        b = list.get_raw(e.behaviours, i) as *Behaviour
+        if b != null && b.state != e.scene && !engine_kept(e, b as ptr) && !engine_kept(e, b.state) {
+            list.set(e.behaviours, i, null)
+            e.behaviour_holes = true
+            heap.free(b)
+        }
+        i = i + 1
+    }
+    compact_behaviours(e)
+    // The models out of the renderer, last first, while their objects stand:
+    // the objects free the ones they own.
+    list.clear(e.pending_models)
+    i = engine_model_count(e) - 1
+    gone = 0
+    while i >= 0 {
+        m2 = engine_model_at(e, i)
+        if m2 != null && !model_stays(e, m2, models) {
+            viewpoint.forget(e.viewpoint as *Viewpoint, m2)
+            texturestream.forget(e.textures as *TextureStream, m2)
+            anim.registry_leave(e.animations as *Registry, m2)
+            e.backend_remove_model(e.backend_state, m2)
+            gone = gone + 1
+            if gone % 64 == 0 { loading_turn(e, false) }
+        }
+        i = i - 1
+        if i >= engine_model_count(e) { i = engine_model_count(e) - 1 }
+    }
+    core.pushers_leave(models)
+    behaviour.scene_clear_but(scene, objects)
+    list.free(objects)
+    list.free(models)
+    // The lights, the decals and the probes.
+    i = 0
+    while e.shows_lamps != null && i < list.size(e.shows_lamps) {
+        l = list.get_raw(e.shows_lamps, i) as *Light
+        if engine_kept(e, l as ptr) { i = i + 1 } else { engine_remove_light(e, l) }
+    }
+    if e.light != null && !engine_kept(e, e.light) { engine_set_light(e, null) }
+    i = 0
+    while e.decals != null && i < decals.count(e.decals) {
+        d = decals.decal_at(e.decals, i)
+        if engine_kept(e, d as ptr) { i = i + 1 } else { engine_remove_decal(e, d) }
+    }
+    i = 1
+    while i <= vulkan.REFLECTION_PROBES {
+        engine_reflection_probe_remove(e, i)
+        i = i + 1
+    }
+    // Who asked to be told of a view, or answered for a model's attachments.
+    i = 0
+    while e.view_hooks != null && i < list.size(e.view_hooks) {
+        v = list.get_raw(e.view_hooks, i) as *ViewHook
+        if engine_kept(e, v.state) { i = i + 1 } else { engine_off_view(e, v.state) }
+    }
+    i = 0
+    while e.attachment_providers != null && i < list.size(e.attachment_providers) {
+        a = list.get_raw(e.attachment_providers, i) as *AttachmentProvider
+        if engine_kept(e, a.state) { i = i + 1 } else { engine_remove_attachment_provider(e, a.state) }
+    }
+    weather_as_new(e)
+}
+
+// The scene's Environment as a new engine's, but for its clear colour, which
+// the loading screen is drawn on; and what weather sets beside it.
+fn weather_as_new(e: *Engine) {
+    fresh = engine_defaults()
+    k = environment_kind()
+    i = 0
+    while i < component.field_count(k) {
+        f = component.field_at(k, i)
+        if string.equals(f.name, "sky color") == 0 { component.copy_field(e as ptr, fresh as ptr, f) }
+        i = i + 1
+    }
+    environment_validate(e as ptr, 0 - 1)
+    engine_set_volumetric_fog(e, fresh.fog_density, fresh.fog_falloff, fresh.fog_base, fresh.fog_reach, fresh.fog_anisotropy, fresh.fog_albedo)
+    engine_set_wetness(e, 0.0)
+    engine_defaults_free(fresh)
+}
+
+// The scene asked for, in place of the one that is there.
+fn change_scene(e: *Engine) {
+    build = e.next_scene
+    context = e.next_context
+    e.next_asked = false
+    e.switching = true
+    loading.again(e.loading)
+    loading_turn(e, true)
+    leave_scene(e)
+    loading_turn(e, false)
+    // Its window closed on the way: nobody waits for the next.
+    if !start_closed(e) { build(context, e) }
+    // As a start counts them: the pictures, the models and the scripts.
+    loading.expect(e.loading, 1 + list.size(e.pending_models) + scripts_to_start(e))
+    take_up_models(e)
+    if !start_closed(e) { run_starts(e) }
+    // Made by the scripts' starts, or by a start left early.
+    if list.size(e.pending_models) > 0 && !start_closed(e) { take_up_models(e) }
+    loading.finish(e.loading)
+    e.switching = false
+    // The world's time goes on from here: no step owed, no pace of the frames
+    // before, no history of the picture that was.
+    e.fixed_accumulator = 0.0
+    if e.pacer != null {
+        pacing.pacer_free(e.pacer as *Pacer)
+        e.pacer = null
+    }
+    e.viewpoint_scanned = 0 - 1
+    e.scripts_mark = hud.mark(e.overlay as *Hud)
+    e.rendered_mark = e.scripts_mark
+    engine_camera_cut(e)
+}
+
 // The driver told that a frame begins, and its wait. Not of a minimised
 // window's, which shows none and waits on its own (frame_cap_wait).
 turn_begun(e: *Engine) {
@@ -7368,6 +7617,13 @@ engine_loop(e: *Engine) {
             e.renderer_failed = true
             e.running = false
             break
+        }
+        // Another scene, made here between two frames; its first is a frame
+        // long, not as long as it took to make.
+        if e.next_asked {
+            change_scene(e)
+            last_time = platform.time()
+            continue
         }
         loop_started = profiler.now()
         frame_cap_wait(e)
