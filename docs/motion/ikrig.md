@@ -121,6 +121,24 @@ ikrig.hands_set(h, 1, grip, 1.0)                       // the right hand (1) on 
 
 - **Hands** (`hands_new`, `hands_set`, `hands_set_on`): hands on grips in the world, or held on a joint (`hands_set_on`: a rifle on the aimed chest), the fingers wrapped round a handle (`hands_wrap`), an index on a trigger (`hands_trigger`). A load in the hands (`hands_load`) leans the trunk away from it and slows the character ([character.md](character.md)). A held hand's wrist can be kept straight (`hands_wrist_neutral`), a hold fitted to the wrist's easy range and the arm's room before it is placed (`hands_hold_fit`), and an elbow swivelled out of the trunk's flesh; `ae3d.items` asks for these to hold a thing by its handles ([items.md](items.md)).
 
+<!-- example: examples/docs/ik.ae#ring -->
+```aether
+left = core.v3_cross(core.vec3(0.0, 1.0, 0.0), ahead)
+middle = core.v3_add(core.vec3(0.0, 1.2, 0.0), core.v3_mul(ahead, 0.45))
+turned = 0.0
+k = 0
+while k < 120 {
+    turned = turned + 1.0 * STEP                       // the wheel turned at 1 rad/s, however fast it goes
+    // Both hands on it: 19 cm from its middle to its rim's, the rim 3 cm through, its axle straight ahead.
+    ikrig.hands_ring(h, 0 - 1, middle, ahead, left, 0.19, 0.015, turned, 1.0)
+    engine.update(e, STEP)
+    k = k + 1
+}
+past, short = ikrig.hands_ring_fit(h, 0)               // the left arm past a person's range, and short of its place
+```
+
+- **A ring that turns** (`hands_ring`: a steering wheel, a valve's handwheel, a ship's wheel): both hands on it, asked each step with how far it is turned. A hand stays where it took hold and goes round with the ring, its palm rolling round the ring's tube, its elbow and shoulder with it; the way the arm holds depends only on where round the ring the hand is, so it goes the same way back. How far each hand can go inside a person's wrist, forearm and shoulder ranges is `hands_ring_arc`; past that it lets go and takes hold again further back, the other hand on the ring all the while and the arms uncrossed. A hand on its way goes no faster than `hands_speed_most` lets its arm's joints turn; where the second arm comes to its end before the first is back, the ring slides through that hand there. `hands_ring_holding` says which hands are on it. `hands_ring_keep` holds on past it instead, and `hands_ring_fit` says by how much. The hands belong at a quarter to three unless `hands_ring_marks` says where; `hands_ring_off` lets go. A hold whose elbow the game wants at a place of its own takes a swing (`hands_hold_swing`).
+
 ## What it is held to
 
 `test_anim_pipeline` (2026-11-19, `bea4c991`):
@@ -149,6 +167,18 @@ ikrig.hands_set(h, 1, grip, 1.0)                       // the right hand (1) on 
 | five 0.2 m stairs a step deep, up and down: a planted sole off; a sole into it; the knees | 2.18 mm; 0.0075 mm; 117 degrees | 1 cm; 5 mm; 150 |
 | five 0.2 m stairs 0.3 m deep, the stride cut to 0.40: the same | 1.94 mm; 1.94 mm; 127 degrees | 1 cm; 5 mm; 150 |
 | a 20 degree ramp up and down at 0.7 of the stride: a foot down's sole off it; into it; a flat foot's heel and pad off the clip's heights | 0.34 mm; 0.0075 mm; 0.56 mm | 1 cm; 5 mm; 5 mm |
+
+`test_hands_ring` (a seated driver on a steering wheel 28 cm across, a level handwheel; 2026-12-30):
+
+| | measured | held to |
+|---|---|---|
+| the wheel 120 degrees either way and back: each holding arm past a person's wrist, forearm and shoulder ranges; its palm off its place | none; under 1e-9 mm | none; 1 mm |
+| how far round each hand holds: going over the top, going under | 147 to 159 degrees, 90 to 96 | 120, 80 |
+| an elbow at one angle of the wheel, there and back | 0 mm apart | 1 mm |
+| the arms' flesh apart; a forearm off the rim | 174 mm; 78 mm | over 0 |
+| the same at up to 370 degrees a second: the fastest joint | 14.3 rad/s | 14.86, the figure's own takes' |
+| 400 degrees at 180 a second and back: both hands off it; the arms apart | never; 81 mm | never; over 0 |
+| two turns of the handwheel at 2 rad/s: the same | never; 147 mm | never; over 0 |
 
 **On hard ground.** `tests/test_feet_edges.ae` (#977) walks the UE5 mannequin on 100STYLE's gaits with its capsule over the plaza's own kerb, steps, deck and ramp, as `tools/plaza_showcase.ae` builds them, 4 s a walk at angles and offsets that put a sole half over an edge and a toe over a drop. Every walk is held to no sole 5 mm into the ground or a solid, no toe sliding 5 mm in a stance, no foot 5 mm past the hips' middle and no toe thrown 1.5 m/s faster than its clip; the fastest joint is held to the gaits' own plus a fifth along the kerb's near side and up the steps only, and at the other edges with `AE3D_EDGES_ALL=1` (#977, not met yet). On 2026-11-30 at `83958b0e`, 77 of its 79 checks pass:
 
