@@ -99,6 +99,62 @@ length along its top, `down` along its left side. The ray leaves `eye` along
 `scene.scene_at` says which item is there: what a player is looking at, or
 has clicked, on an in-world screen.
 
+That is for a flat page. For one that is bent, waving or pulled apart, see
+`pageshapes.at` below.
+
+## As shapes, not a picture
+
+```aether
+import ae3d.pageshapes
+
+s = pageshapes.new(page, 2.0)                  // the page 2 metres across
+engine.object(e, "Sign", pageshapes.model(s))  // an ordinary model: place it, turn it
+pageshapes.update(s, eye)                      // every frame; eye is the camera's place
+```
+
+A page on a model is a texture, and close up a texture is soft. `pageshapes`
+makes every shape of the page triangles in the world, so an edge is an edge at
+any distance and any slant. The page is the same `scene2d` page, built the same
+way; it need not be shown as a texture as well.
+
+As triangles it can also be more than flat:
+
+```aether
+pageshapes.cylinder(s, 0.4)                    // round a can: the outside, its axis upright
+pageshapes.flag(s, 0.1, 1.5, phase)            // waves 10 cm either way, 1.5 m long, `phase` moved on each frame
+pageshapes.flat(s)
+
+pageshapes.apart(s, 0.02, pageshapes.BY_ITEM)  // each shape 2 cm in front of the one painted before it
+pageshapes.apart(s, 0.10, pageshapes.BY_ID)    // each run of shapes of one scene.scene_id, kept whole
+pageshapes.lit(s, true)                        // lit as paint is; else its own light, as a screen
+pageshapes.detail(s, 8.0)                      // circles and letters cut finer, for a camera that comes very close
+
+item, x, y = pageshapes.at(s, eye, look)       // the shape a ray meets, and where on the page
+```
+
+`at` works on every one of those, and answers -1 where nothing is painted.
+
+Which to use: a texture for many pages, for pages that change every frame and
+for pages seen from about the distance they were made for; shapes for a page
+the camera comes up to, and for one that bends or comes apart. The page is cut
+into triangles on the CPU, all of it, whenever anything on it changes. Waving,
+moving the parts and walking round them cut nothing again
+(`pageshapes.cuts` counts), but do write the vertices again.
+
+What it does not carry, counted by `pageshapes.skipped`: pictures and
+rasters, a blurred backdrop, and a see-through layer whose shapes overlap (each
+shape is given the layer's opacity). A colour part see-through is mixed with
+what is under it as the engine mixes light, not as the page's own bytes are, so
+it comes out a little lighter than on the texture. Edges are smoothed by the
+engine's means (MSAA, TAA).
+
+`ae3d.polycut` does the cutting, and can be used by itself: outlines that
+cross, overlap and have holes, by either fill rule and inside any clips, into
+triangles that meet without gaps and never cover a place twice.
+
+`examples/page_shapes.ae` has a label round a can, a compass coming apart, a
+flag, a box with a page on each face and a floor of forty-nine pages.
+
 ## A picture from an SVG, with no SVG loader here
 
 ae3d has no SVG reader and does not need one. aether-ui's `apps/svg_bake`
@@ -152,3 +208,9 @@ On a model, each part of the page is on the frame where that part of the
 model is in the world, a ray to a place on the model comes back as that place
 on the page, and a colour changed on the page changes on the model. A
 see-through page leaves the ground round its shape as it was, near and far.
+
+`tests/test_pageshapes.ae` holds a page as shapes to the same page as a
+texture, on both renderers: every difference is at an edge. Round a cylinder
+and in waves each dot is drawn, and met by a ray, where the surface has it.
+`tests/test_polycut.ae` holds the triangles to the outlines at thousands of
+places, scribbles that cross themselves among them.
