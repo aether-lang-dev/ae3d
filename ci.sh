@@ -333,6 +333,17 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                                 test_gpu_ssao) if [ "$SHARD_COUNT" = 4 ]; then mine=0; fi ;;
                                 test_gpu_sky|test_crumple) mine=1 ;;
                             esac
+                            # The hash gave macos-2 2,368 s of leak runs in
+                            # 67cab766c's run against 1,593 and 1,307 on the
+                            # other two Intel legs, and it took 32 min to
+                            # their 25 and 19. With these moved, about 1,830,
+                            # 1,660 and 1,780.
+                            if [ "$SHARD_COUNT" = 4 ]; then
+                                case "$name" in
+                                    test_velocity_cut|test_gpu_upscale_time|test_warp) mine=3 ;;
+                                    test_walk_round_car) mine=2 ;;
+                                esac
+                            fi
                             if [ "$SHARD_COUNT" = 4 ] && [ "$mine" = 4 ]; then
                                 # Keep deaths apart from balance. macos-3 is
                                 # now Intel. In run 52106996063 stream took
