@@ -3,7 +3,7 @@
 From a skinned figure and a handful of motion captures to a person that walks, turns on the spot and stops, its feet planted while they stand. The program is [`examples/docs/first_walk.ae`](../../examples/docs/first_walk.ae); everything below is a region of it.
 
 What you need:
-- **A figure**: a glTF file with a skin whose bones are named in any humanoid naming the engine knows (UE5, Rigify, Mixamo, Xsens; [clips.md](clips.md#rigs-and-poses)). The fixture is the Quaternius UE5 mannequin, `tests/fixtures/people/mannequin.glb` (CC0).
+- **A figure**: a glTF file with a skin whose bones are named in any humanoid naming the engine knows (UE5, Rigify, Mixamo, Xsens; [clips.md](clips.md#rigs-and-poses)). The fixture is the Quaternius UE5 mannequin, `tests/fixtures/people/mannequin.glb` (CC0). It can be authored in metres or in centimetres under a scaled node: `gltf.load` gives a skeleton in metres (#2129).
 - **Takes for its gaits**: motion captures in BVH, named by a prefix: `_fw`, `_bw`, `_sw` (walks ahead, back and to the side), `_fr`, `_br`, `_sr` (the same run), `_start` and `_stop`. The fixtures are cuts of the 100STYLE dataset (Ian Mason, CC BY 4.0) in `tests/fixtures/people/100style`. The figure and the captures need not share a skeleton: they are retargeted ([clips.md](clips.md#retargeting)).
 
 ## A world

@@ -1867,8 +1867,8 @@ the median of three runs each at 720p) and the CPU 0.02 ms; with the
 rays on it used to cast no shadow from the key lamp at all, since a lamp
 the rays cover has no map and the figure was in neither. A figure whose
 palette has not changed since it was last posed keeps its structure and
-costs its instance alone. In `street_drive` the thirteen bystanders (26
-skinned models) are all in the rays at the default budget and the map is
+costs its instance alone. In `street_drive`, measured with the thirteen
+bystanders it had before 2026-12-29 (26 skinned models), they are all in the rays at the default budget and the map is
 not drawn: the device's frame is 2.28 ms, against 2.29 ms with them left to
 the map (`AE3D_RAY_SKINNED=0`), their shadows now the rays' like the
 street's.
