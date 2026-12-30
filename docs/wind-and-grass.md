@@ -153,6 +153,9 @@ grass.grass_field_free(e, f)
   the ground seen from above, and the coarsest level is what a builder's
   camera sees of the whole field. Past `fade_start` the blades shorten into the
   ground, gone by `fade_end` (240 m and 300 m, `grass_field_set_fade`).
+  Both are for a lens of 45 degrees up and down, or a wider one. A longer lens
+  puts them as many times as far as it magnifies, so the grass ends where a
+  blade is as small in the picture, not across the middle of it.
 - **The budget.** `grass_field_set_budget(f, blades)`, 64,000 by default:
   past it the levels are coarsened, never within 12 m of the camera, and with
   every cell at the coarsest that level is thinned at random until the
@@ -188,7 +191,8 @@ the eye and a few numbers, and nothing of a blade comes back. OpenGL 4.1 has
 no compute and keeps the cells.
 
 - **Placement.** A workgroup a 4 m tile of the square round the eye the fade
-  reaches; a tile out of the view is dropped whole. A tile's blades are
+  reaches, in the strips of it the view crosses; a tile out of the view is
+  dropped whole. A tile's blades are
   `grass_field_set_blades_per_metre` (48 by default) a square metre at
   their densest, each from its hash and the map under it: its root and
   ground, the density's share and the clearings as the cells had them.
@@ -201,7 +205,10 @@ no compute and keeps the cells.
   is `lod_pixels` wide, brought in while the frames before placed past the
   budget (counted from each frame slot's own copy once its fence has
   passed, so a count is never half-written) and held still within 15% under
-  it: a still camera's thinning does not move.
+  it: a still camera's thinning does not move. It follows the lens (one k times as long
+  sees as many blades from a square root of k as far off), and after
+  `engine.camera_cut` the budget takes its whole step from the new view's
+  first counts, settled in eight frames; else it moves 2 % a frame.
 - **Seen from above.** A thinned blade the eye looks down on grows, its
   width and length alike, and lies over, until the blades cover the ground
   twice over (at random, e^-2 of it, an eighth, shows between them): a

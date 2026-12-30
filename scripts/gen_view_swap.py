@@ -78,6 +78,8 @@ def block(vars_):
             lines.append("    %s = %s != 0" % (name, at))
         else:
             lines.append("    %s = %s" % (name, at))
+    # What other modules hold of the frame's targets follows them.
+    lines.append("    view_loaded()")
     lines += ["}", "", "// Every variable as a frame with nothing made has it.", "view_reset() {"]
     for name, kind, init in vars_:
         lines.append("    %s = %s" % (name, init))

@@ -10,6 +10,7 @@ struct Throng {
     float width;
     float height;
     float travel;
+    float travel_side;
     float phase_step;
 };
 struct Eye {
@@ -82,7 +83,7 @@ mat4 ae3d_shaders_throng_skin_at_phase(sampler2D bank, vec4 joints, vec4 weights
 
 void main() {
     mat4 model_matrix = (throng.model * instanceModel);
-    vec3 walking = normalize(vec3(model_matrix[0][0], 0.0, model_matrix[0][2]));
+    vec3 walked = (model_matrix * vec4(vec3(throng.travel, 0.0, throng.travel_side), 0.0)).xyz;
     if (throng.impostor != 0) {
         vec3 origin = model_matrix[3].xyz;
         vec3 facing = normalize(vec3(model_matrix[0][0], 0.0, model_matrix[0][2]));
@@ -97,7 +98,7 @@ void main() {
         vec2 cell = vec2((float(column) + inTexCoord.x) / float(throng.columns), 1.0 - (float(row) + (1.0 - inTexCoord.y)) / float(throng.rows));
         vec4 quad_light = (shadow.light_space * vec4(world, 1.0));
         vec4 quad_now = (viewer.view_projection * vec4(world, 1.0));
-        vec4 quad_prev = (viewer.prev_view_projection * vec4(world - walking * throng.travel, 1.0));
+        vec4 quad_prev = (viewer.prev_view_projection * vec4(world - walked, 1.0));
         gl_Position = quad_now;
         fragTexCoord = cell;
         Normal = facing;
@@ -125,7 +126,7 @@ void main() {
     vec4 now = ((viewer.view_projection * model_matrix) * posed);
     vec4 posed_prev = (ae3d_shaders_throng_skin_at_phase(pose_bank, inJoints, inWeights, instancePhase - throng.phase_step, throng.frames) * vec4(inPosition, 1.0));
     vec4 world_prev = (model_matrix * posed_prev);
-    vec4 stepped = vec4(world_prev.xyz - walking * throng.travel, world_prev.w);
+    vec4 stepped = vec4(world_prev.xyz - walked, world_prev.w);
     vec4 prev = (viewer.prev_view_projection * stepped);
     gl_Position = now;
     fragTexCoord = inTexCoord;

@@ -197,15 +197,16 @@ vector across the ground only.
 
 ## Checked by
 
-`tests/test_pushers.ae`: the list (a press at full strength, a mark left
+`tests/test_pushers_lean.ae`: the list (a press at full strength, a mark left
 past the spacing that fades as `(1 - t)^2` and goes, a last mark on
 removal, following a model and outliving it, at most 32 presses, cleared);
 the lean run as plain Aether (away from a press, none past its reach or far
 above it, a press and its mark no further than one, last frame's from last
 frame's place, a lean of 1 lays a plant over no longer than it stood); a
-hook's `WorldPushers` filled and written into its block; and drawn on
-OpenGL, on Vulkan and on Vulkan with the blades placed on the device: a
-press bends the blades round it and not those 6 m off, half way through its
+hook's `WorldPushers` filled and written into its block.
+
+`tests/test_pushers.ae`, drawn on OpenGL, on Vulkan and on Vulkan with the
+blades placed on the device: a press bends the blades round it and not those 6 m off, half way through its
 recovery they are rising and after it the frame is the one before any
 pusher to the channel; a press bends a pushable stalk (the pick finding no
 stalk where its top stood, its shadow moving) and not one 6 m away nor the

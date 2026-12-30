@@ -37,7 +37,7 @@ import ae3d.gpu
 import ae3d.gpu (GpuShader, fragment, vertex)
 import ae3d.shaders.frame
 import ae3d.shaders.frame (Eye, KeyLight, Weather, ShadowCascades, Grid, WorldState)
-import ae3d.shaders.skydome (display_radiance, covered_sky, clear_brightness, velocity)
+import ae3d.shaders.skydome (display_radiance, covered_sky, clear_brightness, velocity, of_most)
 import ae3d.shaders.lit (ClusterLamp, cluster_of, clustered_light, shadow_factor, lamp_shadow, kelvin_to_rgb, cloud_shadow, fog_height_share, fog_light, guides_wanted)
 import ae3d.shaderlib (vec2, vec3, vec4, mat4, mat2, Texture, texture, texture_lod, frag_coord, rgb, xy, xz, xyz, yx,
                        abs_v2, dot, dot_v2, normalize, normalize_v2, length_v2, length_v3, distance, reflect, sqrt, sin,
@@ -49,7 +49,7 @@ exports (
     Water, SeaVertex, SeaVaryings, SeaOut,
     sea_vertex, sea, place, fields, field_of, uniform_of,
     swell_hash, swell_noise, gerstner, gerstner_normal, sea_hash, sea_noise, sea_noised, sea_perlin, sea_fbm, sea_ridged,
-    sea_caustics, sea_oct_uv, overcast_sky, reflected_sky
+    sea_caustics, sea_oct_uv, overcast_sky, reflected_sky, GLITTER_LEAST
 )
 
 // One water surface's draw: where the model is, the time its waves have
@@ -100,6 +100,9 @@ struct Water {
     // shadowIntensity), and how soft its edge is (#1194).
     shadow_intensity: float
     shadow_softness: float
+    // How rough the water is to the key light and the lamps, by the slopes
+    // too small for the waves drawn (#2117): GLITTER_LEAST for a calm.
+    glitter: float
 }
 
 // The surface's mesh, a vertex its position in the model and its texture
@@ -132,7 +135,7 @@ struct SeaVaryings {
 // as its light is; the way it faces is its own.
 struct SeaOut {
     colour: vec4
-    velocity: vec2
+    velocity: vec4
     diffuse_of: vec4
     mirror_of: vec4
     facing: vec4
@@ -148,7 +151,7 @@ const WATER_FIELDS[] = ["model", "time", "speed", "height", "randomness", "direc
                         "caustics_intensity", "caustics_scale", "reflection", "reflection_intensity", "distortion",
                         "distortion_intensity", "normal_mapping", "normal_intensity", "depth_fade", "shore_foam",
                         "sky_colour", "horizon_colour", "sky_texture", "sky_capture", "ripples", "ripple_area",
-                        "crest_colour", "crest_strength", "shadow_intensity", "shadow_softness"]
+                        "crest_colour", "crest_strength", "shadow_intensity", "shadow_softness", "glitter"]
 const WATER_UNIFORMS[] = ["model", "time", "waveSpeedMultiplier", "waveHeightMultiplier", "waveRandomness",
                           "waveDirections", "waveAmplitudes", "waveFrequencies", "waveSpeeds", "wavePhases",
                           "waveSteepness", "waterBaseColor", "waterOpacity", "enableFoam", "foamIntensity",
@@ -156,8 +159,15 @@ const WATER_UNIFORMS[] = ["model", "time", "waveSpeedMultiplier", "waveHeightMul
                           "waterReflectionIntensity", "enableWaterDistortion", "waterDistortionIntensity",
                           "enableWaterNormalMapping", "waterNormalIntensity", "waterDepthFade", "waterShoreFoam",
                           "skyColor", "horizonColor", "hasSkyTexture", "waterSkyCapture", "damageOn", "rippleArea",
-                          "waterCrestColor", "waterCrestStrength", "shadowIntensity", "shadowSoftness"]
-const WATER_FIELD_COUNT = 36
+                          "waterCrestColor", "waterCrestStrength", "shadowIntensity", "shadowSoftness",
+                          "waterGlitter"]
+const WATER_FIELD_COUNT = 37
+
+// The least rough water is to a light: a glint about as sharp as the sun's
+// own disc. A water that gives none, or less, has this.
+const GLITTER_LEAST = 0.07
+// And how rough the farthest is at least, where a pixel holds many waves.
+const GLITTER_FAR = 0.22
 
 // The fields of the struct `capture` (water, or the frame's eye, key and
 // weather), each with the scene block uniform it was.
@@ -215,6 +225,7 @@ place(s: *GpuShader, water: string, eye: string, key: string, weather: string) {
     _ai = gpu.capture_field(s, water, "crest_strength", offsetof(Water, crest_strength))
     _aj = gpu.capture_field(s, water, "shadow_intensity", offsetof(Water, shadow_intensity))
     _ak = gpu.capture_field(s, water, "shadow_softness", offsetof(Water, shadow_softness))
+    _al = gpu.capture_field(s, water, "glitter", offsetof(Water, glitter))
 }
 
 // ── The vertex shader's helpers ─────────────────────────────────────────
@@ -678,10 +689,12 @@ sea(water: Water, key: KeyLight, climate: Weather, eye: Eye, cascades: ShadowCas
             sky_lit = rgb(texture(sky_irradiance, sea_oct_uv(vec3(0.0, 1.0, 0.0), 16.0))) / 3.14159265
         }
 
-        // The key light's glitter: GGX, a little rougher far off so the
+        // The key light's glitter: GGX, as rough as the water's small slopes
+        // make it (#2117), and at least a little rough far off so the
         // highlight there is a path of light and not aliased points. A view
         // that stands in for others has it as fully rough water's (#2070).
-        roughness = if (eye.wide_lights != 0) { 1.0 } else { mix(0.07, 0.22, far) }
+        near_rough = clamp(water.glitter, GLITTER_LEAST, 1.0)
+        roughness = if (eye.wide_lights != 0) { 1.0 } else { mix(near_rough, max(near_rough, GLITTER_FAR), far) }
         alpha_r = roughness * roughness
         alpha2 = alpha_r * alpha_r
         denom = n_dot_h * n_dot_h * (alpha2 - 1.0) + 1.0
@@ -885,7 +898,7 @@ sea(water: Water, key: KeyLight, climate: Weather, eye: Eye, cascades: ShadowCas
         // covers, the foam's where it is, and the mirror's share, each over
         // the coverage as the light is. No ray is sent off it, so its mirror
         // is as sharp as the sky's and as far.
-        return SeaOut { colour: vec4(lit / alpha, alpha * visibility), velocity: velocity(f.clip_now, f.clip_prev, eye.jitter),
+        return SeaOut { colour: vec4(lit / alpha, alpha * visibility), velocity: of_most(velocity(f.clip_now, f.clip_prev, eye.jitter), alpha * visibility),
                         diffuse_of: vec4(mix_v3(base * (body_cover * (1.0 - reflected)), splat3(0.85), foam) / alpha, alpha * visibility),
                         mirror_of: vec4(splat3(reflected * (1.0 - foam) / alpha), alpha * visibility),
                         facing: vec4(mirror_norm, 0.0), reach: 65504.0 }

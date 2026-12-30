@@ -1,0 +1,3 @@
+### Fixed
+
+- **The whole body's reach starts from the pose as it is (#2156).** A standing leg is straighter than the soft reach a limb is brought in to. That was asked for whole at any weight, so the first thousandth of a reach put the hips down 3 cm and turned an elbow 22.6 degrees in a step. A limb is now brought in by its own weight, a foot held where it stands by the hands' (0.33 degrees). The hips' bend toward a low hold goes by the hands' weight too: at an eighth of a reach by a kneeling figure's hip it leaned the trunk 16 degrees in a step, a thigh turning 21.4; now 3.1 at the most. At a weight of 1 the solve is what it was.

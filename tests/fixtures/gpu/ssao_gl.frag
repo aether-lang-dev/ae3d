@@ -32,6 +32,28 @@ float ae3d_shaders_ssao_dither(vec2 pixel) {
     return fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715))));
 }
 
+float ae3d_shaders_ssao_ssao_step(float j, float seed, float spread) {
+    float f = (j + seed) / 8.0;
+    return max(f * f * spread, j + 1.0);
+}
+
+vec4 ae3d_shaders_ssao_seen_from(sampler2D depth, mat4 inv_view_projection, mat4 view_projection, vec3 p, vec2 at, vec2 px) {
+    vec2 uv = vec2((floor(at.x) + 0.5) * px.x, (floor(at.y) + 0.5) * px.y);
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+        return vec4(vec3(0.0), 0.0);
+    }
+    float d = texture(depth, uv).x;
+    if (ae3d_shaders_depth_camera_sky(d)) {
+        return vec4(vec3(0.0), 1000000.0);
+    }
+    vec3 q = ae3d_shaders_ssao_world_at(inv_view_projection, uv, d);
+    return vec4(q - p, (view_projection * vec4(q, 1.0)).w);
+}
+
+float ae3d_shaders_ssao_depth_taken(float wide, float over, float radius) {
+    return min(wide * (1.0 + over * min(wide * 10.0, 10.0 - 1.0)), mix(max(0.5, radius / 6.0), radius * 2.0, over));
+}
+
 float ae3d_shaders_ssao_swept(vec3 d, vec3 laid, vec3 along, float side) {
     float high = dot(d, laid);
     float far = dot(d, along);
@@ -100,41 +122,64 @@ void main() {
     laid = laid / weight;
     vec3 along = cross(laid, axis);
     uint filled = uint(0);
-    float k = 0.0;
-    while (k < 8.0 * 2.0) {
-        float side = k < 8.0 ? 1.0 : -1.0;
-        float j = k < 8.0 ? k : k - 8.0;
-        k = k + 1.0;
-        float f = (j + seed) / 8.0;
-        vec2 off = way * (side * max(f * f * spread, j + 1.0));
-        vec2 at = vec2((floor(fc.x + off.x) + 0.5) * px.x, (floor(fc.y + off.y) + 0.5) * px.y);
-        if (at.x < 0.0 || at.x > 1.0 || at.y < 0.0 || at.y > 1.0) {
-            continue;
+    float fine = radius / max(pixels * depth_of, 0.000001);
+    float over = smoothstep(0.7, 1.0, dot(n, toward));
+    float side = 1.0;
+    while (side > -2.0) {
+        float ends = 1000000.0;
+        float j = 8.0 - 1.0;
+        float out_at = ae3d_shaders_ssao_ssao_step(j, seed, spread);
+        vec4 found = ae3d_shaders_ssao_seen_from(depth, inv_view_projection, view_projection, p, fc + way * (side * out_at), px);
+        while (j >= 0.0) {
+            float f = (j + seed) / 8.0;
+            float in_at = 0.0;
+            vec4 next = vec4(vec3(0.0), depth_of);
+            if (j > 0.0) {
+                in_at = ae3d_shaders_ssao_ssao_step(j - 1.0, seed, spread);
+                next = ae3d_shaders_ssao_seen_from(depth, inv_view_projection, view_projection, p, fc + way * (side * in_at), px);
+            }
+            j = j - 1.0;
+            vec3 delta = found.xyz;
+            float w = found.w;
+            float held_at = out_at;
+            float outer = ends;
+            float apart_at = (held_at - in_at) * fine;
+            float starts = depth_of - w > held_at * fine * w ? 0.0 : -1000000.0;
+            if (next.w - w > apart_at * w) {
+                starts = (held_at + in_at) * 0.5;
+            }
+            if (w - next.w > apart_at * next.w) {
+                ends = (held_at + in_at) * 0.5;
+            } else if (next.w - w > apart_at * w) {
+                ends = 1000000.0;
+            }
+            found = next;
+            out_at = in_at;
+            if (w <= 0.0 || w >= 1000000.0) {
+                continue;
+            }
+            float reach = radius * (1.0 - 0.25 * fract(seed * 13.0 + f * 7.0));
+            float deep = ae3d_shaders_ssao_depth_taken((outer - starts) * fine * w, over, radius);
+            float nearer = dot(delta, toward);
+            float apart = dot(delta, delta) - nearer * nearer;
+            if (apart >= reach * reach) {
+                continue;
+            }
+            float half_way = sqrt(reach * reach - apart);
+            float into = max(nearer - half_way, 0.0);
+            float out_ = min(min(nearer + half_way, radius * 2.0), deep);
+            if (into >= out_) {
+                continue;
+            }
+            float front = ae3d_shaders_ssao_swept(delta - toward * into, laid, along, side);
+            float back = ae3d_shaders_ssao_swept(delta - toward * out_, laid, along, side);
+            int first = int((min(front, back) * 32.0 + 0.5));
+            int sectors = int((max(front, back) * 32.0 + 0.5)) - first;
+            if (sectors > 0) {
+                filled = filled | uint(-1) >> 32 - sectors << first;
+            }
         }
-        float sd = texture(depth, at).x;
-        if (ae3d_shaders_depth_camera_sky(sd)) {
-            continue;
-        }
-        vec3 delta = ae3d_shaders_ssao_world_at(inv_view_projection, at, sd) - p;
-        float reach = radius * (1.0 - 0.25 * fract(seed * 13.0 + f * 7.0));
-        float nearer = dot(delta, toward);
-        float apart = dot(delta, delta) - nearer * nearer;
-        if (apart >= reach * reach) {
-            continue;
-        }
-        float half_way = sqrt(reach * reach - apart);
-        float into = max(nearer - half_way, 0.0);
-        float out_ = min(nearer + half_way, radius * 2.0);
-        if (into >= out_) {
-            continue;
-        }
-        float front = ae3d_shaders_ssao_swept(delta - toward * into, laid, along, side);
-        float back = ae3d_shaders_ssao_swept(delta - toward * out_, laid, along, side);
-        int first = int((min(front, back) * 32.0 + 0.5));
-        int sectors = int((max(front, back) * 32.0 + 0.5)) - first;
-        if (sectors > 0) {
-            filled = filled | uint(-1) >> 32 - sectors << first;
-        }
+        side = side - 2.0;
     }
     filled = filled - (filled >> 1u & uint(1431655765));
     filled = (filled & uint(858993459)) + (filled >> 2u & uint(858993459));

@@ -70,8 +70,47 @@ starts in that frame, before its first update, and is no part of this. A window 
 meanwhile goes at once: the driver finishes the pipelines it is making, no
 other is begun, the scripts not started yet are not started, and `engine.run`
 returns.
-`AE3D_START_TIMES=1` prints where a start's time went. `tests/test_start.ae`,
+`AE3D_START_TIMES=1` prints where a start's time went, and each other scene's. `tests/test_start.ae`,
 `tests/test_loading.ae`.
+
+## Another scene
+
+`engine.load(e, build, context)` lets go of the scene that is there and makes
+another in the same window, as Unity's `LoadScene` does (#2128). It can be
+asked for anywhere, a menu's button too; it happens between two frames, with
+the loading screen of the start drawn meanwhile.
+
+```aether
+level(context: ptr, e: *Engine) {
+    engine.loading_expect(e, 2)
+    engine.loading_step(e, "the ground")
+    engine.add_model(e, ground())
+    engine.loading_step(e, "the trees")
+    engine.add_model(e, trees())
+}
+
+engine.keep(e, player)          // stays, with its model and its scripts
+engine.load(e, level, null)
+```
+
+Before `build` is called, what was there is gone: the objects with the models
+they own, the lights, decals, probes, menus and behaviours, every system given
+to `engine.on_free` (the physics, the sounds, and what the program gave), and
+the sky, hour, fog, wind and wetness are a new engine's. A model the program
+lent with `engine.add_model` is out of the renderer and still the program's to
+free: from `build` on, it may. The window, the pipelines, the settings, the
+input's actions and the camera stay.
+
+`engine.keep(e, thing)` names what stays: an object (its model, its scripts
+with their states, and what is parented to it), a model, a light, a decal, a
+menu, a behaviour, or a system by its pointer, such as the audio for music that
+plays on. `engine.keep(e, thing, false)` takes that back. A body in the physics
+goes with the physics: keep both, or make it again.
+
+The next frame's step is a frame long, however long the load took.
+`vulkan.memory_used()` is what the program holds of the card's memory, by the
+driver's count, to watch that a scene leaves none behind.
+`tests/test_second_scene.ae` goes from a menu to a level and back twenty times.
 
 ## A frame
 
@@ -182,7 +221,7 @@ says what it is for and why it is shaped as it is.
 | Area | Modules |
 |---|---|
 | Foundation | `core` (linear algebra, scene types, camera, the backend vtable), `platform` (the window, input and timing, over GLFW called directly), `engine` (the loop, behaviours, the window), `loading` (how far a start has come), `behaviour` (game objects and components), `input` (actions and axes), `jobs` (the pool), `viewpoint` (where the camera may stand -- a sphere the scene's static geometry keeps out -- and where it stands to frame something) |
-| Rendering | `vulkan`, `gl`, `glapi` (the GL entry points), `glpass` (a quoted shader drawn, or run for its numbers, in any OpenGL context), `vkpass` (the same on Vulkan, in a toolkit's window, in images shared with it, or in none), `mtlpass` (and on Metal), `vkwindow` (a GLFW window's handle for a surface), `capture` (a GL frame read back), `vkdevice` (the loader, the instance, the surface and the device), `vkframe` (the frame: its passes, its draws, its post chain, DLSS, the submit), `vktargets` (what the frame draws into), `vkpipes` (the pipelines), `vkorder` (the graphics pipelines made over the job pool, a start's together, others while frames go on), `spirvcut` (a pixel shader without the outputs a device has no place for), `vkdesc` (the uniform blocks and the descriptor sets), `vkmeter` (the frame's light), `vkreadback` (a frame read back, offscreen or captured), `vktexture` (textures made and uploaded, and their table), `blocks` (a picture's levels made and packed into BC7 by the device; `blockkernels_spirv` and `blockkernels_native` are generated from it), `vkmesh` (meshes uploaded, geometry many models share uploaded once, and the instance streams), `vkrays` (the acceleration structures the shadow rays trace, and the skinned figures posed into them each frame), `vkcrowd` (a crowd sorted on the device), `vkoverlay` (the HUD recorded into the frame), `vkbetween` (frames made between the drawn ones), `vkover` (hot air and a lens's water between the eye and the frame), `vkhost` (their buffers, images and command buffers; the thirteen on contrib.vulkan.vk), `shaders` (the GLSL), `vkscene` and `vkspirv` (generated: the uniform block's offsets, the SPIR-V), `rendering` (shading presets), `lightgrid` (the lamps cut into the view's clusters, for both renderers), `airgrid` (the soft particles in the air as a grid of how much light they stop, for a mirror's rays), `cascades` (the key light's shadow in cascades a moving camera does not move), `lampshadows` (each lamp's own shadow, a cube of maps in an atlas, drawn in a static and a moving layer), `shelter` (what stands over the rain and the snow: tiles of a depth map seen along the way they fall) and `vkshelter` (its images on Vulkan), `offscreen` (a frame to a buffer), `sky` (the sun by the hour), `cloudnoise` (the clouds' textures), `water` (a Gerstner sea), `weather` (rain, snow, dust, storm), `lens` (water and dirt on a visor, a windscreen or a camera's glass), `topcoat` (surfaces laid over a model's own by a mask written at run time) |
+| Rendering | `vulkan`, `gl`, `glapi` (the GL entry points), `glpass` (a quoted shader drawn, or run for its numbers, in any OpenGL context), `vkpass` (the same on Vulkan, in a toolkit's window, in images shared with it, or in none), `mtlpass` (and on Metal), `vkwindow` (a GLFW window's handle for a surface), `capture` (a GL frame read back), `vkdevice` (the loader, the instance, the surface and the device), `vkframe` (the frame: its passes, its draws, its post chain, DLSS, the submit), `vktargets` (what the frame draws into), `vkpipes` (the pipelines), `vkorder` (the graphics pipelines made over the job pool, a start's together, others while frames go on), `spirvcut` (a pixel shader without the outputs a device has no place for), `vkdesc` (the uniform blocks and the descriptor sets), `vkmeter` (the frame's light), `vkreadback` (a frame read back, offscreen or captured), `vktexture` (textures made and uploaded, and their table), `blocks` (a picture's levels made and packed into BC7 by the device; `blockkernels_spirv` and `blockkernels_native` are generated from it), `vkmesh` (meshes uploaded, geometry many models share uploaded once, and the instance streams), `vkrays` (the acceleration structures the shadow rays trace, and the skinned figures posed into them each frame), `vkcrowd` (a crowd sorted on the device), `vkoverlay` (the HUD recorded into the frame), `vkbetween` (frames made between the drawn ones), `vkover` (hot air and a lens's water between the eye and the frame), `television` (the frame as an analogue signal: its systems, fields, filters and faults), `vktelevision` (the images its passes draw in), `vkhost` (their buffers, images and command buffers; the thirteen on contrib.vulkan.vk), `shaders` (the GLSL), `vkscene` and `vkspirv` (generated: the uniform block's offsets, the SPIR-V), `rendering` (shading presets), `lightgrid` (the lamps cut into the view's clusters, for both renderers), `airgrid` (the soft particles in the air as a grid of how much light they stop, for a mirror's rays), `cascades` (the key light's shadow in cascades a moving camera does not move), `lampshadows` (each lamp's own shadow, a cube of maps in an atlas, drawn in a static and a moving layer), `shelter` (what stands over the rain and the snow: tiles of a depth map seen along the way they fall) and `vkshelter` (its images on Vulkan), `offscreen` (a frame to a buffer), `sky` (the sun by the hour), `cloudnoise` (the clouds' textures), `water` (a Gerstner sea), `weather` (rain, snow, dust, storm), `lens` (water and dirt on a visor, a windscreen or a camera's glass), `topcoat` (surfaces laid over a model's own by a mask written at run time) |
 | In a toolkit's window | `ae3dui.panel`, a package of its own beside ae3d: a quoted shader in an aether-ui panel by `mtlpass` or `vkpass`, the way chosen. It alone imports aether-ui, and nothing imports it |
 | Geometry and assets | `geometry` (the mesh and instance stores the renderers read), `posing` (bone palettes, pose banks), `loader` (OBJ, primitives: [shapes.md](shapes.md)), `gltf`, `figure` (an animated glTF figure as one game object, and its scene record), `assets` (the Blender export), `blob` (a file as bytes), `picture` (an image file as RGBA: PNG, JPEG, TGA, BMP, and images registered by name), `jpeg` (its JPEG decoder), `inflate` (its PNG's deflate), `png` (a frame as a file), `noise`, `voxel`, `terrain`, `raycast`, `skin`, `anim`, `ik`, `glyphs` (a TrueType font, and its glyphs as a distance-field atlas; [ui.md](ui.md)) |
 | Game UI | `hud` (text and rectangles over the frame in the window's pixels, drawn by both renderers; [ui.md](ui.md)) |

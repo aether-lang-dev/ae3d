@@ -89,7 +89,7 @@ low = core.v3_add(core.vec3(0.0, 0.4, 0.0), core.v3_mul(ahead, 0.6))
 ikrig.body_set(b, ikrig.BODY_HAND_L, low, 1.0)         // low and ahead: the spine bends, then the hips
 ```
 
-- **The whole body** (`body_new`, `body_set`, `animator.set_body`): four ends with points and weights. What the hands cannot reach from the shoulders bends the spine toward them (a chain from the pelvis to the chest, within `SPINE_CONE` 0.35 rad a joint), what is still out of reach moves the pelvis as far as the held feet let it, then each limb is solved onto its point.
+- **The whole body** (`body_new`, `body_set`, `animator.set_body`): four ends with points and weights. What the hands cannot reach from the shoulders bends the spine toward them (a chain from the pelvis to the chest, within `SPINE_CONE` 0.35 rad a joint), what is still out of reach moves the pelvis as far as the held feet let it, then each limb is solved onto its point. A foot keeps its turn on the ground; a hand is given a place and no turn, so it goes with its forearm (`limb_solve_place`), and `hands_hold` turns it. Kept turned in the world instead, a hand reaching ahead of a bent trunk was asked 115 to 150 degrees back off its forearm, whose twist wound up and was let go half round in a step, 188 rad/s (#2144). The weight eases all of it: a limb the pose has straighter than its soft reach (`SOFT_FROM`) is brought in to it by its weight, a held foot's by the hands', and the hips bend by the hands' weight, so near 0 nothing moves and at 1 all of it does. Before, a thousandth of a reach put a standing figure's hips down 3 cm and turned an elbow 22.6 degrees; now 0.33 (#2156).
 - **A hold low and ahead** (#1760) is bent to at the hips and the knees, not by the spine alone. The trunk's turn is shared by the pelvis turning over the thighs (0.48 of it, to 1.21 rad) and the lower back, and the hips go back so that the weight stays over the feet. `ikrig.body_crouch(b, share)` says how much the knees take instead: 0 stoops over nearly straight legs, 1 squats, 0.3 unless said. Both hands to a hold 0.55 m up and 0.45 m ahead, the rigify figure:
 
 | the knees' share | the trunk from upright | the pelvis turned | the more bent knee | the hips down |
@@ -121,6 +121,54 @@ ikrig.hands_set(h, 1, grip, 1.0)                       // the right hand (1) on 
 
 - **Hands** (`hands_new`, `hands_set`, `hands_set_on`): hands on grips in the world, or held on a joint (`hands_set_on`: a rifle on the aimed chest), the fingers wrapped round a handle (`hands_wrap`), an index on a trigger (`hands_trigger`). A load in the hands (`hands_load`) leans the trunk away from it and slows the character ([character.md](character.md)). A held hand's wrist can be kept straight (`hands_wrist_neutral`), a hold fitted to the wrist's easy range and the arm's room before it is placed (`hands_hold_fit`), and an elbow swivelled out of the trunk's flesh; `ae3d.items` asks for these to hold a thing by its handles ([items.md](items.md)).
 
+<!-- example: examples/docs/ik.ae#ring -->
+```aether
+left = core.v3_cross(core.vec3(0.0, 1.0, 0.0), ahead)
+middle = core.v3_add(core.vec3(0.0, 1.2, 0.0), core.v3_mul(ahead, 0.45))
+turned = 0.0
+k = 0
+while k < 120 {
+    turned = turned + 1.0 * STEP                       // the wheel turned at 1 rad/s, however fast it goes
+    // Both hands on it: 19 cm from its middle to its rim's, the rim 3 cm through, its axle straight ahead.
+    ikrig.hands_ring(h, 0 - 1, middle, ahead, left, 0.19, 0.015, turned, 1.0)
+    engine.update(e, STEP)
+    k = k + 1
+}
+past, short = ikrig.hands_ring_fit(h, 0)               // the left arm past a person's range, and short of its place
+```
+
+- **A ring that turns** (`hands_ring`: a steering wheel, a valve's handwheel, a ship's wheel): both hands on it, asked each step with how far it is turned. A hand stays where it took hold and goes round with the ring, its palm rolling round the ring's tube, its elbow and shoulder with it; the way the arm holds depends only on where round the ring the hand is, so it goes the same way back. How far each hand can go inside a person's wrist, forearm and shoulder ranges is `hands_ring_arc`; past that it lets go and takes hold again further back, the other hand on the ring all the while and the arms uncrossed. A hand on its way goes no faster than `hands_speed_most` lets its arm's joints turn; where the second arm comes to its end before the first is back, the ring slides through that hand there. `hands_ring_holding` says which hands are on it. `hands_ring_keep` holds on past it instead, and `hands_ring_fit` says by how much. The hands belong at a quarter to three unless `hands_ring_marks` says where; `hands_ring_off` lets go. A hold whose elbow the game wants at a place of its own takes a swing (`hands_hold_swing`).
+
+## Out of the solids beside it
+
+<!-- example: examples/docs/ik.ae#beside -->
+```aether
+chest = engine.object(e, "Chest", null)                // a box 0.8 m high, its side 0.7 m ahead, 10 cm past the hand
+behaviour.object_set_position(chest, core.v3_add(core.vec3(0.0, 0.4, 0.0), core.v3_mul(ahead, 1.1)))
+physics.box_collider(chest, core.vec3(0.4, 0.4, 0.4), physics.material(0.8, 0.0))
+kept = beside.beside_new(r, physics.of(e))             // its flesh, off its skin
+animator.set_beside(a, kept)                           // after the body and the hands: they keep their marks
+```
+
+- **What it is for** (`ae3d.beside`, #2127): a capsule keeps a walker out of the world. Kneeling, bent or reaching where it works, a figure's trunk, head, arms and thighs leave that capsule. This reads them against the solids near, still and moving, after the body and the hands and before a warp's pins.
+- **Its flesh** is 17 capsules fitted once to its own skin: four across the trunk, one on the head, two along each upper arm, forearm and thigh. The hands, the shins and the feet are not among them.
+- **What gives.** The trunk bends and turns, the hips go over the feet, the neck turns, an arm on its mark swivels round the line from its shoulder to its wrist, a thigh round its leg's. A hand on a mark of the world stays on it and a foot where it stands, both to their turn. Of all the ways out it takes the one that moves the least mass the least, each turn weighed by the inertia it carries, so an elbow gives before the trunk and the trunk before the hips.
+- **Step to step** it starts from the last answer drawn back toward the pose asked, on the hands' spring, and goes only as far as the solids ask. A way out is kept while it serves, and gone, the figure eases back.
+- **What the game says**: `beside_ignore(b, o)` passes a thing over (a stool it sits on, a thing it holds), `beside_name(b, o)` reads only what is named, `beside_seen(b)` is an overlap query's settings (layers, still or moving), `beside_set_on(b, false)` eases it off.
+- **What the game reads**: `beside_depth` (metres still in after all it could do, 0 clear), `beside_part` and `beside_part_name`, `beside_part_depth`, `beside_point`, `beside_way`, `beside_object`, `beside_hand_short`. A depth left means no pose does it from there: only another place to work from does.
+- **A hand whose arm cannot be there** stops where the arm meets the solid, and no touch of it pushes the body by more than the reach the arm has left: its length less its shoulder's distance from the mark. A hand holding what the other hand holds stops with it. `beside_hand_short(b, side)` is how far it is off its mark, and it goes back once it can.
+- **Measured** (`test_beside_solids`, the UE5 mannequin, 60 Hz, 2026-12-30; the most over each scene; the costs the middle of a run's, other builds going):
+
+| | flesh in, off and on | drawn skin in | palms off, on | fastest joint, no solid and on | cost |
+|---|---|---|---|---|---|
+| kneeling, hands on a ring 10 cm off a box's side | 34.9, 0 mm | 35.4, 1.7 mm | 0.00007 mm | 8.07, 8.07 rad/s | 23.1 µs |
+| bent over a box's edge, hands 0.5 m in | 131.5, 7.0 mm | 59.8, 5.6 mm | 3.1 mm | 26.4, 27.1 rad/s | 19.9 µs |
+| that box moved 0.2 m at it at 0.3 m/s | 177.3, 5.9 mm | 59.9, 14 mm | 1.3 mm | 48.8, 74.0 rad/s | |
+| a tool in two hands at its work over a box | 15.1, 0.2 mm | | the tool's end 0, the second hand 9.2 mm and says so | 9.78, 9.44 rad/s | |
+
+  Beside one body of 101 hulls, 18 of them near, 16 µs; with only the ground near, 8.5 µs. The bent and the moved scenes are over what is asked of them (#2142, #2143): the bent one's 7.0 mm is the trunk as the pose asked throws an elbow to its other side, which is there with no solid (#2155).
+- **What bears it** (the ground under a knee, a seat under its thighs) is not taken out of it and not told of; it only goes no deeper.
+
 ## What it is held to
 
 `test_anim_pipeline` (2026-11-19, `bea4c991`):
@@ -149,6 +197,18 @@ ikrig.hands_set(h, 1, grip, 1.0)                       // the right hand (1) on 
 | five 0.2 m stairs a step deep, up and down: a planted sole off; a sole into it; the knees | 2.18 mm; 0.0075 mm; 117 degrees | 1 cm; 5 mm; 150 |
 | five 0.2 m stairs 0.3 m deep, the stride cut to 0.40: the same | 1.94 mm; 1.94 mm; 127 degrees | 1 cm; 5 mm; 150 |
 | a 20 degree ramp up and down at 0.7 of the stride: a foot down's sole off it; into it; a flat foot's heel and pad off the clip's heights | 0.34 mm; 0.0075 mm; 0.56 mm | 1 cm; 5 mm; 5 mm |
+
+`test_hands_ring` (a seated driver on a steering wheel 28 cm across, a level handwheel; 2026-12-30):
+
+| | measured | held to |
+|---|---|---|
+| the wheel 120 degrees either way and back: each holding arm past a person's wrist, forearm and shoulder ranges; its palm off its place | none; under 1e-9 mm | none; 1 mm |
+| how far round each hand holds: going over the top, going under | 147 to 159 degrees, 90 to 96 | 120, 80 |
+| an elbow at one angle of the wheel, there and back | 0 mm apart | 1 mm |
+| the arms' flesh apart; a forearm off the rim | 174 mm; 78 mm | over 0 |
+| the same at up to 370 degrees a second: the fastest joint | 14.3 rad/s | 14.86, the figure's own takes' |
+| 400 degrees at 180 a second and back: both hands off it; the arms apart | never; 81 mm | never; over 0 |
+| two turns of the handwheel at 2 rad/s: the same | never; 147 mm | never; over 0 |
 
 **On hard ground.** `tests/test_feet_edges.ae` (#977) walks the UE5 mannequin on 100STYLE's gaits with its capsule over the plaza's own kerb, steps, deck and ramp, as `tools/plaza_showcase.ae` builds them, 4 s a walk at angles and offsets that put a sole half over an edge and a toe over a drop. Every walk is held to no sole 5 mm into the ground or a solid, no toe sliding 5 mm in a stance, no foot 5 mm past the hips' middle and no toe thrown 1.5 m/s faster than its clip; the fastest joint is held to the gaits' own plus a fifth along the kerb's near side and up the steps only, and at the other edges with `AE3D_EDGES_ALL=1` (#977, not met yet). On 2026-11-30 at `83958b0e`, 77 of its 79 checks pass:
 

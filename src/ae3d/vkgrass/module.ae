@@ -31,7 +31,7 @@ import ae3d.vkspirv
 import ae3d.core
 
 exports (
-    start, stop, frame_start, create, destroy, valid, capacity, place, placed, draw, count, roots, reach, cast_keep, shadow_draw, TILE, CASCADES
+    start, stop, cut, frame_start, create, destroy, valid, capacity, place, placed, tiles, whole, draw, count, roots, reach, cast_keep, shadow_draw, TILE, CASCADES
 )
 
 extern calloc(count: int, size: int) -> ptr
@@ -45,6 +45,10 @@ const FRAMES = 4                    // ae3d.vkframe's
 const MAX_FIELDS = 16
 // The side of a tile, in metres: a workgroup's ground.
 const TILE = 4.0
+// The view is looked for in the square of tiles by blocks, this many a side at
+// the most, of this many tiles a side at the least (dispatch_seen).
+const BLOCKS = 32
+const BLOCK_LEAST = 4
 const COMMAND_BYTES = 20
 // The near and far streams' commands, then a cascade's casters' each.
 const COMMANDS = 6
@@ -65,6 +69,8 @@ const BINDINGS = 6
 const LEAN_AS_GROWN = 8453888
 // The record: an instance's twenty floats (ae3d.vkpipes' INSTANCE_STRIDE).
 const RECORD_BYTES = 80
+
+var g_whole = false
 
 struct GrassState {
     in_use: bool
@@ -93,6 +99,9 @@ struct GrassState {
     placed: bool                   // placed this frame
     read_slot: int                 // the slot whose readback was last finished
     d0: float                      // the distance the thinning starts at, as the budget brought it
+    pixels: float                  // the pixels a metre spans a metre from the eye, as it was last placed for
+    since: int                     // the frames placed since the last cut
+    tiles: int                     // the tiles the last placement looked at
     cast_keep: ptr                 // float[CASCADES]: each cascade's share of its blades that cast (#1501)
 }
 
@@ -102,6 +111,22 @@ var g_pool: ptr = null
 var g_layout: ptr = null
 var g_pipeline: ptr = null
 var g_commands: ptr = null
+
+// The rounds of the frame slots the budget takes a whole step in after a cut:
+// a view's count goes as the square of the distance or near it, so the second
+// has little left to do.
+const SETTLES = 2
+
+// The next frame has nothing to do with the last (engine.camera_cut): the
+// budget is to settle at once.
+cut() {
+    if g_fields == null { return }
+    i = 0
+    while i < MAX_FIELDS {
+        field_at(i).since = 0
+        i = i + 1
+    }
+}
 
 field_at(index: int) -> *GrassState {
     return (g_fields + index * sizeof(GrassState)) as *GrassState
@@ -209,6 +234,8 @@ start() -> bool {
     compute.stage.module = shader
     compute.stage.pName = "main"
     compute.layout = g_layout
+    // Dispatched a strip at a time, each from a first tile of its own (place).
+    compute.flags = vk.PIPELINE_CREATE_DISPATCH_BASE_BIT
     out = cell()
     r = vkdevice.compute_pipelines(d, 1, compute as ptr, null, out)
     g_pipeline = taken(out)
@@ -548,12 +575,12 @@ put_vec4(at: f32[], k: int, v: Vec4) {
 // metres; root.w the variation; fade.z the lean, fade.w the cover from
 // above) placed for the view
 // `frustum` from the eye (ex, ey, ez), `pixels` the pixels a metre spans a
-// metre from the eye, recorded into this frame's commands before any pass
+// metre from the eye, the fade `longer` times as far (core.lens_longer), recorded into this frame's commands before any pass
 // opens: the map copied in where it changed, the commands reset with the
 // templates' index counts, a workgroup a tile of the square round the eye
-// that the fade reaches, and the streams and commands made visible to the
+// that the fade reaches and the view sees, and the streams and commands made visible to the
 // vertex input and the indirect reads that follow.
-place(handle: int, g: *Meadow, frustum: *Frustum, ex: float, ey: float, ez: float, pixels: float,
+place(handle: int, g: *Meadow, frustum: *Frustum, ex: float, ey: float, ez: float, pixels: float, longer: float,
       near_indices: int, far_indices: int, far_mesh: int, front: Vec3, cascades: int, splits: ptr,
       texels: ptr) -> bool {
     if !vkframe.recording() || vkframe.pass_open() || !valid(handle) || g == null { return false }
@@ -563,7 +590,7 @@ place(handle: int, g: *Meadow, frustum: *Frustum, ex: float, ey: float, ez: floa
     if map == null || map.width != c.width || map.height != c.height { return false }
     frame = vkframe.frame_slot()
     commands = vkframe.frame_commands()
-    reach = g.fade.y
+    reach = g.fade.y * longer
     if reach <= 0.0 { return false }
 
     // The distance the thinning starts at: where a blade is lod_pixels
@@ -576,9 +603,27 @@ place(handle: int, g: *Meadow, frustum: *Frustum, ex: float, ey: float, ez: floa
     if lod_pixels <= 0.0 { lod_pixels = 1.0 }
     sharp = width * pixels / lod_pixels
     budget = g.lod.z
-    if c.d0 <= 0.0 { c.d0 = sharp }
+    if c.d0 <= 0.0 {
+        c.d0 = sharp
+        c.since = 0
+    }
+    // Another lens. One k times as long sees a k-th of the ground across, so
+    // as many blades are in the view of it from a square root of k as far off.
+    // Left where it was, the grass of a wide view was thinned for one under a
+    // lens 15 times as long: separate clumps, their blades back in 135 frames.
+    if c.pixels > 0.0 && pixels > 0.0 && pixels != c.pixels { c.d0 = c.d0 * sqrt(pixels / c.pixels) }
+    c.pixels = pixels
     drawn = (count(handle, 0) + count(handle, 1)) as float
-    if budget > 0.0 && drawn > 0.0 {
+    since = c.since
+    c.since = since + 1
+    if budget > 0.0 && since <= SETTLES * FRAMES {
+        // After a cut no picture is to be kept to, and the counts are of the
+        // view before it until this slot comes round: the first of the new
+        // view's takes all of the step, and so does the first after that.
+        if since > 0 && since % FRAMES == 0 && drawn > 0.0 && (drawn > budget || drawn < budget * 0.85) {
+            c.d0 = c.d0 * sqrt(budget * 0.92 / drawn)
+        }
+    } else if budget > 0.0 && drawn > 0.0 {
         // The count of a view goes as D0 squared: a square root's step
         // toward the budget, held still between 0.85 and 1 of it (a still
         // camera's thinning does not move) and to 2% a frame outside it,
@@ -709,8 +754,8 @@ place(handle: int, g: *Meadow, frustum: *Frustum, ex: float, ey: float, ez: floa
     at[39] = (g.blade.w * TILE * TILE) as f32
     at[40] = c.d0 as f32
     at[41] = g.lod.y as f32
-    at[42] = g.fade.x as f32
-    at[43] = g.fade.y as f32
+    at[42] = (g.fade.x * longer) as f32
+    at[43] = reach as f32
     at[44] = g.lod.w as f32
     at[45] = TILE as f32
     at[46] = g.fade.z as f32
@@ -753,7 +798,7 @@ place(handle: int, g: *Meadow, frustum: *Frustum, ex: float, ey: float, ez: floa
     (one as ptr[])[0..1][0] = (c.sets as ptr[])[0..FRAMES][frame]
     vk.vkCmdBindDescriptorSets(commands, vk.PIPELINE_BIND_POINT_COMPUTE, g_layout, 0, 1, one, 0, null)
     free(one)
-    vk.vkCmdDispatch(commands, tx1 - tx0 + 1, tz1 - tz0 + 1, 1)
+    c.tiles = dispatch_seen(commands, frustum, g.heights.x, g.heights.x + g.heights.y + g.blade.x * 1.4, tx0, tz0, tx1 - tx0 + 1, tz1 - tz0 + 1)
 
     buffer_barrier(commands, c.draws.buffer, vk.ACCESS_SHADER_WRITE_BIT,
                    vk.ACCESS_INDIRECT_COMMAND_READ_BIT | vk.ACCESS_TRANSFER_READ_BIT,
@@ -773,6 +818,55 @@ place(handle: int, g: *Meadow, frustum: *Frustum, ex: float, ey: float, ez: floa
                    vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT, vk.PIPELINE_STAGE_VERTEX_INPUT_BIT)
     c.placed = true
     return true
+}
+
+// The tiles of the `wide` by `deep` from (tx0, tz0) that `frustum` may see
+// dispatched, ground and blades between the heights `low` and `high`: how
+// many. The square is read in blocks, BLOCKS a side at the most, and each
+// strip of them goes from its first block in the view to its last. Through a
+// long lens the grass reaches for kilometres and the view is a sliver of that
+// square: sent whole, most of its tiles were only looked at to be dropped.
+dispatch_seen(commands: ptr, frustum: *Frustum, low: float, high: float, tx0: int, tz0: int, wide: int, deep: int) -> int {
+    most = wide
+    if deep > most { most = deep }
+    block = (most + BLOCKS - 1) / BLOCKS
+    if block < BLOCK_LEAST { block = BLOCK_LEAST }
+    sent = 0
+    z = 0
+    while z < deep {
+        nz = block
+        if z + nz > deep { nz = deep - z }
+        first = 0 - 1
+        last = 0
+        x = 0
+        while x < wide {
+            nx = block
+            if x + nx > wide { nx = wide - x }
+            lo = Vec3 { x: ((tx0 + x) as float) * TILE, y: low, z: ((tz0 + z) as float) * TILE }
+            hi = Vec3 { x: ((tx0 + x + nx) as float) * TILE, y: high, z: ((tz0 + z + nz) as float) * TILE }
+            if g_whole || core.frustum_box_visible(frustum, lo, hi) {
+                if first < 0 { first = x }
+                last = x + nx
+            }
+            x = x + block
+        }
+        if first >= 0 {
+            vk.vkCmdDispatchBase(commands, first, z, 0, last - first, nz, 1)
+            sent = sent + (last - first) * nz
+        }
+        z = z + block
+    }
+    return sent
+}
+
+// Every tile of the square looked at whatever the view: what leaving most of
+// them out saves, and that it leaves no blade out, for a test or a measurement.
+whole(on: bool) { g_whole = on }
+
+// The tiles the last placement of a field looked at.
+tiles(handle: int) -> int {
+    if !valid(handle) { return 0 }
+    return field_at(handle - 1).tiles
 }
 
 // A lit draw of `mesh` with stream `level` (0 near, 1 far) of field
