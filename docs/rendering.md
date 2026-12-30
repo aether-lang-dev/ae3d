@@ -2251,6 +2251,7 @@ a satin floor while its top is not.
 ```
 engine.set_ray_reflections(e, 32.0, 0.38)      // what is traced, and up to which roughness
 engine.set_glossy_reflections(e, true)         // as soft as the surface is rough
+engine.set_reflections_past_reach(e, true)     // on from the start: past 32 m, what the screen shows
 engine.glossy_reflections_drawn(e)             // whether the frames are drawn with it yet
 engine.glossy_reflections_refused(e)           // why it is not on, in words
 ```
@@ -2271,11 +2272,23 @@ they are without it (left) and with `AE3D_GLOSSY=1` (right).*
 - The history is looked for where the thing in the mirror was seen, which is
   not where the surface was, and gives way where this frame's rays leave their
   mean no room for what it says.
+- What stands past the reach of the rays is taken from the screen (#1926): a ray
+  that met nothing is followed on over what the picture shows, to the horizon,
+  from any surface whatever way it lies (`ae3d.shaders.march`), and what it
+  meets there goes through the same filter. Without it the reach is a line
+  across a wet road, past which it shows the sky and not the buildings under
+  it. Over the last 15 percent of the reach the one gives way to the other;
+  where the picture does not show what a ray would meet, off its edge or behind
+  a nearer thing, it stays the sky's, faded in over the last 8 percent of the
+  picture. A thing under two pixels tall over the ground it is seen in is not
+  met. `engine.set_reflections_past_reach(e, false)` leaves it out. Its cost is
+  in `mirror_history`, and it takes one image more, 17 MB at 1920x1080.
 - Of a coat and what is under it, the one that gives the eye the more is
   filtered. The other keeps the ray down the middle of its lobe.
 - Blended things (glass, smoke, streaks) are drawn over it as ever; their own
   reflections are what they were. So are those in a view a program draws beside
-  the window, in a capture and in a probe.
+  the window, in a mirror's picture, in a capture and in a probe: there the
+  reflections end where the rays do.
 - It reads one sample a pixel. Asked for before `engine.run` it leaves out the
   multisampling the program did not ask for, with the temporal pass in its
   place; a program that asked for multisampling keeps it, and the filter is
@@ -2307,6 +2320,10 @@ every frame with one ray a pixel (left), a soft streak filtered (right).*
 256 frames of bare rays, a still frame's grain and a moving camera's, and that
 post: what it does to a pixel of the road changes by 0.62 levels of 255 from a
 frame to the next, and by 2.56 with one ray down the middle.
+`tests/test_reflections_past_reach.ae` holds a road beside a lit wall 300 m long,
+under rays of 20 m, to the same road under rays that reach the whole wall, row
+by row across the reach's end; `tests/test_march.ae` holds where a ray is said
+to end to where it does, on ground of every grade and camber, without a device.
 
 ### Low latency
 

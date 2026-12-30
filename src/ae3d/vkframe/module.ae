@@ -76,6 +76,7 @@ import ae3d.shaders.taa
 import ae3d.shaders.ssao
 import ae3d.shaders.signal
 import ae3d.shaders.glossy
+import ae3d.shaders.march
 import ae3d.shaders.hemisphere
 import ae3d.vksignal
 import ae3d.vksignal (Signal)
@@ -138,7 +139,7 @@ exports (frames_lost, stat_cpu_ms, fence_slow, picture_update, picture_update_pa
     prepass_available, solid_prepass, depth_block, depth_batch, prepass_begin, prepass_end, prepass_over, set_prepassable, prepass_takes_draw, prepass_recording, set_prepass_cutout, set_field_map, cutout_prepass_available, set_capture_bypass, default_texture,
     max_texture_size, texture_destroy, dlss_available, set_dlss, dlss, dlss_asked, dlss_failed, dlss_recover, dlss_camera, history_drop, clip_correct,
     denoiser_available, denoiser_refused, denoiser_name, set_denoiser, denoiser, denoising, denoiser_step, set_guide_view, guide_view,
-    set_glossy, glossy, glossy_wanted, glossy_refused, glossy_step, glossy_now, glossy_begin, set_glossy_filter,
+    set_glossy, glossy, glossy_wanted, glossy_refused, glossy_step, glossy_now, glossy_begin, set_glossy_filter, set_glossy_march, glossy_marched,
     LATENCY_LEVELS, latency_available, latency_refused, latency_absent, set_low_latency, low_latency, set_low_latency_least, latency_ms, turn_begun, turn_simulated, set_between, between_inputs, camera_wanted,
     SKY_PROJECTION, SKY_VIEW, SKY_CLOUD_SUN_COLOUR, SKY_SUN, SKY_CLOUD_FRAME, SKY_KIND, SKY_FLAT, SKY_TURBIDITY,
     SKY_CLOUD_SIZE, SKY_CLOUD_HISTORY, SKY_OVERCAST, SKY_OVERCAST_COLOUR, SKY_SUN_RADIUS, SKY_BYTES, sky_words, set_sky_int, set_sky_float, set_sky_vec3,
@@ -5138,6 +5139,16 @@ var g_glossy_gather_pass: ptr = null
 var g_glossy_spread_pass: ptr = null
 var g_glossy_lay_pass: ptr = null
 var g_glossy_filter = true
+// Rays that met nothing within their reach followed on over the screen
+// (ae3d.shaders.march), and the image that says what each met there.
+var g_march = true
+var g_march_now = false
+var g_march_beyond_pass: ptr = null
+var g_march_fill_pass: ptr = null
+var g_march_texture = 0
+var g_march_framebuffer: ptr = null
+var g_march_width = 0
+var g_march_height = 0
 
 // On or off; whether it is on. Refused with a reason in glossy_refused.
 set_glossy(on: bool) -> bool {
@@ -5166,6 +5177,12 @@ glossy_now() -> bool { return g_glossy_now && !g_view_frame }
 // For a test: off, each pixel shows its own ray and nothing is averaged, so
 // the mean of many frames is what the filter's one has to come to.
 set_glossy_filter(on: bool) { g_glossy_filter = on }
+
+// Off, what lies past the rays' reach is the sky in a wet road, as it is in a
+// view and in a mirror's picture.
+set_glossy_march(on: bool) { g_march = on }
+// Whether this frame of the window's has it.
+glossy_marched() -> bool { return g_march_now && glossy_now() }
 
 // Between two frames: what it needs brought on (vkpipes.twins_step), and the
 // frames drawn with it from the one that finds it there. `traces`: whether
@@ -5230,6 +5247,12 @@ fn glossy_drop() {
     g_glossy_spread_pass = null
     vkquote.pass_free(g_glossy_lay_pass as *QuotedPass)
     g_glossy_lay_pass = null
+    vkquote.pass_free(g_march_beyond_pass as *QuotedPass)
+    g_march_beyond_pass = null
+    vkquote.pass_free(g_march_fill_pass as *QuotedPass)
+    g_march_fill_pass = null
+    march_drop()
+    g_march_now = false
     vksignal.release(g_shown as *Signal)
     g_shown = null
     g_glossy = false
@@ -5251,18 +5274,111 @@ fn glossy_made() -> bool {
                                             vkspirv.GLOSSY_SPREAD_QUOTED_HASH, vktargets.hdr_pass(), 2) as ptr
     g_glossy_lay_pass = vkquote.pass_blended_new(glossy.lay(empty, empty), vkspirv.GLOSSY_LAY_QUOTED_VERT, vkspirv.GLOSSY_LAY_QUOTED_FRAG,
                                                  vkspirv.GLOSSY_LAY_QUOTED_HASH, vktargets.lay_pass(), 1, vkpipes.BLEND_PREMULTIPLIED) as ptr
+    here = vec3(0.0, 0.0, 0.0)
+    g_march_beyond_pass = vkquote.pass_new(march.beyond(empty, empty, empty, empty, empty, none_yet, none_yet, zero_mat4(), zero_mat4(), here, 1.0,
+                                                        1.0, 0.0),
+                                           vkspirv.MARCH_BEYOND_QUOTED_VERT, vkspirv.MARCH_BEYOND_QUOTED_FRAG,
+                                           vkspirv.MARCH_BEYOND_QUOTED_HASH, vktargets.hdr_pass(), 1) as ptr
+    g_march_fill_pass = vkquote.pass_new(march.fill(empty, empty, empty, none_yet, 1.0), vkspirv.MARCH_FILL_QUOTED_VERT,
+                                         vkspirv.MARCH_FILL_QUOTED_FRAG, vkspirv.MARCH_FILL_QUOTED_HASH, vktargets.hdr_pass(), 1) as ptr
     // Told nothing of how near a thing was: its own passes ask the rays.
     g_shown = vksignal.signal_new(WIDEST, 0.0, false, upscaletime.MOST) as ptr
-    return g_glossy_kept_pass != null && g_glossy_gather_pass != null && g_glossy_spread_pass != null && g_glossy_lay_pass != null
+    return g_glossy_kept_pass != null && g_glossy_gather_pass != null && g_glossy_spread_pass != null && g_glossy_lay_pass != null &&
+           g_march_beyond_pass != null && g_march_fill_pass != null
 }
 
 // At the window's frame's start, its halves settled: whether its opaque draws
 // write their reflections apart.
 fn glossy_frame() {
     g_glossy_now = false
+    g_march_now = false
     if !g_glossy || g_guided || !g_depth_split || g_light_only || g_capture_bypass { return }
     if vktargets.guided_framebuffer() == null || vktargets.lay_framebuffer() == null || vktargets.velocity_texture() == 0 { return }
     g_glossy_now = vksignal.fit(g_shown as *Signal, vktargets.render_width(), vktargets.render_height())
+    if g_glossy_now && g_march { g_march_now = march_fit(vktargets.render_width(), vktargets.render_height()) }
+}
+
+fn march_drop() {
+    if g_march_framebuffer != null { vk.vkDestroyFramebuffer(vkhost.device(), g_march_framebuffer, null) }
+    if g_march_texture != 0 { vkdesc.texture_destroy(g_march_texture) }
+    g_march_framebuffer = null
+    g_march_texture = 0
+    g_march_width = 0
+    g_march_height = 0
+}
+
+// The march's image `w` by `h`, 17 MB at 1920 by 1080. False where the device
+// would not make it: the reflections then end where the rays do.
+fn march_fit(w: int, h: int) -> bool {
+    if g_march_width == w && g_march_height == h { return true }
+    if g_march_texture != 0 { vkdevice.wait_idle(vkhost.device()) }
+    march_drop()
+    made, framebuffer = vktargets.half_float_target(w, h, "march")
+    if made == 0 { return false }
+    g_march_texture = made
+    g_march_framebuffer = framebuffer
+    g_march_width = w
+    g_march_height = h
+    return true
+}
+
+// The scene's colour between its halves, from what the opaque draws wrote to
+// what a shader reads (`read`), and back.
+fn scene_read(read: bool) {
+    drawn = vk.IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+    shown = vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+    drawn_by = vk.ACCESS_COLOR_ATTACHMENT_WRITE_BIT | vk.ACCESS_COLOR_ATTACHMENT_READ_BIT
+    barrier = calloc(1, sizeof(VkImageMemoryBarrier))
+    image = vktexture.image_of(vktargets.post_texture())
+    before = vk.PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
+    after = vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+    if read {
+        lamp_barrier(barrier, image, drawn, shown, drawn_by, vk.ACCESS_SHADER_READ_BIT)
+    } else {
+        lamp_barrier(barrier, image, shown, drawn, vk.ACCESS_SHADER_READ_BIT, drawn_by)
+        before = vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT
+        after = vk.PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
+    }
+    (barrier as *VkImageMemoryBarrier).subresourceRange.aspectMask = vk.IMAGE_ASPECT_COLOR_BIT
+    vk.vkCmdPipelineBarrier(commands_now(), before, after, 0, 0, null, 0, null, 1, barrier)
+    free(barrier)
+}
+
+// The rays that met nothing within their reach followed over the screen, and
+// what they meet there put in the sky's place: into BETWEEN, the light a pixel
+// as the draws' guide has it, and into the march's image how far off it is.
+fn march_on(s: *Signal, w: int, h: int, focal: float, white: float) {
+    lens = (g_upscale_camera as float[])[0..20]
+    block = vkdesc.block(vkdesc.PROGRAM_SCENE)
+    eye = ((block + vkscene.OFF_VIEWPOS) as f32[])[0..3]
+    // As the draws' own rays: another place in the lobe every frame, for
+    // these are gathered over the frames whatever the picture is.
+    turn = ((g_frame_serial % 4096) as float) * 0.6180339887
+    turn = turn - ((turn as int) as float)
+    b = vkquote.shader(g_march_beyond_pass as *QuotedPass)
+    _a = gpu.set_vec2(b, "size", w * 1.0, h * 1.0)
+    _b = gpu.set_vec2(b, "depth_w", lens[16], lens[17])
+    _c = gpu.set_mat4_f32(b, "inv_view_projection", block + vkscene.OFF_INVVIEWPROJECTION)
+    _d = gpu.set_mat4_f32(b, "view_projection", block + vkscene.OFF_VIEWPROJECTION)
+    _e = gpu.set_vec3(b, "eye", eye[0] as float, eye[1] as float, eye[2] as float)
+    _f = gpu.set_float(b, "focal", focal)
+    _g = gpu.set_float(b, "reach", ((block + vkscene.OFF_REFLECTIONREACH) as f32[])[0..1][0] as float)
+    _h = gpu.set_float(b, "turn", turn)
+    signal_image(g_march_beyond_pass, "found", vktargets.guide_texture(vktargets.GUIDE_FACING))
+    signal_image(g_march_beyond_pass, "told", vktargets.guide_texture(vktargets.GUIDE_DIFFUSE))
+    signal_image(g_march_beyond_pass, "weight", vktargets.guide_texture(vktargets.GUIDE_MIRROR))
+    signal_image(g_march_beyond_pass, "ends", vktargets.guide_texture(vktargets.GUIDE_REACH))
+    signal_depth(g_march_beyond_pass)
+    signal_pass(g_march_beyond_pass, 0, g_march_framebuffer, w, h)
+    scene_read(true)
+    f = vkquote.shader(g_march_fill_pass as *QuotedPass)
+    _i = gpu.set_vec2(f, "size", w * 1.0, h * 1.0)
+    _j = gpu.set_float(f, "top", white * glossy.BRIGHTEST)
+    signal_image(g_march_fill_pass, "scene", vktargets.post_texture())
+    signal_image(g_march_fill_pass, "found", vktargets.guide_texture(vktargets.GUIDE_FACING))
+    signal_image(g_march_fill_pass, "marched", g_march_texture)
+    signal_pass(g_march_fill_pass, 0, vksignal.framebuffer(s, vksignal.BETWEEN), w, h)
+    scene_read(false)
 }
 
 // Every frame of the window's, before its scene pass opens: the motion
@@ -5316,6 +5432,14 @@ fn lay_glossy() {
     found = vktargets.guide_texture(vktargets.GUIDE_FACING)
     told = vktargets.guide_texture(vktargets.GUIDE_DIFFUSE)
     ends = vktargets.guide_texture(vktargets.GUIDE_REACH)
+    // What the filter is given for the rays' light. BETWEEN is free until the
+    // filter's first half, which reads what was gathered.
+    shown = found
+    if g_march_now {
+        march_on(s, w, h, focal, 1.0 / exposure)
+        shown = vksignal.texture(s, vksignal.BETWEEN)
+        ends = g_march_texture
+    }
     // With no history this frame's stands in for it, unread.
     fresh = 0.0
     old = vksignal.texture(s, vksignal.history(s))
@@ -5333,7 +5457,7 @@ fn lay_glossy() {
     _e = gpu.set_mat4(g, "last_from_now", g_upscale_camera)
     _f = gpu.set_float(g, "focal", focal)
     _g = gpu.set_float(g, "white", 1.0 / exposure)
-    signal_image(g_glossy_gather_pass, "found", found)
+    signal_image(g_glossy_gather_pass, "found", shown)
     signal_image(g_glossy_gather_pass, "told", told)
     signal_image(g_glossy_gather_pass, "ends", ends)
     signal_image(g_glossy_gather_pass, "history", old)
