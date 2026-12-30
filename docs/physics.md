@@ -519,6 +519,24 @@ not bodies at all but a model each, stepped with the world.
   downshift's blip is heard on load and as long at any step rate the car
   holds at (#1560). `save` and `restore` take the car's whole
   state as floats, for rewinds and replays.
+- **Ignition cut and speed limiter** (#2191): `vehicle.set_ignition_cut(v,
+  share)` makes a share of the engine's firings miss, 0 (none, the default)
+  to 1 (all), and leaves the throttle where the pedal has it. It is for a
+  law of the game's own: a launch's revs, a flat shift, an engine that
+  misses. `vehicle.set_speed_limiter(v, m_s)` holds a road speed by the
+  same cut, as a pit lane's limiter does with the foot flat; 0 is none. It
+  cuts nothing `LIMITER_BAND` (0.5 m/s) under its speed, everything at it
+  and in proportion between, so a car comes up to it and not past it. It
+  cuts and never brakes: faster than its speed, or downhill, a car is
+  slowed by its drag and its engine alone. `vehicle.engine_cut(v)` is the
+  share that misses now, the greater of the two. With `engine_throttle`
+  open it tells a cut from a lifted foot. A cut engine is braked by its
+  friction (`drive.friction`, `drive.friction_rpm`); `drive.pumping` is the
+  share of that which a shut throttle makes and an open one spares. No
+  source was found for that share, so it is 0: the same friction either
+  way, until a car's spec says otherwise. The cut is in the saved state
+  (`save`, `restore`: `STATE_FLOATS` is 88, it was 85), and a car that never
+  asks for one runs the same to the bit. `tests/test_ignition_cut` holds it.
 - **The tyre in the ride** (`set_tyre_ride(spec, corner, stiffness,
   damping, unsprung)`, #1301): the tyre's vertical stiffness and damping,
   and the corner's unsprung mass (the wheel, upright, brake and half the

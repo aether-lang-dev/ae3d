@@ -86,6 +86,19 @@ As Unity's `Animator.cullingMode` and Unreal's `VisibilityBasedAnimTickOption`: 
 
 What the drawing needs of the fixed steps, each figure's joints in its own space for the last two of them, is worked out once a frame in the pose phase, and not for a figure at rest (#2093): in a frame of six steps it was worked out six times and four were thrown away. The profiler has it as `animator: pose kept for the frame`.
 
+### No steps while it stands
+
+A figure that stands, asked nothing and touched by nothing, takes no steps of its mover, its steering or its own (#2197). It is so as made, and there is nothing to set. Unreal's and Unity's controllers move once a frame; a game whose world steps 120 times a second and is drawn 20 times moved each of its people six times for a picture, the standing ones with them.
+
+A step of a figure is worked out from the figure, its mover, its capsule and what is about them, and from nothing else. When a step has left all of these as they were, the next would do so again, so it is left out, until any of them is another:
+
+- **What the game sets, through whichever call.** The three are compared whole, not by a list of what may be set. A point it looks or aims at is not among them: its gaze follows that at rest.
+- **What is about it** (`physics.character_about`): every shape its capsule could meet and the ground under it, where each is and how it moves; the solid characters beside it; the bodies lying near it. A body coming at it, a door on its way, the deck it stands on setting off, a floor taken away or a neighbour's step wakes it in the step they happen in, not one later.
+
+The step left out would have changed nothing, so a figure is where it would be **to the last bit**, on every run, saved, restored or driven over the network, with the rest or without. `character.at_rest(c)` says whether it rests; `character.rest_standing(c, false)` has it step always, for a check of the one against the other. Its pose, its feet and its breath are the animator's and go on (`rest_unseen` above leaves those out where nobody looks). A figure in a slot, an act, the air, a fall or a stagger steps as before.
+
+**Measured** (`benchmarks/bench_people_steps.ae`, `-O2`, 2026-12-30, one Windows machine shared with other builds; a world of 120 steps a second drawn at 20 frames): the mover, the steering and the character's own step of 70 people who stand cost 1.30 to 1.50 ms a frame, and 0.38 to 0.41 at rest: 3.3 µs a step each, and 0.9. With every other one of them walking the three cost 4.8 to 5.1 ms, and 4.6: a walker's step is some 21 µs, half of it the steering, so the walkers are the larger part of what is left. `tests/test_rest_standing.ae` holds ten people, each woken in a way of its own, to the same place, facing, velocities and joints as without the rest, to the last bit, at every step.
+
 ### Joints written once a frame
 
 <!-- example: examples/docs/lod.ae#once -->
