@@ -869,6 +869,37 @@ This uses the existing sky draw at far depth and the uploaded map's mip
 chain. Disabling it or clearing the map restores the original sky and
 clouds. By default a map only supplies lighting.
 
+### Two maps mixed by a share (#2151, Vulkan)
+
+A room lit by two sets of lamps is baked twice, once with all of them lit and
+once with a few. As lamps go out its light goes from the one to the other:
+
+```ae
+engine.set_environment(e, "room_all.hdr", 1.0)
+engine.set_environment_second(e, "room_few.hdr", 1.0)   // read here, once
+...
+engine.set_environment_mix(e, share)                    // 0 the first, 1 the second
+```
+
+Light adds up, so `(1 - share) A + share B` is what the two sets give together
+and no approximation. The same serves the hours of a day each baked as a map, or
+a door that opens on a lit yard. The diffuse light, the reflections, what a
+mirror's ray that leaves the scene sees and the backdrop all take the same share;
+a share of 0 is the first map's picture to the bit.
+
+The share may be set every frame. It reads no file: the frame it changes in
+remakes the capture and its filters, as a change of intensity does, and one that
+stands costs nothing. The global illumination's probes learn a moving share every
+eighth of the way and once more when it stands, since learning it whole takes all
+their rays in one frame. The first map's yaw turns both; each has its own
+intensity. A second map that does not load leaves the one before and
+`engine.environment_error()` says why; an empty path lets it go. On any program:
+`AE3D_ENV=a.hdr AE3D_ENV2=b.hdr AE3D_ENV_MIX=0.5`.
+
+Surfaces baked with the same two sets of lamps are the program's own: two
+textures mixed by the same share, in light and not in display values, stay in
+step with it.
+
 ### Cast shadows from a panorama
 
 For a panorama with one dominant sun, opt in with
