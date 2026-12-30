@@ -34,10 +34,16 @@ if [ "$leg" = start ]; then
     build benchmarks/bench_texture_start.ae bench_texture_start &&
         AE3D_BENCH_MODELS=24 AE3D_BENCH_SIZE=512 timeout 1200 ./build/bench_texture_start 2>&1 | tee "$out/bench.txt"
     from feat/start-settings-2169 "$root/../light" || exit 1
-    build examples/race_track.ae race_track && for r in 1 2 3; do
-        AE3D_START_TIMES=1 AE3D_WIDTH=320 AE3D_HEIGHT=180 AE3D_RAIN=10 AE3D_FRAMES=2 timeout 600 ./build/race_track > "$out/race_$r.txt" 2>&1
-        echo "== race $r exit $?"; grep -a " ms" "$out/race_$r.txt" | head -40
-    done
+    head=$(git rev-parse HEAD)
+    race() { # NAME
+        build examples/race_track.ae race_track && for r in 1 2 3; do
+            AE3D_START_TIMES=1 AE3D_WIDTH=320 AE3D_HEIGHT=180 AE3D_RAIN=10 AE3D_FRAMES=2 timeout 600 ./build/race_track > "$out/race_$1$r.txt" 2>&1
+            echo "== race $1 $r exit $?"; grep -a " ms" "$out/race_$1$r.txt" | head -40
+        done
+    }
+    git checkout -q 2a5418850 && race before
+    git checkout -q "$head" && race after
+    ran test_clouds
 else
     bin=$(sh scripts/glslang.sh) || { echo "no glslang"; exit 1; }
     export PATH="$bin:$PATH"
