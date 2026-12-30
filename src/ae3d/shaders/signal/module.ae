@@ -9,6 +9,8 @@
 //
 //   gather   this frame's folded into a history of it, by how many frames the
 //            history holds, each pixel's found where its surface was
+//   blocks   the means of four by four pixels, of this frame's and of what was
+//            gathered: how gather sees that what is wide and faint has changed
 //   spread   what was gathered, averaged over the surface round the pixel:
 //            widely where few frames are in it, hardly where many are
 //   motion_kept  last frame's motion vectors put aside, for gather to find
@@ -26,6 +28,8 @@
 //   motion          motion_kept's
 //   depth           the depth of what is drawn, this frame's
 //   size            all of theirs, in pixels (motion's is its own)
+//   now_blocks, old_blocks   blocks' of `raw` and of `history`
+//   grid, across    how many blocks there are each way
 //   fresh           1 where there is no history, else 0
 //   most            how many frames a history counts for, 31 at the most
 //   depth_w         the camera's: 1 / view depth is x clip z + y
@@ -46,7 +50,7 @@ import ae3d.shaderlib (vec2, vec3, vec4, mat4, Texture, texture_size, texel_fetc
                        exp, floor, floor_v2, clamp_v2, length_v2, clamp_v3, normalize, cross, dot, fract, sin, cos,
                        dfdx, dfdy, depth_clip, m4_at, length_v3, screen_y_sign)
 
-exports (gather, spread, motion_kept, facing_of, likely, unsure, TAPS)
+exports (gather, blocks, spread, motion_kept, facing_of, likely, unsure, TAPS, BLOCK)
 
 // How many places the filter reads round a pixel.
 const TAPS = 8.0
@@ -110,6 +114,74 @@ motion_kept(velocity: Texture) -> *GpuShader {
     }
 }
 
+// The pixels a block is across, and those `about` looks out to each way.
+const BLOCK = 4.0
+const ABOUT = 6.0
+
+// A sixteenth of the picture: of every block of `source`, this frame's or
+// gathered, the mean of its first two numbers, each pixel by the frames in it,
+// and those frames summed. A block is of one surface, its second pixel's: what
+// lies at another depth is left out of it.
+blocks(source: Texture, size: vec2, across: vec2) -> *GpuShader {
+    return fragment("signal_blocks") quote | uv: vec2 | {
+        last = size - vec2(1.0, 1.0)
+        from = clamp_v2(floor_v2(uv * across), vec2(0.0, 0.0), across - vec2(1.0, 1.0)) * BLOCK
+        z = read_state(texel_fetch(source, clamp_v2(from + vec2(1.0, 1.0), vec2(0.0, 0.0), last)).w).x
+        loose = z * 0.0625 + min(abs(dfdx(z)) + abs(dfdy(z)), z * 0.1)
+        sum = vec2(0.0, 0.0)
+        n = 0.0
+        k = 0.0
+        while k < BLOCK * BLOCK {
+            down = floor(k / BLOCK)
+            at = from + vec2(k - down * BLOCK, down)
+            k = k + 1.0
+            if at.x > last.x || at.y > last.y {
+                continue
+            }
+            one = texel_fetch(source, at)
+            state = read_state(one.w)
+            if abs(state.x - z) > loose {
+                continue
+            }
+            frames = max(state.y, 1.0)
+            sum = sum + xy(one) * frames
+            n = n + frames
+        }
+        sum = sum * (1.0 / max(n, 1.0))
+        return vec4(vec3(sum.x, sum.y, n), keep_state(z, 0.0, 0.0))
+    }
+}
+
+// The mean `mapped` (blocks') has of the pixels ABOUT to each side of `at`,
+// a place in pixels, on the surface `z` off: each block by how much of it lies
+// there. In z how many frames of a pixel it is of, 0 for none.
+@quotable
+about(mapped: Texture, across: vec2, at: vec2, z: float, loose: float) -> vec3 {
+    low = floor_v2((at - vec2(ABOUT, ABOUT)) * (1.0 / BLOCK))
+    sum = vec2(0.0, 0.0)
+    n = 0.0
+    k = 0.0
+    while k < 16.0 {
+        down = floor(k * 0.25)
+        q = low + vec2(k - down * 4.0, down)
+        k = k + 1.0
+        if q.x < 0.0 || q.y < 0.0 || q.x >= across.x || q.y >= across.y {
+            continue
+        }
+        over_x = min(q.x * BLOCK + BLOCK, at.x + ABOUT) - max(q.x * BLOCK, at.x - ABOUT)
+        over_y = min(q.y * BLOCK + BLOCK, at.y + ABOUT) - max(q.y * BLOCK, at.y - ABOUT)
+        part = clamp(over_x / BLOCK, 0.0, 1.0) * clamp(over_y / BLOCK, 0.0, 1.0)
+        one = texel_fetch(mapped, q)
+        if part <= 0.0 || abs(read_state(one.w).x - z) > loose {
+            continue
+        }
+        sum = sum + xy(one) * (part * one.z)
+        n = n + part * one.z
+    }
+    sum = sum * (1.0 / max(n, 0.0001))
+    return vec3(sum.x, sum.y, n)
+}
+
 // A history is wrong in two ways. The surface was elsewhere: it is looked for
 // where a thing that stands still in the world was, and where last frame's
 // motion vector says that what was drawn here came from, which is what a
@@ -124,8 +196,14 @@ motion_kept(velocity: Texture) -> *GpuShader {
 // counts for less by how far out it was. The mean of one is held against the
 // mean of the other: one pixel's own history is as unsure as its few frames,
 // and stands out of its neighbours' mean wherever the signal is no flat one.
-gather(raw: Texture, history: Texture, motion: Texture, depth: Texture, size: vec2, fresh: float, most: float,
-       depth_w: vec2, last_from_now: mat4) -> *GpuShader {
+//
+// Twenty five rays leave a sixth of the whole to each side, and what changes by
+// less a frame is never outside that: the ground behind a car that has gone by
+// stayed dark for it (#2092). So the history is held to a wider look first, the
+// twelve by twelve round the pixel, whose range is less than half as wide:
+// `now_blocks` are this frame's blocks and `old_blocks` the history's (blocks).
+gather(raw: Texture, history: Texture, motion: Texture, depth: Texture, now_blocks: Texture, old_blocks: Texture, size: vec2,
+       grid: vec2, fresh: float, most: float, depth_w: vec2, last_from_now: mat4) -> *GpuShader {
     return fragment("signal_gather") quote | uv: vec2 | {
         last = size - vec2(1.0, 1.0)
         here = clamp_v2(floor_v2(uv * size), vec2(0.0, 0.0), last)
@@ -270,6 +348,24 @@ gather(raw: Texture, history: Texture, motion: Texture, depth: Texture, size: ve
             n = n + state.y
         }
         said = sum * (1.0 / n)
+        // The wider look. What says 0 or 1 varies by its share times what is
+        // left of it, and what lies between by less. The second number is a part
+        // of the first, and goes with it.
+        late = about(now_blocks, grid, here + vec2(0.5, 0.5), z, z * 0.0625 + slope * 8.0)
+        early = about(old_blocks, grid, place + vec2(0.5, 0.5), far, near + slope * 6.0)
+        if late.z >= 1.0 && early.z >= 1.0 {
+            varies = late.x * (1.0 - late.x)
+            in_x = likely(late.x, varies, late.z)
+            room = sqrt(in_x.y * in_x.y + unsure(varies, early.z))
+            there = clamp(early.x, in_x.x - room, in_x.x + room)
+            stale = clamp(abs(early.x - there) / room, 0.0, 1.0)
+            by = there * (1.0 - stale) + late.x * stale - early.x
+            part = min(max(past.x + by, 0.0) / max(past.x, 0.0001), 1.0)
+            past = vec3(clamp(past.x + by, 0.0, 1.0), past.y * part, past.z)
+            part = min(max(said.x + by, 0.0) / max(said.x, 0.0001), 1.0)
+            said = vec3(clamp(said.x + by, 0.0, 1.0), said.y * part, said.z)
+            frames = frames * (1.0 - stale)
+        }
         // Theirs is a mean of so many frames itself.
         wavers = vec3(unsure(wide.x, n), unsure(wide.y, n), unsure(wide.z, n))
         reach = vec3(sqrt(reach.x * reach.x + wavers.x), sqrt(reach.y * reach.y + wavers.y), sqrt(reach.z * reach.z + wavers.z))
