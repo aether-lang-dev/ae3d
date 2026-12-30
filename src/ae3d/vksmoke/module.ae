@@ -1,0 +1,410 @@
+// ae3d.vksmoke -- how much of the key light gets through the smoke in the air
+// (#1334), on the device: what shades a cloud by itself and the ground under it.
+//
+// The soft particles are shared out among LEVELS grids of SIDE cells a side,
+// one in another round the eye, their cells CELL metres, then four and sixteen
+// times that: 32, 128 and 512 m across. The grids' third axis is the way to the
+// light, so what stands between a cell and the light is the sum of a column.
+// Two compute passes a frame (ae3d.shaders' COMPUTE_SMOKE_LAY and _SWEEP), whose
+// cost goes by the particles laid and by the cells, never by the picture's size
+// or by how many clouds lie over one another. Nothing is made or run before the
+// first frame with such particles in it.
+//
+//   vksmoke.run(commands, frame_slot, puffs, count, eye, toward_the_light)
+//   ... vksmoke.light() bound for the scene's shaders, with row(0) to row(5)
+//
+// The scene's shaders read it as a storage buffer: they have as many textures
+// as a stage of a Metal device takes samplers for.
+//
+// Vulkan only: OpenGL 4.1 has no compute, and keeps an even light.
+
+import contrib.vulkan.vk
+import ae3d.core
+import ae3d.vkhost
+import ae3d.vkhost (HostBuffer, DeviceBuffer)
+import ae3d.vkdevice
+import ae3d.vkspirv
+
+exports (run, clear, stop, light, lit, row, ROWS, LEVELS, SIDE, CELL, MOST)
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+const FRAMES = 4                    // ae3d.vkframe's
+const LEVELS = 3
+const SIDE = 64
+const CELL = 0.5
+const WIDER = 4.0
+const CELLS = 786432                // LEVELS * SIDE * SIDE * SIDE
+// The particles a frame lays (ae3d.airgrid's ROOM), two vec4s each, and how
+// many of its floats each has there.
+const MOST = 5120
+const PUFF = 5
+const PUFF_BYTES = 163840           // MOST * 32
+// The parameters (std140): the three axes, the grids' corners, the counts.
+const ROWS = 6
+const PARAMS_BYTES = 112
+const BINDINGS = 4
+
+var g_failed = false
+var g_set_layout: ptr = null
+var g_layout: ptr = null
+var g_pool: ptr = null
+var g_sets: ptr = null              // VkDescriptorSet[FRAMES]
+var g_lay: ptr = null
+var g_sweep: ptr = null
+var g_params: ptr = null            // *HostBuffer[FRAMES]
+var g_puffs: ptr = null             // *HostBuffer[FRAMES]
+var g_cells = DeviceBuffer { buffer: null, memory: null }
+var g_light = DeviceBuffer { buffer: null, memory: null }
+var g_rows: ptr = null              // f32[ROWS * 4], as the scene's shaders take them
+var g_lit = false
+
+fn cell() -> ptr { return calloc(1, 8) }
+fn taken(c: ptr) -> ptr {
+    v = (c as ptr[])[0..1][0]
+    free(c)
+    return v
+}
+fn failed(why: string) -> bool {
+    vkdevice.fail(why)
+    g_failed = true
+    return false
+}
+
+// Whether the last frame laid any smoke; and none from now on.
+lit() -> bool { return g_lit }
+clear() { g_lit = false }
+
+// What the scene's shaders read, null before the first run.
+light() -> ptr { return if g_light.buffer == null { null } else { g_light.buffer } }
+
+// Row `k` of what they need to read it by: the grids' three axes, the first
+// with 1 in its fourth where there is smoke, and each grid's lowest corner
+// along them with its cells' side.
+row(k: int) -> Vec4 {
+    if !g_lit || g_rows == null || k < 0 || k >= ROWS { return Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 } }
+    r = (g_rows as f32[])[k * 4..k * 4 + 4]
+    return Vec4 { x: r[0] as float, y: r[1] as float, z: r[2] as float, w: r[3] as float }
+}
+
+fn pipeline(id: int, what: string) -> ptr {
+    d = vkdevice.device()
+    code = vkspirv.code(id)
+    info = calloc(1, sizeof(VkShaderModuleCreateInfo)) as *VkShaderModuleCreateInfo
+    info.sType = vk.STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO
+    info.codeSize = vkspirv.bytes(id)
+    info.pCode = code
+    out = cell()
+    r = vk.vkCreateShaderModule(d, info as ptr, null, out)
+    shader = taken(out)
+    free(info as ptr)
+    free(code)
+    if r != vk.SUCCESS {
+        vkdevice.fail("${what} vkCreateShaderModule failed")
+        return null
+    }
+    compute = calloc(1, sizeof(VkComputePipelineCreateInfo)) as *VkComputePipelineCreateInfo
+    compute.sType = vk.STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO
+    compute.stage.sType = vk.STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO
+    compute.stage.stage = vk.SHADER_STAGE_COMPUTE_BIT
+    compute.stage.module = shader
+    compute.stage.pName = "main"
+    compute.layout = g_layout
+    out = cell()
+    r = vkdevice.compute_pipelines(d, 1, compute as ptr, null, out)
+    made = taken(out)
+    free(compute as ptr)
+    vk.vkDestroyShaderModule(d, shader, null)
+    if r != vk.SUCCESS {
+        vkdevice.fail("${what} vkCreateComputePipelines failed")
+        return null
+    }
+    return made
+}
+
+fn make_layouts() -> bool {
+    d = vkdevice.device()
+    bindings = calloc(BINDINGS, sizeof(VkDescriptorSetLayoutBinding))
+    i = 0
+    while i < BINDINGS {
+        b = (bindings + i * sizeof(VkDescriptorSetLayoutBinding)) as *VkDescriptorSetLayoutBinding
+        b.binding = i
+        b.descriptorCount = 1
+        b.stageFlags = vk.SHADER_STAGE_COMPUTE_BIT
+        b.descriptorType = vk.DESCRIPTOR_TYPE_STORAGE_BUFFER
+        if i == 0 { b.descriptorType = vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER }
+        i = i + 1
+    }
+    info = calloc(1, sizeof(VkDescriptorSetLayoutCreateInfo)) as *VkDescriptorSetLayoutCreateInfo
+    info.sType = vk.STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO
+    info.bindingCount = BINDINGS
+    info.pBindings = bindings
+    out = cell()
+    r = vk.vkCreateDescriptorSetLayout(d, info as ptr, null, out)
+    g_set_layout = taken(out)
+    free(info as ptr)
+    free(bindings)
+    if r != vk.SUCCESS {
+        g_set_layout = null
+        return failed("smoke vkCreateDescriptorSetLayout failed")
+    }
+    layouts = cell()
+    (layouts as ptr[])[0..1][0] = g_set_layout
+    range = calloc(1, sizeof(VkPushConstantRange)) as *VkPushConstantRange
+    range.stageFlags = vk.SHADER_STAGE_COMPUTE_BIT
+    range.size = 4
+    pl = calloc(1, sizeof(VkPipelineLayoutCreateInfo)) as *VkPipelineLayoutCreateInfo
+    pl.sType = vk.STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO
+    pl.setLayoutCount = 1
+    pl.pSetLayouts = layouts
+    pl.pushConstantRangeCount = 1
+    pl.pPushConstantRanges = range as ptr
+    out = cell()
+    r = vk.vkCreatePipelineLayout(d, pl as ptr, null, out)
+    g_layout = taken(out)
+    free(pl as ptr)
+    free(range as ptr)
+    free(layouts)
+    if r != vk.SUCCESS {
+        g_layout = null
+        return failed("smoke vkCreatePipelineLayout failed")
+    }
+    return true
+}
+
+fn make_sets() -> bool {
+    d = vkdevice.device()
+    sizes = calloc(2, sizeof(VkDescriptorPoolSize))
+    s0 = sizes as *VkDescriptorPoolSize
+    s0.type = vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER
+    s0.descriptorCount = FRAMES
+    s1 = (sizes + sizeof(VkDescriptorPoolSize)) as *VkDescriptorPoolSize
+    s1.type = vk.DESCRIPTOR_TYPE_STORAGE_BUFFER
+    s1.descriptorCount = FRAMES * (BINDINGS - 1)
+    pool = calloc(1, sizeof(VkDescriptorPoolCreateInfo)) as *VkDescriptorPoolCreateInfo
+    pool.sType = vk.STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO
+    pool.maxSets = FRAMES
+    pool.poolSizeCount = 2
+    pool.pPoolSizes = sizes
+    out = cell()
+    r = vk.vkCreateDescriptorPool(d, pool as ptr, null, out)
+    g_pool = taken(out)
+    free(pool as ptr)
+    free(sizes)
+    if r != vk.SUCCESS {
+        g_pool = null
+        return failed("smoke vkCreateDescriptorPool failed")
+    }
+    g_sets = calloc(FRAMES, 8)
+    all = calloc(FRAMES, 8)
+    each = (all as ptr[])[0..FRAMES]
+    for k in 0..each.len {
+        each[k] = g_set_layout
+    }
+    alloc = calloc(1, sizeof(VkDescriptorSetAllocateInfo)) as *VkDescriptorSetAllocateInfo
+    alloc.sType = vk.STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO
+    alloc.descriptorPool = g_pool
+    alloc.descriptorSetCount = FRAMES
+    alloc.pSetLayouts = all
+    r = vk.vkAllocateDescriptorSets(d, alloc as ptr, g_sets)
+    free(alloc as ptr)
+    free(all)
+    if r != vk.SUCCESS { return failed("smoke vkAllocateDescriptorSets failed") }
+    return true
+}
+
+fn write_set(k: int) {
+    params = (g_params as ptr[])[0..FRAMES][k] as *HostBuffer
+    puffs = (g_puffs as ptr[])[0..FRAMES][k] as *HostBuffer
+    buffers = [params.buffer, puffs.buffer, g_cells.buffer, g_light.buffer]
+    infos = calloc(BINDINGS, sizeof(VkDescriptorBufferInfo))
+    writes = calloc(BINDINGS, sizeof(VkWriteDescriptorSet))
+    i = 0
+    while i < BINDINGS {
+        info = (infos + i * sizeof(VkDescriptorBufferInfo)) as *VkDescriptorBufferInfo
+        info.buffer = buffers[i]
+        info.range = vk.WHOLE_SIZE
+        w = (writes + i * sizeof(VkWriteDescriptorSet)) as *VkWriteDescriptorSet
+        w.sType = vk.STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
+        w.dstSet = (g_sets as ptr[])[0..FRAMES][k]
+        w.dstBinding = i
+        w.descriptorCount = 1
+        w.descriptorType = vk.DESCRIPTOR_TYPE_STORAGE_BUFFER
+        if i == 0 { w.descriptorType = vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER }
+        w.pBufferInfo = info as ptr
+        i = i + 1
+    }
+    vk.vkUpdateDescriptorSets(vkdevice.device(), BINDINGS, writes, 0, null)
+    free(writes)
+    free(infos)
+}
+
+// Everything made, the first frame that has smoke. False, with the reason in
+// the backend's last error, when one would not make: smoke is then lit evenly.
+fn start() -> bool {
+    if g_failed { return false }
+    if g_sweep != null { return true }
+    if !make_layouts() { return false }
+    g_lay = pipeline(vkspirv.SMOKE_LAY_COMP, "smoke lay")
+    if g_lay == null { return failed("smoke's pipeline failed") }
+    if !make_sets() { return false }
+    g_cells = vkhost.device_buffer(CELLS * 4, vk.BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.BUFFER_USAGE_TRANSFER_DST_BIT)
+    g_light = vkhost.device_buffer(CELLS * 16, vk.BUFFER_USAGE_STORAGE_BUFFER_BIT)
+    if g_cells.buffer == null || g_light.buffer == null { return failed("smoke's grids failed") }
+    g_params = calloc(FRAMES, 8)
+    g_puffs = calloc(FRAMES, 8)
+    k = 0
+    while k < FRAMES {
+        params = vkhost.mapped_buffer(PARAMS_BYTES, vk.BUFFER_USAGE_UNIFORM_BUFFER_BIT)
+        (g_params as ptr[])[0..FRAMES][k] = params as ptr
+        puffs = vkhost.mapped_buffer(PUFF_BYTES, vk.BUFFER_USAGE_STORAGE_BUFFER_BIT)
+        (g_puffs as ptr[])[0..FRAMES][k] = puffs as ptr
+        if params == null || puffs == null { return failed("smoke's buffers failed") }
+        write_set(k)
+        k = k + 1
+    }
+    g_rows = calloc(ROWS * 4, 4)
+    g_sweep = pipeline(vkspirv.SMOKE_SWEEP_COMP, "smoke sweep")
+    if g_sweep == null { return failed("smoke's pipeline failed") }
+    return true
+}
+
+fn put(into: f32[], k: int, x: float, y: float, z: float, w: float) {
+    r = into[k * 4..k * 4 + 4]
+    r[0] = x as f32
+    r[1] = y as f32
+    r[2] = z as f32
+    r[3] = w as f32
+}
+
+// The grids' axes for a light `toward` which way, and their corners round
+// `eye`: whole cells of the world along those axes, so that they move with the
+// eye and what is in a cell does not shimmer.
+fn place(eye: Vec3, toward: Vec3) {
+    rows = (g_rows as f32[])[0..ROWS * 4]
+    c = core.v3_normalize(toward)
+    helper = core.vec3(0.0, 1.0, 0.0)
+    if c.y * c.y > 0.98 { helper = core.vec3(0.0, 0.0, 1.0) }
+    a = core.v3_normalize(core.v3_cross(helper, c))
+    b = core.v3_cross(c, a)
+    put(rows, 0, a.x, a.y, a.z, 1.0)
+    put(rows, 1, b.x, b.y, b.z, 0.0)
+    put(rows, 2, c.x, c.y, c.z, 0.0)
+    side = CELL
+    k = 0
+    while k < LEVELS {
+        half = (SIDE / 2) as float
+        put(rows, 3 + k, (core.floor_of(core.v3_dot(eye, a) / side) - half) * side,
+            (core.floor_of(core.v3_dot(eye, b) / side) - half) * side,
+            (core.floor_of(core.v3_dot(eye, c) / side) - half) * side, side)
+        side = side * WIDER
+        k = k + 1
+    }
+}
+
+fn barrier(commands: ptr, from_stage: int, to_stage: int, from: int, to: int) {
+    b = calloc(1, sizeof(VkMemoryBarrier)) as *VkMemoryBarrier
+    b.sType = vk.STRUCTURE_TYPE_MEMORY_BARRIER
+    b.srcAccessMask = from
+    b.dstAccessMask = to
+    vk.vkCmdPipelineBarrier(commands, from_stage, to_stage, 0, 1, b as ptr, 0, null, 0, null)
+    free(b as ptr)
+}
+
+// `count` particles of ae3d.airgrid's laid round `eye` under a light that is
+// `toward` which way, recorded into `commands` outside any render pass for
+// frame slot `frame`. False where there are none, or it could not.
+run(commands: ptr, frame: int, puffs: @keep ptr, count: int, eye: Vec3, toward: Vec3) -> bool {
+    g_lit = false
+    if commands == null || puffs == null || count < 1 || core.v3_dot(toward, toward) < 0.000001 { return false }
+    if !start() { return false }
+    n = count
+    if n > MOST { n = MOST }
+    place(eye, toward)
+    from = (puffs as float[])[0..n * PUFF]
+    to = (((g_puffs as ptr[])[0..FRAMES][frame] as *HostBuffer).mapped as f32[])[0..n * 8]
+    k = 0
+    while k < n {
+        p = from[k * PUFF..k * PUFF + PUFF]
+        q = to[k * 8..k * 8 + 8]
+        q[0] = p[0] as f32
+        q[1] = p[1] as f32
+        q[2] = p[2] as f32
+        // Its height's spread is a quarter of its radius squared.
+        q[3] = (2.0 * core.sqrt_of(p[4])) as f32
+        q[4] = p[3] as f32
+        k = k + 1
+    }
+    params = (((g_params as ptr[])[0..FRAMES][frame] as *HostBuffer).mapped as f32[])[0..ROWS * 4]
+    rows = (g_rows as f32[])[0..ROWS * 4]
+    for k in 0..rows.len {
+        params[k] = rows[k]
+    }
+    (((g_params as ptr[])[0..FRAMES][frame] as *HostBuffer).mapped as int[])[0..28][24] = n
+
+    compute = vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT
+    // The last frame's shading has read what is written over here.
+    barrier(commands, vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT | compute, vk.PIPELINE_STAGE_TRANSFER_BIT | compute,
+            vk.ACCESS_SHADER_READ_BIT | vk.ACCESS_SHADER_WRITE_BIT, vk.ACCESS_TRANSFER_WRITE_BIT | vk.ACCESS_SHADER_WRITE_BIT)
+    vk.vkCmdFillBuffer(commands, g_cells.buffer, 0, vk.WHOLE_SIZE, 0)
+    barrier(commands, vk.PIPELINE_STAGE_TRANSFER_BIT, compute, vk.ACCESS_TRANSFER_WRITE_BIT,
+            vk.ACCESS_SHADER_READ_BIT | vk.ACCESS_SHADER_WRITE_BIT)
+    sets = cell()
+    (sets as ptr[])[0..1][0] = (g_sets as ptr[])[0..FRAMES][frame]
+    vk.vkCmdBindDescriptorSets(commands, vk.PIPELINE_BIND_POINT_COMPUTE, g_layout, 0, 1, sets, 0, null)
+    free(sets)
+    vk.vkCmdBindPipeline(commands, vk.PIPELINE_BIND_POINT_COMPUTE, g_lay)
+    vk.vkCmdDispatch(commands, (n + 63) / 64, 1, 1)
+    vk.vkCmdBindPipeline(commands, vk.PIPELINE_BIND_POINT_COMPUTE, g_sweep)
+    which = calloc(1, 4)
+    level = LEVELS - 1
+    while level >= 0 {
+        barrier(commands, compute, compute, vk.ACCESS_SHADER_WRITE_BIT, vk.ACCESS_SHADER_READ_BIT)
+        (which as int[])[0..1][0] = level
+        vk.vkCmdPushConstants(commands, g_layout, vk.SHADER_STAGE_COMPUTE_BIT, 0, 4, which)
+        vk.vkCmdDispatch(commands, SIDE / 8, SIDE / 8, 1)
+        level = level - 1
+    }
+    free(which)
+    barrier(commands, compute, vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT, vk.ACCESS_SHADER_WRITE_BIT, vk.ACCESS_SHADER_READ_BIT)
+    g_lit = true
+    return true
+}
+
+// Everything let go, the device idle: before the frame shuts down.
+stop() {
+    d = vkdevice.device()
+    g_failed = false
+    g_lit = false
+    if d == null || g_set_layout == null { return }
+    vkdevice.wait_idle(d)
+    k = 0
+    while k < FRAMES {
+        if g_params != null { vkhost.host_buffer_free((g_params as ptr[])[0..FRAMES][k] as *HostBuffer) }
+        if g_puffs != null { vkhost.host_buffer_free((g_puffs as ptr[])[0..FRAMES][k] as *HostBuffer) }
+        k = k + 1
+    }
+    free(g_params)
+    free(g_puffs)
+    free(g_sets)
+    free(g_rows)
+    g_params = null
+    g_puffs = null
+    g_sets = null
+    g_rows = null
+    vkhost.device_buffer_free(g_cells)
+    vkhost.device_buffer_free(g_light)
+    g_cells = DeviceBuffer { buffer: null, memory: null }
+    g_light = DeviceBuffer { buffer: null, memory: null }
+    if g_lay != null { vk.vkDestroyPipeline(d, g_lay, null) }
+    if g_sweep != null { vk.vkDestroyPipeline(d, g_sweep, null) }
+    if g_layout != null { vk.vkDestroyPipelineLayout(d, g_layout, null) }
+    if g_pool != null { vk.vkDestroyDescriptorPool(d, g_pool, null) }
+    vk.vkDestroyDescriptorSetLayout(d, g_set_layout, null)
+    g_lay = null
+    g_sweep = null
+    g_layout = null
+    g_pool = null
+    g_set_layout = null
+}
