@@ -138,9 +138,56 @@ joysticks with the pad.
 `tests/test_joystick.ae` runs on made ones only. No wheel has been read with
 this yet.
 
+## What it gives back: torque and rumble
+
+`ae3d.haptics` tells a wheel, a stick or a pad what the hand is to feel, by the
+same keys. The game says what moves it; the engine tells the device once a
+frame, and only what has changed.
+
+```aether
+feel = input.haptics_of(in)
+haptics.torque(feel, wheel, 0.3)                 // at every step: -1 to 1 of the most it has
+haptics.spring(feel, wheel, 0.0, 0.2)            // to a centre, how hard; until it is changed
+haptics.damper(feel, wheel, 0.1)                 // a drag on how fast it is turned
+haptics.jolt(feel, wheel, 0.4, 30.0, 0.1)        // how hard, times a second, seconds: a kerb
+haptics.rumble(feel, pad, 0.2, 0.7, 0.15)        // the heavy motor, the light one, seconds
+```
+
+| | Range | Lasts |
+|---|---|---|
+| `torque` | -1 to 1; more pushes the axis to its high end, right on a wheel | a quarter of a second past the last time it was given |
+| `spring`, `damper` | 0 to 1, the centre -1 to 1 | until changed |
+| `jolt` | 0 to 1, 1 to 500 hertz | the seconds given |
+| `rumble` | 0 to 1 a motor | the seconds given |
+
+A tyre's or a rudder's torque is given at every step. One that is no longer given
+goes, so a game that is paused or stands still leaves no wheel pulling by
+itself. A number that is none (NaN) is no torque. While the window is behind
+another every device is let go. `quiet` and `quiet_all` take everything back, and
+`set_strength(feel, 0.6)` is the player's own setting over all of it.
+
+`can(feel, key)` is what a device can do, `haptics.TORQUE` and `haptics.RUMBLE`
+added, 0 for one that can do neither. Asking takes a wheel for this program
+alone and turns its own centring off, which is the driver's and would lie under
+the game's torque. `trouble(feel)` says why one could not be had.
+
+| System | Wheels and sticks | Pads |
+|---|---|---|
+| Windows | DirectInput: constant force, sine, spring, damper on the first axis with a motor | XInput |
+| Linux, macOS, the BSDs | not yet (#2161): `can` gives 0 and nothing is sent | not yet |
+
+GLFW does not say which player an XInput pad is: the nth one it lists is taken
+to be the nth player there. A wheel whose driver has its forces the other way
+round is put right by `set_reversed(feel, key, true)`.
+
+No wheel and no pad has been driven with this yet. `tests/test_haptics.ae` holds
+what a device is told, on one that only records (`haptics.record(feel, key,
+haptics.TORQUE)`, read by `told_count` and `told_at`), and on Windows that
+DirectInput starts, lists its devices, and is handed effects laid out as its
+header has them.
+
 ## Not here
 
-- Force feedback: GLFW has none (#1285).
 - A press between two polls: GLFW has no callback for a joystick's buttons, so
   one shorter than a frame is not seen, as with a pad
   ([input-latching.md](input-latching.md)).
