@@ -73,6 +73,45 @@ returns.
 `AE3D_START_TIMES=1` prints where a start's time went. `tests/test_start.ae`,
 `tests/test_loading.ae`.
 
+## Another scene
+
+`engine.load(e, build, context)` lets go of the scene that is there and makes
+another in the same window, as Unity's `LoadScene` does (#2128). It can be
+asked for anywhere, a menu's button too; it happens between two frames, with
+the loading screen of the start drawn meanwhile.
+
+```aether
+level(context: ptr, e: *Engine) {
+    engine.loading_expect(e, 2)
+    engine.loading_step(e, "the ground")
+    engine.add_model(e, ground())
+    engine.loading_step(e, "the trees")
+    engine.add_model(e, trees())
+}
+
+engine.keep(e, player)          // stays, with its model and its scripts
+engine.load(e, level, null)
+```
+
+Before `build` is called, what was there is gone: the objects with the models
+they own, the lights, decals, probes, menus and behaviours, every system given
+to `engine.on_free` (the physics, the sounds, and what the program gave), and
+the sky, hour, fog, wind and wetness are a new engine's. A model the program
+lent with `engine.add_model` is out of the renderer and still the program's to
+free: from `build` on, it may. The window, the pipelines, the settings, the
+input's actions and the camera stay.
+
+`engine.keep(e, thing)` names what stays: an object (its model, its scripts
+with their states, and what is parented to it), a model, a light, a decal, a
+menu, a behaviour, or a system by its pointer, such as the audio for music that
+plays on. `engine.keep(e, thing, false)` takes that back. A body in the physics
+goes with the physics: keep both, or make it again.
+
+The next frame's step is a frame long, however long the load took.
+`vulkan.memory_used()` is what the program holds of the card's memory, by the
+driver's count, to watch that a scene leaves none behind.
+`tests/test_second_scene.ae` goes from a menu to a level and back twenty times.
+
 ## A frame
 
 `engine.run` owns the loop. Each frame, in order:
