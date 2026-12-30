@@ -49,7 +49,7 @@ import std.io
 exports (
     FRAMES, MAX_SETS, PROGRAM_SCENE, PROGRAM_WATER, PROGRAM_COUNT, AUX_SCENE_DEPTH, AUX_SMALL_DEPTH, SCENE_SETS, small_blocks, set_small,
     clusters_reserve, clusters_lights, clusters_words, clusters_buffer, set_decal_maps,
-    start, stop, set_layout, view_layout, world_layout, frame_blocks, frame_sets, scene_sets,
+    picture_asked, picture_held, picture_room, start, stop, set_layout, view_layout, world_layout, frame_blocks, frame_sets, scene_sets,
     pool, reset, forget_all, forget_texture, forget_aux, texture_destroy, texture_retire,
     program, set_program, block, set_palette, set_last_places, set_last_rows, rows_take, rows_stamp, set_float, set_int, set_vec3, set_mat4, set_mat4v, set_vec4v, set_mat4_floats, set_clip_mat4,
     set_inv_viewproj, set_float_array, set_vec3_array, offset, clip_correct, mat4_mul, mat4_invert,
@@ -88,7 +88,7 @@ const SET_FREE = 0 - 2
 const BINDINGS = 9
 // The camera set's where the device traces (9 elsewhere), and the world's (4).
 const VIEW_BINDINGS = 12
-const WORLD_BINDINGS = 7
+const WORLD_BINDINGS = 8
 // The writes one update names at most: a draw set's ten bindings (set_for),
 // and the camera's and the world's images with the world's structure
 // (frame_sets).
@@ -483,15 +483,21 @@ start() -> bool {
     // triangles by (a layout naming a descriptor type the device has no
     // extension for is refused).
     // The reflection probes' maps (#1322) at 6, every device's, listed
-    // before what only a tracing device has.
+    // before what only a tracing device has: at 7 its pictures (pictures_named).
     world_count = 5
     if rays { world_count = WORLD_BINDINGS }
-    g_world_layout = set_layout_of([0, 1, 2, 3, 6, 4, 5],
+    g_picture_most = 0
+    if rays { g_picture_most = vkdevice.textures_indexed() }
+    if g_picture_most > PICTURES_MOST { g_picture_most = PICTURES_MOST }
+    table = 0
+    if rays { table = g_picture_most + 1 }
+    g_world_layout = set_layout_of([0, 1, 2, 3, 6, 4, 5, 7],
                                    [vk.DESCRIPTOR_TYPE_UNIFORM_BUFFER, vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                                     vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                                     vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                                    vk.DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, vk.DESCRIPTOR_TYPE_STORAGE_BUFFER],
-                                   [BOTH, PIXEL, PIXEL, PIXEL, PIXEL, PIXEL, PIXEL], world_count)
+                                    vk.DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, vk.DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                    vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER],
+                                   [BOTH, PIXEL, PIXEL, PIXEL, PIXEL, PIXEL, PIXEL, PIXEL], world_count, table)
     if g_set_layout == null || g_view_layout == null || g_world_layout == null {
         vkdevice.fail("vkCreateDescriptorSetLayout failed")
         return false
@@ -545,8 +551,9 @@ const BOTH = 1
 const VERTEX = 2
 
 // A set layout of `count` of the bindings `numbers`, each of `types`,
-// read by `stages`; null when it would not make.
-set_layout_of(numbers: int[], types: int[], stages: int[], count: int) -> ptr {
+// read by `stages`; null when it would not make. `table` over 0: the last is so
+// many of its type, and only those a shader reads have to be there.
+set_layout_of(numbers: int[], types: int[], stages: int[], count: int, table: int = 0) -> ptr {
     own = desk()
     bindings = calloc(count, sizeof(VkDescriptorSetLayoutBinding))
     i = 0
@@ -564,11 +571,86 @@ set_layout_of(numbers: int[], types: int[], stages: int[], count: int) -> ptr {
     info.sType = vk.STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO
     info.bindingCount = count
     info.pBindings = bindings
+    flags = calloc(count, 4)
+    named = calloc(1, sizeof(VkDescriptorSetLayoutBindingFlagsCreateInfo)) as *VkDescriptorSetLayoutBindingFlagsCreateInfo
+    if table > 0 {
+        ((bindings + (count - 1) * sizeof(VkDescriptorSetLayoutBinding)) as *VkDescriptorSetLayoutBinding).descriptorCount = table
+        (flags as int[])[0..count][count - 1] = vk.DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT
+        named.sType = vk.STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO
+        named.bindingCount = count
+        named.pBindingFlags = flags
+        info.pNext = named as ptr
+    }
     r = vk.vkCreateDescriptorSetLayout(vkhost.device(), info as ptr, null, own.cell)
     free(info as ptr)
     free(bindings)
+    free(flags)
+    free(named as ptr)
     if r != vk.SUCCESS { return null }
     return (own.cell as ptr[])[0..4][0]
+}
+
+// The device's own textures as what a ray meets reads them (#2113): the world's
+// set names each at its handle, in the slot of every frame from the first that
+// asks for it (picture_asked). A slot's are written while its frame is not under
+// way, so the binding takes no update after it is bound.
+const PICTURES_MOST = 8191
+var g_picture_most = 0             // the handles there is room for, from 1; 0 where there is no table
+var g_pictures: ptr = null         // int[g_picture_count]: those asked for
+var g_picture_count = 0
+var g_picture_held: ptr = null     // uint8[g_picture_most + 1]: whether it is among them
+var g_picture_made: ptr = null     // int[FRAMES * (g_picture_most + 1)]: what a slot names there (vktexture.made_of)
+
+// Whether a ray's hit reads texture `handle` itself: false for one past the
+// table's end, or where there is no table.
+picture_asked(handle: int) -> bool {
+    if picture_held(handle) { return true }
+    if handle < 1 || handle > g_picture_most || !vktexture.valid(handle) { return false }
+    if g_pictures == null {
+        g_pictures = calloc(g_picture_most, 4)
+        g_picture_held = calloc(g_picture_most + 1, 1)
+        g_picture_made = calloc(FRAMES * (g_picture_most + 1), 4)
+    }
+    (g_pictures as int[])[0..g_picture_most][g_picture_count] = handle
+    (g_picture_held as uint8[])[0..g_picture_most + 1][handle] = 1
+    g_picture_count = g_picture_count + 1
+    return true
+}
+// Whether there is a table, and room in it for that handle.
+picture_room(handle: int) -> bool { return handle >= 1 && handle <= g_picture_most }
+// Whether it was asked for already: any thread may.
+picture_held(handle: int) -> bool {
+    return g_picture_held != null && handle >= 1 && handle <= g_picture_most && (g_picture_held as uint8[])[0..g_picture_most + 1][handle] != 0
+}
+
+// Slot `frame`'s table told of the textures asked for that it has not, or has
+// as they were.
+fn pictures_named(frame: int, world: @keep ptr) {
+    if g_picture_count == 0 { return }
+    own = desk()
+    made = (g_picture_made as int[])[0..FRAMES * (g_picture_most + 1)]
+    asked = (g_pictures as int[])[0..g_picture_count]
+    for i in 0..asked.len {
+        handle = asked[i]
+        at = frame * (g_picture_most + 1) + handle
+        now = vktexture.made_of(handle)
+        if now == 0 || made[at] == now { continue }
+        image_write(0, world, 7, vktexture.view(handle), vktexture.sampler_of(handle), vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+        (own.writes as *VkWriteDescriptorSet).dstArrayElement = handle
+        vk.vkUpdateDescriptorSets(vkhost.device(), 1, own.writes, 0, null)
+        made[at] = now
+    }
+}
+
+fn pictures_free() {
+    free(g_pictures)
+    free(g_picture_held)
+    free(g_picture_made)
+    g_pictures = null
+    g_picture_held = null
+    g_picture_made = null
+    g_picture_count = 0
+    g_picture_most = 0
 }
 
 // The camera's and the world's sets and blocks, one of each per frame slot,
@@ -583,6 +665,7 @@ frame_sets_make(rays: bool) -> bool {
     s1 = (sizes + sizeof(VkDescriptorPoolSize)) as *VkDescriptorPoolSize
     s1.type = vk.DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
     s1.descriptorCount = FRAMES * 19
+    if rays { s1.descriptorCount = FRAMES * (20 + g_picture_most) }
     s2 = (sizes + 2 * sizeof(VkDescriptorPoolSize)) as *VkDescriptorPoolSize
     s2.type = vk.DESCRIPTOR_TYPE_STORAGE_BUFFER
     s2.descriptorCount = FRAMES * 9
@@ -949,6 +1032,7 @@ stop() {
     if g_frame_pool != null { vk.vkDestroyDescriptorPool(d, g_frame_pool, null) }
     if g_view_layout != null { vk.vkDestroyDescriptorSetLayout(d, g_view_layout, null) }
     if g_world_layout != null { vk.vkDestroyDescriptorSetLayout(d, g_world_layout, null) }
+    pictures_free()
     view_buffers = (g_view_buffers as ptr[])[0..FRAMES]
     world_buffers = (g_world_buffers as ptr[])[0..FRAMES]
     view_sets = (g_view_sets as ptr[])[0..FRAMES]
@@ -1074,7 +1158,10 @@ frame_sets(frame: int, default_texture: int, shadow_view: @keep ptr, shadow_samp
     // test a cut-out's triangles by.
     if vkdevice.ray_query() && cuts != null { buffer_write(world, 5, vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, cuts, cuts_bytes as long) }
     write_clusters(view, frame)
-    if vkdevice.ray_query() { write_probes(view, default_texture) }
+    if vkdevice.ray_query() {
+        write_probes(view, default_texture)
+        pictures_named(frame, world)
+    }
     return true
 }
 
