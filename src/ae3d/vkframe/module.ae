@@ -106,6 +106,8 @@ import ae3d.shaders.throng
 import ae3d.shaders.throng (Throng)
 import ae3d.vkquote (VertexRing)
 import ae3d.vkhooks
+import ae3d.vklanes
+import ae3d.jobs
 import ae3d.vkhooks (HookPipes)
 import ae3d.shaderlib (vec2, vec3, Texture, TextureMS, Texture3D, TextureArray, Floats, Vec4s, zero_mat4, splat4, AccelerationStructure)
 import std.io
@@ -113,7 +115,7 @@ import ae3d.profiler
 import std.string
 
 exports (frames_lost, stat_cpu_ms, fence_slow, picture_update, picture_update_parts, set_depth_range, set_lit_hooks, clear_lit_hooks, frame_serial_now,
-    set_first_instance,
+    set_first_instance, set_passes_apart, passes_apart, pieces_most, draw_pieces, pieces_drawn,
     set_light_only, light_only, STAGE_MEASURE, STAGE_DRAW, STAGE_READ, add_begin_hook, add_device_hooks, FRAMES, WINDOW_FRAMES, STAGES, mark_sorted, mark_rays_built, pick_begin, pick_end, pick_on,
     marks_begin, marks_end, set_marks, MARKS,
     VIEW_FRAME_CELLS, set_sharing, view_frame_new, view_frame_in, view_frame_out, view_frame_free, view_frame_on, view_blit, picture_over,
@@ -290,6 +292,13 @@ var g_fragment_opaque: long = 0
 var g_fragment_sky: long = 0
 var g_fragment_blended: long = 0
 const FRAGMENT_PASSES = 3
+// The queries a frame slot has for them, taken in the order they are recorded.
+const FRAGMENT_QUERIES = 128
+var g_fragment_on = 0 - 1          // which of the passes is being counted, -1 for none
+var g_fragment_lost = false        // the frame wanted more queries than it has: not counted
+var g_fragment_used: ptr = null    // int[FRAMES]
+var g_fragment_of: ptr = null      // int[FRAMES * FRAGMENT_QUERIES]: the pass each query is of
+var g_fragment_counts: ptr = null  // long[FRAGMENT_QUERIES]
 var g_timestamps: ptr = null
 var g_timestamp_ms = 0.0
 var g_timestamps_usable = false
@@ -327,33 +336,117 @@ var g_record_started: long = 0
 var g_stage_sections: ptr = null   // int[STAGES]: the profiler's sections, made when it is first on
 var g_view_sections: ptr = null    // int[STAGES]: and a view's, `gpu view: <stage>` (#1553)
 
-// What a frame costs in changes of mind, the same way the OpenGL backend
-// counts them. A pipeline bound twice in a row is bound once.
-var g_bound_pipeline: ptr = null
-var g_bound_cull = 0 - 1
-var g_cull_dynamic = false
-var g_bound_shade = 0
-var g_shade_dynamic = false
-var g_bound_texture = 0
-var g_bound_normal = 0
-var g_pipeline_binds = 0
-var g_set_binds = 0
-var g_scene_binds = 0
-var g_draw_calls = 0
-var g_depth_draws = 0
-var g_instance_draws_saved = 0
+// What one lane (ae3d.vklanes) records its draws through, all of it its own.
+// Lane 0's is the frame's: the one there is until a pass is recorded in pieces.
+struct Recorder {
+    // The command buffer of its own it records into, inside a pass recorded
+    // apart; null where the frame's is (commands_now).
+    commands: ptr
+    // What is bound in that buffer.
+    bound_pipeline: ptr
+    bound_cull: int
+    cull_dynamic: bool
+    bound_shade: int
+    shade_dynamic: bool
+    // The buffers the scene's draws last bound at the mesh's, the instances'
+    // and the skin's bindings: a draw binds the ones that changed (#1653). Most
+    // draws of a frame are plain meshes in one place, whose instances and skin
+    // are the identity and the unused stream, bound again for each. Forgotten
+    // where a pass begins, since what draws between passes binds its own.
+    bound_mesh: ptr
+    bound_instances: ptr
+    bound_skin: ptr
+    // Whether the block bound is a merged draw's in the depth prepass
+    // (depth_batch), which the next one's would repeat.
+    depth_block: bool
 
-// Renderer state a material or a pass sets once and every draw reads.
-var g_blend = false
-var g_additive = false
-var g_cull = 0
-var g_normal_map = 0
-var g_emissive_map = 0
-var g_bound_emissive = 0
-var g_surface_map = 0               // the surface's occlusion-roughness-metallic map (#1113), 0 for none
-var g_bound_surface = 0
-var g_layer_maps = 0                // the ground's layers' colours and normal maps (#1114), one array; 0 for none
-var g_bound_layer_maps = 0
+    // What a frame costs in changes of mind, the same way the OpenGL backend
+    // counts them: a pipeline used twice in a row counts once, and a material
+    // too. A pass recorded in pieces binds the first of each piece again, which
+    // is no change of mind and is not counted (pieces_joined): counted_pipeline,
+    // counted_block and the bound_ maps are what the draw before had, whatever
+    // the buffer.
+    counted_pipeline: ptr
+    counted_block: bool
+    bound_texture: int
+    bound_normal: int
+    bound_emissive: int
+    bound_surface: int
+    bound_layer_maps: int
+    pipeline_binds: int
+    set_binds: int
+    scene_binds: int
+    draw_calls: int
+    depth_draws: int
+    instance_draws_saved: int
+    // A piece's first pipeline and material, and whether it began with a
+    // merged draw's block of its own.
+    first_pipeline: ptr
+    first_known: bool
+    first_texture: int
+    first_normal: int
+    first_emissive: int
+    first_surface: int
+    first_layer_maps: int
+    opened_block: bool
+    scene_bound: bool              // a draw of it bound its sets
+
+    // Renderer state a material or a pass sets once and every draw reads.
+    blend: bool
+    additive: bool
+    cull: int
+    shade_size: int
+    normal_map: int
+    emissive_map: int
+    surface_map: int               // the surface's occlusion-roughness-metallic map (#1113), 0 for none
+    layer_maps: int                // the ground's layers' colours and normal maps (#1114), one array; 0 for none
+    pose_bank: int
+    field_map: int                 // a grass field's map (#1141), in the pose bank's place; 0 for every other draw
+    damage_mask: int               // the drawn model's damage mask (#544), 0 for none
+    copies_moved: bool
+    shelter_faces: bool            // set_shelter_faces
+    first_instance: int
+    prepassable: bool              // the draw being recorded is one the prepass takes
+    prepass_cutout: bool           // and it cuts holes by its colour's alpha (#1185)
+    depth_near: float
+    depth_far: float
+    hook_pipes: ptr
+    hook_set: ptr
+
+    query: int                     // the count of pixels under way in its buffer (begin_fragments), -1 for none
+
+    // Scratch a draw records through, made once: offsets, buffers, a set, a
+    // dynamic offset, a viewport, a scissor.
+    offsets: ptr
+    buffers: ptr
+    set_cell: ptr
+    dynamic: ptr
+    viewport: ptr
+    scissor: ptr
+}
+var g_recorder: ptr = null         // *Recorder: lane 0's
+var g_recorders: ptr = null        // *Recorder[LANES]: every lane's, null for one not made yet
+
+// The calling thread's.
+rec() -> *Recorder {
+    if vklanes.apart() { return (g_recorders as ptr[])[0..vklanes.LANES][vklanes.lane()] as *Recorder }
+    if g_recorder == null {
+        g_recorders = calloc(vklanes.LANES, 8)
+        g_recorder = recorder_new() as ptr
+        (g_recorders as ptr[])[0..vklanes.LANES][0] = g_recorder
+    }
+    return g_recorder as *Recorder
+}
+
+fn recorder_new() -> *Recorder {
+    line = calloc(1, sizeof(Recorder)) as *Recorder
+    line.bound_cull = 0 - 1
+    line.shade_size = 1
+    line.depth_far = 1.0
+    line.query = 0 - 1
+    return line
+}
+
 var g_default_array = 0             // four layers of one flat texel, bound where a draw has no layers
 // The colour grade (#1118): the composite's two tables (texture handles, 0
 // none), their lattices' steps and how far from the first to the second;
@@ -366,8 +459,6 @@ var g_grade_b = 0
 var g_grade_steps_a = 2
 var g_grade_steps_b = 2
 var g_grade_mix = 0.0
-var g_pose_bank = 0
-var g_damage_mask = 0               // the drawn model's damage mask (#544), 0 for none
 var g_frame_sets_named = false     // the frame slot's camera and world sets name this frame's images
 var g_screen_quad = 0
 var g_default_texture = 0
@@ -743,26 +834,25 @@ struct FrameHook {
 var g_hooks: ptr = null            // FrameHook[MAX_HOOKS]
 var g_hook_count = 0
 
-// Scratch a draw records through, made once: offsets, buffers, a set, a
-// dynamic offset, a viewport, a scissor, a pass's begin and its clears.
-var g_offsets: ptr = null
-var g_buffers: ptr = null
-var g_set_cell: ptr = null
-var g_dynamic: ptr = null
-var g_viewport: ptr = null
-var g_scissor: ptr = null
+// Scratch the frame records its passes through, made once: a pass's begin
+// and its clears.
 var g_begin: ptr = null
 var g_clears: ptr = null
 var g_cell: ptr = null
 
+fn recorder_scratch(line: *Recorder) {
+    if line.offsets != null { return }
+    line.offsets = calloc(4, 8)
+    line.buffers = calloc(4, 8)
+    line.set_cell = calloc(1, 8)
+    line.dynamic = calloc(1, 4)
+    line.viewport = calloc(1, sizeof(VkViewport))
+    line.scissor = calloc(1, sizeof(VkRect2D))
+}
+
 scratch() {
-    if g_offsets != null { return }
-    g_offsets = calloc(4, 8)
-    g_buffers = calloc(4, 8)
-    g_set_cell = calloc(1, 8)
-    g_dynamic = calloc(1, 4)
-    g_viewport = calloc(1, sizeof(VkViewport))
-    g_scissor = calloc(1, sizeof(VkRect2D))
+    if g_begin != null { return }
+    recorder_scratch(rec())
     g_begin = calloc(1, sizeof(VkRenderPassBeginInfo))
     g_clears = calloc(3 + vktargets.GUIDES, 16)
     g_cell = calloc(4, 8)
@@ -778,6 +868,9 @@ scratch() {
     g_view_ms = calloc(STAGES, 8)
     g_complete_ms = calloc(STAGES, 8)
     g_ticks = calloc(QUERIES, 8)
+    g_fragment_used = calloc(FRAMES, 4)
+    g_fragment_of = calloc(FRAMES * FRAGMENT_QUERIES, 4)
+    g_fragment_counts = calloc(FRAGMENT_QUERIES, 8)
     g_refit_counts = calloc(FRAMES, 4)
     g_refit_limits = calloc(FRAMES, 4)
     g_stamp_frames = calloc(FRAMES, 4)
@@ -788,7 +881,30 @@ scratch() {
     g_hooks = calloc(MAX_HOOKS, sizeof(FrameHook))
 }
 
-commands_now() -> ptr { return (g_commands as ptr[])[0..FRAMES][g_frame] }
+// The command buffer the calling thread records into: the frame's, or inside
+// a pass recorded apart its lane's.
+commands_now() -> ptr {
+    line = rec()
+    if line.commands != null { return line.commands }
+    return (g_commands as ptr[])[0..FRAMES][g_frame]
+}
+
+// The pipeline and the vertex buffers bound are no longer known, and the next
+// draw's pipeline counts as a change.
+fn pipeline_forget() {
+    line = rec()
+    line.bound_pipeline = null
+    line.counted_pipeline = null
+}
+
+// The next draw's material counts as a change.
+fn material_forget() {
+    line = rec()
+    line.bound_texture = 0 - 1
+    line.bound_normal = 0 - 1
+    line.bound_emissive = 0 - 1
+    line.bound_surface = 0 - 1
+}
 
 // Count only the primary camera's opaque colour draws (0), sky (1) and
 // blended draws (2, the last). Begin and end inside the same render pass
@@ -796,28 +912,67 @@ commands_now() -> ptr { return (g_commands as ptr[])[0..FRAMES][g_frame] }
 begin_fragments(index: int) {
     if g_fragments == null || g_view_frame || !vkhost.recording() { return }
     open_scene_pass()
-    vk.vkCmdBeginQuery(commands_now(), g_fragments, g_frame * FRAGMENT_PASSES + index, 0)
+    g_fragment_on = index
+    query_begin(rec(), query_take())
 }
 
 end_fragments(index: int) {
     if g_fragments == null || g_view_frame || !vkhost.recording() { return }
-    vk.vkCmdEndQuery(commands_now(), g_fragments, g_frame * FRAGMENT_PASSES + index)
-    if index == FRAGMENT_PASSES - 1 { g_fragment_pending = g_fragment_pending | (1 << g_frame) }
+    query_end(rec())
+    g_fragment_on = 0 - 1
+    if index == FRAGMENT_PASSES - 1 && !g_fragment_lost { g_fragment_pending = g_fragment_pending | (1 << g_frame) }
 }
 
-// The slot fence already completed. Reuse the timestamp scratch space
-// after reading stamps. Do not wait or count a sample twice.
+// A query for what is recorded next of the draws being counted, -1 where none
+// are. A query begins and ends in one command buffer, so a pass recorded apart
+// takes one for each of its stretches and pieces, and their sum is the count.
+fn query_take() -> int {
+    if g_fragment_on < 0 { return 0 - 1 }
+    used = (g_fragment_used as int[])[0..FRAMES]
+    q = used[g_frame]
+    if q >= FRAGMENT_QUERIES {
+        g_fragment_lost = true
+        return 0 - 1
+    }
+    used[g_frame] = q + 1
+    (g_fragment_of as int[])[0..FRAMES * FRAGMENT_QUERIES][g_frame * FRAGMENT_QUERIES + q] = g_fragment_on
+    return q
+}
+
+fn query_begin(line: *Recorder, q: int) {
+    line.query = q
+    if q >= 0 { vk.vkCmdBeginQuery(commands_now(), g_fragments, g_frame * FRAGMENT_QUERIES + q, 0) }
+}
+
+fn query_end(line: *Recorder) {
+    if line.query >= 0 { vk.vkCmdEndQuery(commands_now(), g_fragments, g_frame * FRAGMENT_QUERIES + line.query) }
+    line.query = 0 - 1
+}
+
+// The slot fence already completed. Do not wait or count a sample twice.
 collect_fragments() {
     bit = 1 << g_frame
     if (g_fragment_pending & bit) == 0 { return }
     g_fragment_pending = g_fragment_pending - bit
     g_fragment_ready = false
-    result = vk.vkGetQueryPoolResults(vkdevice.device(), g_fragments, g_frame * FRAGMENT_PASSES,
-        FRAGMENT_PASSES, FRAGMENT_PASSES * 8, g_ticks, 8, vk.QUERY_RESULT_64_BIT)
+    n = (g_fragment_used as int[])[0..FRAMES][g_frame]
+    if n <= 0 { return }
+    result = vk.vkGetQueryPoolResults(vkdevice.device(), g_fragments, g_frame * FRAGMENT_QUERIES,
+        n, n * 8, g_fragment_counts, 8, vk.QUERY_RESULT_64_BIT)
     if result == vk.SUCCESS {
-        g_fragment_opaque = (g_ticks as long[])[0..QUERIES][0]
-        g_fragment_sky = (g_ticks as long[])[0..QUERIES][1]
-        g_fragment_blended = (g_ticks as long[])[0..QUERIES][2]
+        counts = (g_fragment_counts as long[])[0..FRAGMENT_QUERIES]
+        of = (g_fragment_of as int[])[0..FRAMES * FRAGMENT_QUERIES]
+        g_fragment_opaque = 0 as long
+        g_fragment_sky = 0 as long
+        g_fragment_blended = 0 as long
+        i = 0
+        while i < n {
+            pass = of[g_frame * FRAGMENT_QUERIES + i]
+            if pass == 0 { g_fragment_opaque = g_fragment_opaque + counts[i] }
+            if pass == 1 { g_fragment_sky = g_fragment_sky + counts[i] }
+            if pass == 2 { g_fragment_blended = g_fragment_blended + counts[i] }
+            i = i + 1
+        }
         g_fragment_ready = true
     }
 }
@@ -1432,14 +1587,14 @@ pass_ms(pass: int) -> float {
 // Auxiliary views included in pass_ms, excluding the main draw.
 timed_views() -> int { return g_complete_views }
 
-pipeline_binds() -> int { return g_pipeline_binds }
-set_binds() -> int { return g_set_binds }
-scene_binds() -> int { return g_scene_binds }
-draw_calls() -> int { return g_draw_calls }
+pipeline_binds() -> int { return rec().pipeline_binds }
+set_binds() -> int { return rec().set_binds }
+scene_binds() -> int { return rec().scene_binds }
+draw_calls() -> int { return rec().draw_calls }
 // Extra direct draws the visible ranges would need without multi-draw.
 // Match draw_calls by leaving the separately counted prepass out.
-instance_draws_saved() -> int { return g_instance_draws_saved }
-depth_draws() -> int { return g_depth_draws }
+instance_draws_saved() -> int { return rec().instance_draws_saved }
+depth_draws() -> int { return rec().depth_draws }
 sample_count() -> int { return vktargets.samples() }
 default_texture() -> int { return g_default_texture }
 max_texture_size() -> int { return vkdevice.max_image_2d() }
@@ -1488,7 +1643,7 @@ create_commands(measure: bool) -> bool {
         info.sType = vk.STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO
         info.queryType = vk.QUERY_TYPE_PIPELINE_STATISTICS
         info.pipelineStatistics = vk.QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT
-        info.queryCount = FRAMES * FRAGMENT_PASSES
+        info.queryCount = FRAMES * FRAGMENT_QUERIES
         if vk.vkCreateQueryPool(d, info as ptr, null, g_cell) == vk.SUCCESS {
             g_fragments = (g_cell as ptr[])[0..4][0]
         }
@@ -1614,6 +1769,7 @@ create_defaults() -> bool {
 // loaded. False, with the reason in the last error, when a part would not
 // make.
 start(width: int, height: int, measure: bool = true) -> bool {
+    line = rec()
     if g_ready { return true }
     scratch()
     if vkdevice.device() == null {
@@ -1637,15 +1793,15 @@ start(width: int, height: int, measure: bool = true) -> bool {
     vkhost.set_pass_open(false)
     g_in_shadow_pass = false
     g_timestamps = null
-    g_normal_map = 0
-    g_emissive_map = 0
-    g_surface_map = 0
-    g_layer_maps = 0
-    g_pose_bank = 0
-    g_damage_mask = 0
+    line.normal_map = 0
+    line.emissive_map = 0
+    line.surface_map = 0
+    line.layer_maps = 0
+    line.pose_bank = 0
+    line.damage_mask = 0
     g_screen_quad = 0
-    g_blend = false
-    g_cull = 0
+    line.blend = false
+    line.cull = 0
     g_dlss_loaded = vkdevice.dlss_loaded()
     g_dlss_supported = false
     g_dlss_mode = 0
@@ -2151,6 +2307,7 @@ shutdown() {
     vktargets.destroy_passes()
     vktexture.clear()
     vkdesc.stop()
+    vklanes.stop()
     vkhost.stop()
     g_dlss_mode = 0
     g_default_texture = 0
@@ -2307,20 +2464,21 @@ resize(width: int, height: int) {
 
 // The frame's viewport and scissor: `w` by `h` from the corner.
 viewport(w: int, h: int) {
-    v = g_viewport as *VkViewport
+    line = rec()
+    v = line.viewport as *VkViewport
     v.x = 0.0
     v.y = 0.0
     v.width = w as f32
     v.height = h as f32
-    v.minDepth = g_depth_near as f32
-    v.maxDepth = g_depth_far as f32
-    vk.vkCmdSetViewport(commands_now(), 0, 1, g_viewport)
-    s = g_scissor as *VkRect2D
+    v.minDepth = line.depth_near as f32
+    v.maxDepth = line.depth_far as f32
+    vk.vkCmdSetViewport(commands_now(), 0, 1, line.viewport)
+    s = line.scissor as *VkRect2D
     s.offset.x = 0
     s.offset.y = 0
     s.extent.width = w
     s.extent.height = h
-    vk.vkCmdSetScissor(commands_now(), 0, 1, g_scissor)
+    vk.vkCmdSetScissor(commands_now(), 0, 1, line.scissor)
 }
 
 // The share of the depth range the draws after this land in, from `near`
@@ -2328,50 +2486,54 @@ viewport(w: int, h: int) {
 // moved. The foreground (core.model_set_foreground) is drawn in the front
 // of it and set back to the whole after.
 // A pass opened by the draw (open_scene_pass) takes them too.
-var g_depth_near = 0.0
-var g_depth_far = 1.0
-
 set_depth_range(near: float, far: float) {
-    g_depth_near = near
-    g_depth_far = far
+    line = rec()
+    line.depth_near = near
+    line.depth_far = far
     if !vkhost.pass_open() { return }
-    v = g_viewport as *VkViewport
+    v = line.viewport as *VkViewport
     if v.minDepth == near as f32 && v.maxDepth == far as f32 { return }
     v.minDepth = near as f32
     v.maxDepth = far as f32
-    vk.vkCmdSetViewport(commands_now(), 0, 1, g_viewport)
+    vk.vkCmdSetViewport(commands_now(), 0, 1, line.viewport)
 }
 
 // A tile of what the pass draws into: `w` by `h` from (x, y).
 viewport_at(x: int, y: int, w: int, h: int) {
-    v = g_viewport as *VkViewport
+    line = rec()
+    v = line.viewport as *VkViewport
     v.x = x as f32
     v.y = y as f32
     v.width = w as f32
     v.height = h as f32
-    v.minDepth = g_depth_near as f32
-    v.maxDepth = g_depth_far as f32
-    vk.vkCmdSetViewport(commands_now(), 0, 1, g_viewport)
-    s = g_scissor as *VkRect2D
+    v.minDepth = line.depth_near as f32
+    v.maxDepth = line.depth_far as f32
+    vk.vkCmdSetViewport(commands_now(), 0, 1, line.viewport)
+    s = line.scissor as *VkRect2D
     s.offset.x = x
     s.offset.y = y
     s.extent.width = w
     s.extent.height = h
-    vk.vkCmdSetScissor(commands_now(), 0, 1, g_scissor)
+    vk.vkCmdSetScissor(commands_now(), 0, 1, line.scissor)
 }
 
 // The scissor alone, `w` by `h` from (x, y), none of it off the frame.
 scissor_at(x: int, y: int, w: int, h: int) {
-    s = g_scissor as *VkRect2D
+    line = rec()
+    s = line.scissor as *VkRect2D
     s.offset.x = x
     s.offset.y = y
     s.extent.width = w
     s.extent.height = h
-    vk.vkCmdSetScissor(commands_now(), 0, 1, g_scissor)
+    vk.vkCmdSetScissor(commands_now(), 0, 1, line.scissor)
 }
 
 // A pass begun over `framebuffer`, `w` by `h`, with `clear_count` clears.
 begin_pass(pass: @keep ptr, framebuffer: @keep ptr, w: int, h: int, clear_count: int) {
+    begin_pass_of(pass, framebuffer, w, h, clear_count, vk.SUBPASS_CONTENTS_INLINE)
+}
+
+fn begin_pass_of(pass: @keep ptr, framebuffer: @keep ptr, w: int, h: int, clear_count: int, contents: int) {
     b = g_begin as *VkRenderPassBeginInfo
     memset(g_begin, 0, sizeof(VkRenderPassBeginInfo) as long)
     b.sType = vk.STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO
@@ -2381,8 +2543,371 @@ begin_pass(pass: @keep ptr, framebuffer: @keep ptr, w: int, h: int, clear_count:
     b.renderArea.extent.height = h
     b.clearValueCount = clear_count
     if clear_count > 0 { b.pClearValues = g_clears }
-    vk.vkCmdBeginRenderPass(commands_now(), g_begin, vk.SUBPASS_CONTENTS_INLINE)
+    vk.vkCmdBeginRenderPass(commands_now(), g_begin, contents)
     vertices_forget()
+}
+
+// --- a pass recorded apart (#2171) -------------------------------------------------------------------------------
+//
+// The passes of the scene's draws -- the shadows' and the scene's own -- take
+// what they hold from other command buffers, executed in their order when the
+// pass ends (pass_end). The frame's own thread fills one after the other as it
+// goes, a *stretch* each; where the renderer has a run of draws to record
+// (draw_pieces), several threads fill one each at once, a *piece*, between two
+// stretches. Vulkan lets a subpass hold either commands of the pass's own
+// buffer or other buffers, never both, so with the switch on
+// (set_passes_apart) such a pass is all stretches, whatever is drawn in it.
+//
+// A command buffer begins with nothing bound and no viewport, whatever the one
+// before it had; the draws in it are the ones a single recording makes, in the
+// same order, with the same words, so the picture is the same to the bit.
+
+var g_apart_wanted = true          // set_passes_apart
+var g_apart_frame = false          // this frame's passes are recorded so
+var g_apart_pass = false           // and the pass open is one of them
+var g_pass: ptr = null             // which it is, and into what
+var g_framebuffer: ptr = null
+var g_filled: ptr = null           // VkCommandBuffer[FILLED_MOST]: what the pass holds so far
+var g_filled_count = 0
+const FILLED_MOST = 256
+// The buffers the frame's own lane keeps for the stretches of the passes to
+// come: draw_pieces takes none of them for its pieces.
+const STRETCHES_KEPT = 24
+var g_pieces_drawn = 0             // the pieces recorded this frame
+
+// Whether a frame's draws are recorded by several threads at once, where the
+// job pool has them. On at first; from the next frame on.
+set_passes_apart(on: bool) { g_apart_wanted = on }
+passes_apart() -> bool { return g_apart_wanted }
+pieces_drawn() -> int { return g_pieces_drawn }
+
+// begin_pass, for a pass of the scene's draws: pass_end ends it.
+fn begin_drawn_pass(pass: @keep ptr, framebuffer: @keep ptr, w: int, h: int, clear_count: int) {
+    if !g_apart_frame {
+        begin_pass(pass, framebuffer, w, h, clear_count)
+        return
+    }
+    begin_pass_of(pass, framebuffer, w, h, clear_count, vk.SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS)
+    if g_filled == null { g_filled = calloc(FILLED_MOST, 8) }
+    g_filled_count = 0
+    g_apart_pass = true
+    g_pass = pass
+    g_framebuffer = framebuffer
+    stretch_begin()
+}
+
+fn pass_end() {
+    if g_apart_pass {
+        stretch_end()
+        vk.vkCmdExecuteCommands(commands_now(), g_filled_count, g_filled)
+        g_apart_pass = false
+        vk.vkCmdEndRenderPass(commands_now())
+        // The frame's own buffer has none of what they bound or set.
+        line = rec()
+        line.bound_pipeline = null
+        vertices_forget()
+        viewport_again(line)
+        return
+    }
+    vk.vkCmdEndRenderPass(commands_now())
+}
+
+// The viewport and the scissor in force, in a buffer that has none.
+fn viewport_again(line: *Recorder) {
+    v = line.viewport as *VkViewport
+    if v.width as float <= 0.0 { return }
+    vk.vkCmdSetViewport(commands_now(), 0, 1, line.viewport)
+    vk.vkCmdSetScissor(commands_now(), 0, 1, line.scissor)
+}
+
+fn stretch_begin() {
+    line = rec()
+    line.commands = vklanes.begin(0, g_frame, g_pass, g_framebuffer)
+    publish_slot()
+    fresh_buffer(line)
+    query_begin(line, query_take())
+}
+
+fn stretch_end() {
+    line = rec()
+    query_end(line)
+    vklanes.end(line.commands)
+    filled(line.commands)
+    line.commands = null
+    publish_slot()
+}
+
+fn filled(commands: @keep ptr) {
+    if g_filled_count >= FILLED_MOST { return }
+    (g_filled as ptr[])[0..FILLED_MOST][g_filled_count] = commands
+    g_filled_count = g_filled_count + 1
+}
+
+// A command buffer just begun: nothing is bound in it, and its viewport and
+// scissor are the ones in force.
+fn fresh_buffer(line: *Recorder) {
+    line.bound_pipeline = null
+    line.bound_mesh = null
+    line.bound_instances = null
+    line.bound_skin = null
+    line.depth_block = false
+    viewport_again(line)
+}
+
+// A piece of a pass, and what its first and last draws had bound, for the
+// counts (pieces_joined).
+struct Piece {
+    lane: int                      // 0 for one the frame's own lane records
+    query: int
+    commands: ptr
+    first_pipeline: ptr
+    last_pipeline: ptr
+    material: bool                 // a draw of it was counted by its material
+    first_texture: int
+    first_normal: int
+    first_emissive: int
+    first_surface: int
+    first_layer_maps: int
+    last_texture: int
+    last_normal: int
+    last_emissive: int
+    last_surface: int
+    last_layer_maps: int
+    opened_block: bool
+    bound_set: bool
+    left_block: bool
+}
+var g_pieces: ptr = null           // Piece[PIECES_MOST]
+var g_piece_lanes: ptr = null      // int[LANES]: the piece each lane records
+var g_piece_body: fn(int, ptr) -> void = no_piece
+var g_piece_context: ptr = null
+var g_piece_count = 0
+var g_before: ptr = null           // Piece: its last_ and left_block are what the draw before the pieces left
+
+fn no_piece(k: int, context: ptr) { }
+fn piece_at(k: int) -> *Piece { return (g_pieces + k * sizeof(Piece)) as *Piece }
+
+// How many pieces the draws that follow can be recorded in at once, beside
+// the ones the frame's own lane takes: 0 where they are recorded as one. Their
+// pass is opened, if it was not.
+pieces_most() -> int {
+    if !g_apart_frame || !vkhost.recording() || g_pick_on { return 0 }
+    open_scene_pass()
+    if !g_apart_pass || vklanes.apart() || !frame_sets_now() { return 0 }
+    if vklanes.room(0, g_frame) <= STRETCHES_KEPT + vklanes.PIECES_MOST || vklanes.room(1, g_frame) <= 0 { return 0 }
+    if g_filled_count + vklanes.PIECES_MOST + STRETCHES_KEPT > FILLED_MOST { return 0 }
+    // Twice the threads, for the ones that finish early.
+    most = jobs.threads() * 2
+    if most > vklanes.LANES - 1 { most = vklanes.LANES - 1 }
+    return most
+}
+
+// The draws `body(k, context)` makes, for each k below `count`, recorded into
+// the open pass in that order, several at a time. Those with `own[k]` (ints)
+// not 0 are the frame's own lane's, one after the other: what they draw may
+// read and change anything. The others change nothing but what a draw is
+// recorded through, begin from what that was when this was called, and are no
+// more than pieces_most() said.
+draw_pieces(body: fn(int, ptr) -> void, own: ptr, count: int, context: @keep ptr) {
+    if count <= 0 || count > vklanes.PIECES_MOST { return }
+    if g_pieces == null {
+        g_pieces = calloc(vklanes.PIECES_MOST, sizeof(Piece))
+        g_piece_lanes = calloc(vklanes.LANES, 4)
+        g_before = calloc(1, sizeof(Piece))
+    }
+    owned = (own as int[])[0..count]
+    of_lane = (g_piece_lanes as int[])[0..vklanes.LANES]
+    line = rec()
+    lanes = 0
+    ready = true
+    k = 0
+    while k < count {
+        p = piece_at(k)
+        p.lane = 0
+        if owned[k] == 0 {
+            lanes = lanes + 1
+            if lanes >= vklanes.LANES || !vkdesc.lane_ready(lanes, g_frame) || !recorder_ready(lanes, line) { ready = false; break }
+            p.lane = lanes
+            of_lane[lanes] = k
+        }
+        k = k + 1
+    }
+    if !ready || lanes == 0 {
+        // One lane's work after all.
+        k = 0
+        while k < count {
+            body(k, context)
+            k = k + 1
+        }
+        return
+    }
+    before = g_before as *Piece
+    before.last_pipeline = line.counted_pipeline
+    before.last_texture = line.bound_texture
+    before.last_normal = line.bound_normal
+    before.last_emissive = line.bound_emissive
+    before.last_surface = line.bound_surface
+    before.last_layer_maps = line.bound_layer_maps
+    before.left_block = line.counted_block
+    stretch_end()
+    k = 0
+    while k < count {
+        piece_at(k).query = query_take()
+        k = k + 1
+    }
+    vkdesc.lanes_begin()
+    g_piece_body = body
+    g_piece_context = context
+    g_piece_count = count
+    vklanes.record(piece_task, lanes + 1, null)
+    pieces_joined(count, lanes)
+    g_piece_context = null
+    g_pieces_drawn = g_pieces_drawn + count
+    stretch_begin()
+}
+
+// Lane `which`'s recorder as `line`, the frame's own, is now, with counts of
+// its own.
+fn recorder_ready(which: int, line: *Recorder) -> bool {
+    all = (g_recorders as ptr[])[0..vklanes.LANES]
+    if all[which] == null {
+        made = recorder_new()
+        recorder_scratch(made)
+        all[which] = made as ptr
+    }
+    to = all[which] as *Recorder
+    offsets = to.offsets
+    buffers = to.buffers
+    set_cell = to.set_cell
+    dynamic = to.dynamic
+    viewport = to.viewport
+    scissor = to.scissor
+    memcpy(to as ptr, line as ptr, sizeof(Recorder) as long)
+    memcpy(viewport, line.viewport, sizeof(VkViewport) as long)
+    memcpy(scissor, line.scissor, sizeof(VkRect2D) as long)
+    to.offsets = offsets
+    to.buffers = buffers
+    to.set_cell = set_cell
+    to.dynamic = dynamic
+    to.viewport = viewport
+    to.scissor = scissor
+    to.commands = null
+    to.query = 0 - 1
+    to.pipeline_binds = 0
+    to.set_binds = 0
+    to.scene_binds = 0
+    to.draw_calls = 0
+    to.depth_draws = 0
+    to.instance_draws_saved = 0
+    return offsets != null && viewport != null && scissor != null
+}
+
+// Task 0 is the frame's own lane's pieces, in their order; each other task
+// the piece of the lane of its number.
+fn piece_task(task: int, context: ptr) {
+    if task > 0 {
+        vklanes.enter(task)
+        vkdesc.lane_begin()
+        piece_record((g_piece_lanes as int[])[0..vklanes.LANES][task])
+        vklanes.enter(0)
+        return
+    }
+    k = 0
+    while k < g_piece_count {
+        if piece_at(k).lane == 0 { piece_record(k) }
+        k = k + 1
+    }
+}
+
+fn piece_record(k: int) {
+    p = piece_at(k)
+    line = rec()
+    line.commands = vklanes.begin(p.lane, g_frame, g_pass, g_framebuffer)
+    if p.lane == 0 { publish_slot() }
+    fresh_buffer(line)
+    line.counted_pipeline = null
+    line.first_pipeline = null
+    material_forget()
+    line.bound_layer_maps = 0 - 1
+    line.first_known = false
+    line.opened_block = false
+    line.scene_bound = false
+    line.counted_block = false
+    query_begin(line, p.query)
+    g_piece_body(k, g_piece_context)
+    query_end(line)
+    vklanes.end(line.commands)
+    p.commands = line.commands
+    line.commands = null
+    if p.lane == 0 { publish_slot() }
+    p.first_pipeline = line.first_pipeline
+    p.last_pipeline = line.counted_pipeline
+    p.material = line.first_known
+    p.first_texture = line.first_texture
+    p.first_normal = line.first_normal
+    p.first_emissive = line.first_emissive
+    p.first_surface = line.first_surface
+    p.first_layer_maps = line.first_layer_maps
+    p.last_texture = line.bound_texture
+    p.last_normal = line.bound_normal
+    p.last_emissive = line.bound_emissive
+    p.last_surface = line.bound_surface
+    p.last_layer_maps = line.bound_layer_maps
+    p.opened_block = line.opened_block
+    p.bound_set = line.scene_bound
+    p.left_block = line.counted_block
+}
+
+// The pieces into the pass in their order, and their counts into the frame's
+// as one recording has them: what a piece began with counts as a change only
+// where the draw before it, in the piece before, had another.
+fn pieces_joined(count: int, lanes: int) {
+    line = rec()
+    which = 1
+    while which <= lanes {
+        from = (g_recorders as ptr[])[0..vklanes.LANES][which] as *Recorder
+        line.pipeline_binds = line.pipeline_binds + from.pipeline_binds
+        line.set_binds = line.set_binds + from.set_binds
+        line.scene_binds = line.scene_binds + from.scene_binds
+        line.draw_calls = line.draw_calls + from.draw_calls
+        line.depth_draws = line.depth_draws + from.depth_draws
+        line.instance_draws_saved = line.instance_draws_saved + from.instance_draws_saved
+        which = which + 1
+    }
+    vkdesc.lanes_done()
+    before = g_before as *Piece
+    k = 0
+    while k < count {
+        p = piece_at(k)
+        filled(p.commands)
+        if p.first_pipeline != null {
+            if p.first_pipeline == before.last_pipeline { line.pipeline_binds = line.pipeline_binds - 1 }
+            before.last_pipeline = p.last_pipeline
+        }
+        if p.material {
+            if p.first_texture == before.last_texture && p.first_normal == before.last_normal && p.first_emissive == before.last_emissive &&
+               p.first_surface == before.last_surface && p.first_layer_maps == before.last_layer_maps {
+                line.set_binds = line.set_binds - 1
+            }
+            before.last_texture = p.last_texture
+            before.last_normal = p.last_normal
+            before.last_emissive = p.last_emissive
+            before.last_surface = p.last_surface
+            before.last_layer_maps = p.last_layer_maps
+        }
+        if p.bound_set {
+            if p.opened_block && before.left_block { line.scene_binds = line.scene_binds - 1 }
+            before.left_block = p.left_block
+        }
+        k = k + 1
+    }
+    line.counted_pipeline = before.last_pipeline
+    line.bound_texture = before.last_texture
+    line.bound_normal = before.last_normal
+    line.bound_emissive = before.last_emissive
+    line.bound_surface = before.last_surface
+    line.bound_layer_maps = before.last_layer_maps
+    line.counted_block = before.left_block
 }
 
 // Whether the frame being recorded draws its scene with a denoiser's guides:
@@ -2448,7 +2973,7 @@ open_scene_pass() {
     }
     w = vktargets.render_width()
     h = vktargets.render_height()
-    begin_pass(pass, framebuffer, w, h, count)
+    begin_drawn_pass(pass, framebuffer, w, h, count)
     viewport(w, h)
     vkhost.set_pass_open(true)
 }
@@ -2501,6 +3026,7 @@ fn reject_frame(operation: string, res: int) -> bool {
 // skipped), the command buffer begun and the frame's state reset. False
 // when there is no frame this time.
 frame_begin(r: float, g: float, b: float, a: float) -> bool {
+    line = rec()
     if !g_ready || g_frames_lost || vkhost.recording() { return false }
     flush_uploads()
     d = vkdevice.device()
@@ -2596,22 +3122,22 @@ frame_begin(r: float, g: float, b: float, a: float) -> bool {
 
     g_stamp_next = 0
     if g_fragments != null && !g_view_frame {
-        vk.vkCmdResetQueryPool(commands, g_fragments, g_frame * FRAGMENT_PASSES, FRAGMENT_PASSES)
+        vk.vkCmdResetQueryPool(commands, g_fragments, g_frame * FRAGMENT_QUERIES, FRAGMENT_QUERIES)
+        (g_fragment_used as int[])[0..FRAMES][g_frame] = 0
+        g_fragment_on = 0 - 1
+        g_fragment_lost = false
     }
     if g_timestamps != null {
         vk.vkCmdResetQueryPool(commands, g_timestamps, g_frame * QUERIES, QUERIES)
         (g_refit_counts as int[])[0..FRAMES][g_frame] = 0
         stamp()
     }
-    g_bound_pipeline = null
+    pipeline_forget()
     vertices_forget()
-    g_bound_texture = 0 - 1
-    g_bound_normal = 0 - 1
-    g_bound_emissive = 0 - 1
-    g_bound_surface = 0 - 1
-    g_pipeline_binds = 0
-    g_set_binds = 0
-    g_scene_binds = 0
+    material_forget()
+    line.pipeline_binds = 0
+    line.set_binds = 0
+    line.scene_binds = 0
     clear = (g_scene_clear as f32[])[0..4]
     clear[0] = r as f32
     clear[1] = g as f32
@@ -2651,9 +3177,9 @@ frame_begin(r: float, g: float, b: float, a: float) -> bool {
     vkdesc.ring_begin(g_frame)
     g_frame_sets_named = false
     g_run_used = 0
-    g_draw_calls = 0
-    g_depth_draws = 0
-    g_instance_draws_saved = 0
+    line.draw_calls = 0
+    line.depth_draws = 0
+    line.instance_draws_saved = 0
     g_water_draw = 0
     g_text_draw = 0
     vkquote.ring_frame(g_crowd_ring as *VertexRing, g_frame)
@@ -2668,31 +3194,34 @@ frame_begin(r: float, g: float, b: float, a: float) -> bool {
         draw_canvases()
     }
     run_begin_hooks(commands)
+    // The slot's last frame is done, and its lanes' command buffers with it.
+    vklanes.frame_begun(g_frame)
+    g_apart_frame = g_apart_wanted && jobs.threads() > 1 && vklanes.ready(g_frame)
+    if !g_view_frame { g_pieces_drawn = 0 }
     vkhost.set_recording(true)
     return true
 }
 
 // --- draws -------------------------------------------------------------------------------------------------------
 
-set_blend(on: bool) { g_blend = on }
+set_blend(on: bool) { rec().blend = on }
 // Whether the next blended draws are added to the frame rather than mixed
 // with it (core.BLEND_ADD, #728): flames and sparks.
-set_additive(on: bool) { g_additive = on }
+set_additive(on: bool) { rec().additive = on }
 // How many pixels a side one run of the pixel shader covers in the next
 // blended draws of points (#1959), where the device can: 1, 2 or 4.
-var g_shade_size = 1
-set_shade_size(pixels: int) { g_shade_size = pixels }
+set_shade_size(pixels: int) { rec().shade_size = pixels }
 // Which normal map the next draws use. Renderer state rather than a draw
 // argument, the way the blend and the program already are: a material sets
 // it once and every draw of that material reads it.
-set_normal_map(handle: int) { g_normal_map = handle }
+set_normal_map(handle: int) { rec().normal_map = handle }
 // The draw's emissive map (0 for none: the default texture is bound).
-set_emissive_map(handle: int) { g_emissive_map = handle }
+set_emissive_map(handle: int) { rec().emissive_map = handle }
 // The draw's occlusion-roughness-metallic map (#1113; 0 for none).
-set_surface_map(handle: int) { g_surface_map = handle }
+set_surface_map(handle: int) { rec().surface_map = handle }
 
 // The draw's ground layers' colour and normal arrays (#1114; 0 for none).
-set_layer_maps(handle: int) { g_layer_maps = handle }
+set_layer_maps(handle: int) { rec().layer_maps = handle }
 
 // Whether the material behind the draw's set changed from the last draw's,
 // which is what a set bind is counted by; noted as the last. A prepass draw
@@ -2701,41 +3230,51 @@ set_layer_maps(handle: int) { g_layer_maps = handle }
 // it changes none (counted, the prepass doubled zombie_street's material
 // changes to more than its draws).
 material_moved(tex: int) -> bool {
-    if g_prepass_on && !g_prepass_cutout { return false }
-    if tex == g_bound_texture && g_normal_map == g_bound_normal && g_emissive_map == g_bound_emissive &&
-       g_surface_map == g_bound_surface &&
-       g_layer_maps == g_bound_layer_maps {
+    line = rec()
+    if g_prepass_on && !line.prepass_cutout { return false }
+    if tex == line.bound_texture && line.normal_map == line.bound_normal && line.emissive_map == line.bound_emissive &&
+       line.surface_map == line.bound_surface &&
+       line.layer_maps == line.bound_layer_maps {
         return false
     }
-    g_bound_texture = tex
-    g_bound_normal = g_normal_map
-    g_bound_emissive = g_emissive_map
-    g_bound_surface = g_surface_map
-    g_bound_layer_maps = g_layer_maps
+    line.bound_texture = tex
+    line.bound_normal = line.normal_map
+    line.bound_emissive = line.emissive_map
+    line.bound_surface = line.surface_map
+    line.bound_layer_maps = line.layer_maps
+    if !line.first_known {
+        line.first_known = true
+        line.first_texture = tex
+        line.first_normal = line.normal_map
+        line.first_emissive = line.emissive_map
+        line.first_surface = line.surface_map
+        line.first_layer_maps = line.layer_maps
+    }
     return true
 }
 // The pose bank the draws after this are posed from, as a float texture's
 // handle, or zero for none. A crowd draw is a skinned draw with a bank bound.
-set_pose_bank(handle: int) { g_pose_bank = handle }
+set_pose_bank(handle: int) { rec().pose_bank = handle }
 // A grass field's map (#1141), the draw's auxiliary image in place of a
 // pose bank for a grass draw; 0 for every other draw.
-var g_field_map = 0
-set_field_map(handle: int) { g_field_map = handle }
+set_field_map(handle: int) { rec().field_map = handle }
 // The damage mask the next draws bind at 9 (#544): a texture handle, or 0.
-set_damage_mask(handle: int) { g_damage_mask = handle }
+set_damage_mask(handle: int) { rec().damage_mask = handle }
 set_face_culling(on: bool) {
-    g_cull = 0
-    if on { g_cull = 1 }
+    line = rec()
+    line.cull = 0
+    if on { line.cull = 1 }
 }
 set_screen_quad(handle: int) { g_screen_quad = handle }
 
 // The draw's set for `texture`, with the camera depth as the sets bind it.
 set_now(texture: int) -> ptr {
-    aux = g_pose_bank
-    if g_field_map > 0 { aux = g_field_map }
-    return vkdesc.set_for(g_frame, texture, g_normal_map, aux, g_default_texture, vktargets.camdepth_view(),
-                          vktargets.camdepth_sampler(), g_damage_mask, g_emissive_map, g_surface_map,
-                          g_layer_maps, g_default_array)
+    line = rec()
+    aux = line.pose_bank
+    if line.field_map > 0 { aux = line.field_map }
+    return vkdesc.set_for(g_frame, texture, line.normal_map, aux, g_default_texture, vktargets.camdepth_view(),
+                          vktargets.camdepth_sampler(), line.damage_mask, line.emissive_map, line.surface_map,
+                          line.layer_maps, g_default_array)
 }
 
 // The frame slot's camera and world sets named this frame's images, before
@@ -2759,36 +3298,42 @@ fn frame_sets_now() -> bool {
 // A pipeline bound, by the one the frame's code knows: with a denoiser's
 // guides, its twin for the pass that has them (vkpipes.twin_of).
 bind_pipeline(pipeline: @keep ptr) {
-    if pipeline != g_bound_pipeline {
+    line = rec()
+    if pipeline != line.bound_pipeline {
         drawn = pipeline
         if guided_now() { drawn = vkpipes.twin_of(pipeline) }
         vkorder.bind(commands_now(), drawn)
-        g_bound_pipeline = pipeline
-        g_pipeline_binds = g_pipeline_binds + 1
+        line.bound_pipeline = pipeline
+    }
+    if pipeline != line.counted_pipeline {
+        if line.first_pipeline == null { line.first_pipeline = pipeline }
+        line.counted_pipeline = pipeline
+        line.pipeline_binds = line.pipeline_binds + 1
     }
 }
 
 // Direct, indirect and cluster-cut draws share the same scene pipelines.
 // Classify the original pipeline even when a hook supplies the bound one.
 bind_scene_pipeline(pipeline: @keep ptr, drawn: @keep ptr) {
+    line = rec()
     // A static pipeline can invalidate dynamic state. Set the mode on
     // every transition into a dynamic pipeline, then only when it changes.
-    if drawn != g_bound_pipeline {
-        g_cull_dynamic = vkpipes.uses_dynamic_cull(pipeline)
-        g_bound_cull = 0 - 1
-        g_shade_dynamic = vkpipes.uses_shade_size(pipeline)
-        g_bound_shade = 0
+    if drawn != line.bound_pipeline {
+        line.cull_dynamic = vkpipes.uses_dynamic_cull(pipeline)
+        line.bound_cull = 0 - 1
+        line.shade_dynamic = vkpipes.uses_shade_size(pipeline)
+        line.bound_shade = 0
     }
     bind_pipeline(drawn)
-    if g_shade_dynamic && g_bound_shade != g_shade_size {
-        vkdevice.shade_blocks(commands_now(), g_shade_size)
-        g_bound_shade = g_shade_size
+    if line.shade_dynamic && line.bound_shade != line.shade_size {
+        vkdevice.shade_blocks(commands_now(), line.shade_size)
+        line.bound_shade = line.shade_size
     }
-    if g_cull_dynamic && g_bound_cull != g_cull {
+    if line.cull_dynamic && line.bound_cull != line.cull {
         mode = vk.CULL_MODE_NONE
-        if g_cull == 1 { mode = vk.CULL_MODE_BACK_BIT }
+        if line.cull == 1 { mode = vk.CULL_MODE_BACK_BIT }
         vk.vkCmdSetCullMode(commands_now(), mode as uint32)
-        g_bound_cull = g_cull
+        line.bound_cull = line.cull
     }
 }
 
@@ -2796,29 +3341,31 @@ bind_scene_pipeline(pipeline: @keep ptr, drawn: @keep ptr) {
 // camera and world sets after it: the three every scene pipeline's layout
 // starts with.
 bind_set(set: @keep ptr, offset: int) {
+    line = rec()
     if !frame_sets_now() { return }
-    g_scene_binds = g_scene_binds + 1
-    g_depth_block = false
-    (g_dynamic as uint32[])[0..1][0] = offset
+    line.scene_binds = line.scene_binds + 1
+    line.scene_bound = true
+    line.depth_block = false
+    line.counted_block = false
+    (line.dynamic as uint32[])[0..1][0] = offset
     vk.vkCmdBindDescriptorSets(commands_now(), vk.PIPELINE_BIND_POINT_GRAPHICS, vkpipes.layout(), 0, vkdesc.SCENE_SETS,
-                               vkdesc.scene_sets(g_frame, set), 1, g_dynamic)
+                               vkdesc.scene_sets(g_frame, set), 1, line.dynamic)
 }
 
 // A program's lit hooks for the draws that follow (ae3d.vkhooks): their
 // pipelines, and the model's set 3 for this frame, until cleared. A draw
 // takes the hooked pipeline that stands for the one it chose, and binds the
 // set after the scene's three; one with none (a crowd's) is drawn as it was.
-var g_hook_pipes: ptr = null
-var g_hook_set: ptr = null
-
 set_lit_hooks(pipes: @keep ptr, set: @keep ptr) {
-    g_hook_pipes = pipes
-    g_hook_set = set
+    line = rec()
+    line.hook_pipes = pipes
+    line.hook_set = set
 }
 
 clear_lit_hooks() {
-    g_hook_pipes = null
-    g_hook_set = null
+    line = rec()
+    line.hook_pipes = null
+    line.hook_set = null
 }
 
 // The frame being recorded's serial, which a model's hook sets are
@@ -2826,88 +3373,91 @@ clear_lit_hooks() {
 frame_serial_now() -> long { return g_frame_serial }
 
 fn with_hooks(pipeline: @keep ptr) -> ptr {
-    if g_hook_pipes == null || pipeline == null { return pipeline }
-    made = vkhooks.hooked(g_hook_pipes as *HookPipes, pipeline)
+    line = rec()
+    if line.hook_pipes == null || pipeline == null { return pipeline }
+    made = vkhooks.hooked(line.hook_pipes as *HookPipes, pipeline)
     if made != null { return made }
     return pipeline
 }
 
 // Set 3, after the draw's sets, for a draw through a hooked pipeline.
 fn bind_hook_set(pipeline: ptr) {
-    if g_hook_pipes == null || g_hook_set == null { return }
-    p = g_hook_pipes as *HookPipes
+    line = rec()
+    if line.hook_pipes == null || line.hook_set == null { return }
+    p = line.hook_pipes as *HookPipes
     if !vkhooks.is_hooked(p, pipeline) { return }
-    (g_set_cell as ptr[])[0..1][0] = g_hook_set
+    (line.set_cell as ptr[])[0..1][0] = line.hook_set
     vk.vkCmdBindDescriptorSets(commands_now(), vk.PIPELINE_BIND_POINT_GRAPHICS, vkhooks.layout_of(p), vkdesc.SCENE_SETS, 1,
-                               g_set_cell, 0, null)
+                               line.set_cell, 0, null)
 }
 
 bind_vertices(binding: int, buffer: @keep ptr) {
     bind_vertices_at(binding, buffer, 0)
 }
 
-// The buffers the scene's draws last bound at the mesh's, the instances'
-// and the skin's bindings: a draw binds the ones that changed (#1653). Most
-// draws of a frame are plain meshes in one place, whose instances and skin
-// are the identity and the unused stream, bound again for each. Forgotten
-// where a pass begins, since what draws between passes binds its own.
-var g_bound_mesh: ptr = null
-var g_bound_instances: ptr = null
-var g_bound_skin: ptr = null
-
+// Nothing is known of the buffers bound (Recorder.bound_mesh).
 vertices_forget() {
-    g_bound_mesh = null
-    g_bound_instances = null
-    g_bound_skin = null
-    g_depth_block = false
+    line = rec()
+    line.bound_mesh = null
+    line.bound_instances = null
+    line.bound_skin = null
+    line.depth_block = false
+    line.counted_block = false
 }
 
 fn bind_scene_vertices(mesh: @keep ptr, instances: @keep ptr, skin: @keep ptr) {
-    if mesh != g_bound_mesh { bind_vertices(0, mesh) }
-    if instances != null && instances != g_bound_instances { bind_vertices(1, instances) }
-    if skin != g_bound_skin { bind_vertices(2, skin) }
-    g_bound_mesh = mesh
-    if instances != null { g_bound_instances = instances }
-    g_bound_skin = skin
+    line = rec()
+    if mesh != line.bound_mesh { bind_vertices(0, mesh) }
+    if instances != null && instances != line.bound_instances { bind_vertices(1, instances) }
+    if skin != line.bound_skin { bind_vertices(2, skin) }
+    line.bound_mesh = mesh
+    if instances != null { line.bound_instances = instances }
+    line.bound_skin = skin
 }
 
 // Whether the block bound is a merged draw's in the depth prepass
 // (depth_batch), which the next one's would repeat.
-var g_depth_block = false
-depth_block() -> bool { return g_depth_block && solid_prepass() }
+depth_block() -> bool { return rec().depth_block && solid_prepass() }
 
 // A merged draw of solid still copies in the depth prepass (#1653): their
 // places are in their stream, and depth reads nothing else of them, so one
 // block serves every such draw in a row. The first one's is the caller's to
 // fill (depth_block false).
 depth_batch(handle: int, instances: int, count: int) {
+    line = rec()
     if !vkhost.recording() || count <= 0 || !vkmesh.in_range(handle) || !vkmesh.in_range(instances) { return }
     if !vkmesh.drawable(handle) || !vkmesh.drawable(instances) || vkmesh.index_count(handle) == 0 { return }
     pipeline = pipeline_for(handle, false)
     if pipeline == null { return }
     open_scene_pass()
-    if !g_depth_block {
+    if !line.depth_block {
         offset = vkdesc.ring_push(g_frame, vkdesc.program(), false)
         if offset < 0 { return }
         set = set_now(g_default_texture)
         if set == null { return }
         bind_scene_pipeline(pipeline, pipeline)
+        repeated = line.counted_block
+        if !line.scene_bound { line.opened_block = true }
         bind_set(set, offset)
-        g_depth_block = true
+        // One recording has it bound still.
+        if repeated { line.scene_binds = line.scene_binds - 1 }
+        line.depth_block = true
+        line.counted_block = true
     } else { bind_scene_pipeline(pipeline, pipeline) }
     skin = vkmesh.skin_buffer(handle)
     if skin == null { skin = empty_skin_buffer() }
     bind_scene_vertices(vkmesh.vertex_buffer(handle), vkmesh.vertex_buffer(instances), skin)
     vk.vkCmdBindIndexBuffer(commands_now(), vkmesh.index_buffer(handle), 0, vk.INDEX_TYPE_UINT32)
     vk.vkCmdDrawIndexed(commands_now(), vkmesh.index_count(handle), count, 0, 0, 0)
-    g_depth_draws = g_depth_draws + 1
+    line.depth_draws = line.depth_draws + 1
 }
 
 bind_vertices_at(binding: int, buffer: @keep ptr, offset: int) {
-    if binding == 0 { g_bound_mesh = null } else if binding == 1 { g_bound_instances = null } else if binding == 2 { g_bound_skin = null }
-    (g_buffers as ptr[])[0..4][0] = buffer
-    (g_offsets as long[])[0..4][0] = offset as long
-    vk.vkCmdBindVertexBuffers(commands_now(), binding, 1, g_buffers, g_offsets)
+    line = rec()
+    if binding == 0 { line.bound_mesh = null } else if binding == 1 { line.bound_instances = null } else if binding == 2 { line.bound_skin = null }
+    (line.buffers as ptr[])[0..4][0] = buffer
+    (line.offsets as long[])[0..4][0] = offset as long
+    vk.vkCmdBindVertexBuffers(commands_now(), binding, 1, line.buffers, line.offsets)
 }
 
 // A draw through a hooked pipeline reads the instances' data of the
@@ -2915,7 +3465,8 @@ bind_vertices_at(binding: int, buffer: @keep ptr, offset: int) {
 // its records, or zeros for `reach` instances where it has none (or there
 // is no stream: one identity).
 fn bind_hook_data(pipeline: ptr, instances: int, reach: int) {
-    if g_hook_pipes == null || !vkhooks.is_hooked(g_hook_pipes as *HookPipes, pipeline) { return }
+    line = rec()
+    if line.hook_pipes == null || !vkhooks.is_hooked(line.hook_pipes as *HookPipes, pipeline) { return }
     if vkmesh.in_range(instances) && vkmesh.drawable(instances) && vkmesh.data_offset(instances) >= 0 {
         bind_vertices_at(vkpipes.DATA_BINDING, vkmesh.vertex_buffer(instances), vkmesh.data_offset(instances))
         return
@@ -2931,11 +3482,10 @@ identity_buffer() -> ptr { return g_identity_buffer }
 // mesh, unless a crowd's bank poses it (#726). A static mesh with a second
 // stream (#1125) has none to read. So does one of merged copies that moved,
 // their matrices of last frame in the same rows (#1764).
-posed(handle: int) -> bool { return (vkmesh.jointed(handle) && g_pose_bank == 0) || g_copies_moved }
+posed(handle: int) -> bool { return (vkmesh.jointed(handle) && rec().pose_bank == 0) || rec().copies_moved }
 // The next draws are merged copies with a matrix of last frame each, staged
 // by vkdesc.set_palette.
-set_copies_moved(on: bool) { g_copies_moved = on }
-var g_copies_moved = false
+set_copies_moved(on: bool) { rec().copies_moved = on }
 empty_skin_buffer() -> ptr { return g_empty_skin_buffer }
 
 // One draw: a slice of the frame's ring holding the block the caller has
@@ -2955,6 +3505,7 @@ draw_pipeline_range(pipeline: @keep ptr, handle: int, texture: int, instances: i
 
 draw_batch(pipeline: @keep ptr, handle: int, texture: int, instances: int, instance_count: int,
            first_index: int, index_count: int, start: int, runs: int) {
+    line = rec()
     if !vkhost.recording() || !vkmesh.in_range(handle) { return }
     // A draw the pick pass has no pipeline for (a particle, a flame: a
     // surface added over the frame) is not made. A crowd's figure has one
@@ -2977,7 +3528,7 @@ draw_batch(pipeline: @keep ptr, handle: int, texture: int, instances: int, insta
     // not make); added over the frame it is the scene's added pipeline, as
     // it was.
     if g_pick_on && vkdesc.program() == vkdesc.PROGRAM_WATER { return }
-    if vkdesc.program() == vkdesc.PROGRAM_WATER && !(g_blend && g_additive) {
+    if vkdesc.program() == vkdesc.PROGRAM_WATER && !(line.blend && line.additive) {
         if g_water_pass != null { draw_water(handle, tex, instances, instance_count, first, indices) }
         return
     }
@@ -2989,7 +3540,7 @@ draw_batch(pipeline: @keep ptr, handle: int, texture: int, instances: int, insta
     bind_scene_pipeline(pipeline, drawn)
     // The set is bound every draw because its dynamic offset moves every
     // draw; what is counted is the material behind it changing.
-    if material_moved(tex) { g_set_binds = g_set_binds + 1 }
+    if material_moved(tex) { line.set_binds = line.set_binds + 1 }
     bind_set(set, offset)
     bind_hook_set(drawn)
     if !crowd_bound(pipeline) { return }
@@ -3005,22 +3556,21 @@ draw_batch(pipeline: @keep ptr, handle: int, texture: int, instances: int, insta
     vk.vkCmdBindIndexBuffer(commands_now(), vkmesh.index_buffer(handle), 0, vk.INDEX_TYPE_UINT32)
     // A run of a clustered stream starts at its first place (set_first_instance).
     from = 0
-    if runs == 0 && count == instance_count && instance_count > 0 { from = g_first_instance }
+    if runs == 0 && count == instance_count && instance_count > 0 { from = line.first_instance }
     bind_hook_data(drawn, instances, from + count)
     if runs > 1 {
         b = (g_run_buffers as ptr[])[0..FRAMES][g_frame] as *HostBuffer
         vk.vkCmdDrawIndexedIndirect(commands_now(), b.buffer, (start * RUN_BYTES) as long, runs, RUN_BYTES)
-        if !g_prepass_on { g_instance_draws_saved = g_instance_draws_saved + runs - 1 }
+        if !g_prepass_on { line.instance_draws_saved = line.instance_draws_saved + runs - 1 }
     } else {
         vk.vkCmdDrawIndexed(commands_now(), indices, count, first, 0, from)
     }
-    if !g_prepass_on { g_draw_calls = g_draw_calls + 1 } else { g_depth_draws = g_depth_draws + 1 }
+    if !g_prepass_on { line.draw_calls = line.draw_calls + 1 } else { line.depth_draws = line.depth_draws + 1 }
 }
 
 // The place the next scene draws' copies start at in their instance stream:
 // a run of a clustered stream's (core.instance_runs). 0 is the stream's start.
-var g_first_instance = 0
-set_first_instance(first: int) { g_first_instance = first }
+set_first_instance(first: int) { rec().first_instance = first }
 
 // Host-coherent commands belong to the fenced frame slot. Never grow a
 // buffer after recording a reference to it. Overflow uses direct draws.
@@ -3034,9 +3584,10 @@ var g_run_used = 0
 
 draw_instance_runs(handle: int, texture: int, instances: int, first: int, indices: int,
                    runs: int, first_of: fn(int) -> int, count_of: fn(int) -> int) -> bool {
+    line = rec()
     if runs < 2 || !g_instance_multi_draw || runs > vkdevice.max_draw_indirect() { return false }
     if runs > RUN_ROOM - g_run_used || !vkhost.recording() || g_pick_on { return false }
-    if !g_in_shadow_pass && (g_blend || vkdesc.program() == vkdesc.PROGRAM_WATER) { return false }
+    if !g_in_shadow_pass && (line.blend || vkdesc.program() == vkdesc.PROGRAM_WATER) { return false }
     if !vkmesh.in_range(handle) || !vkmesh.in_range(instances) { return false }
     if !vkmesh.drawable(instances) || instances_are_points(instances, count_of(0)) { return false }
     if g_run_buffers == null { g_run_buffers = calloc(FRAMES, 8) }
@@ -3093,8 +3644,6 @@ draw_instance_runs(handle: int, texture: int, instances: int, first: int, indice
 // rest draw as they did, writing their own depth after it.
 var g_prepass_on = false           // the prepass's draws are being recorded
 var g_prepassed = false            // the lit opaque draws after a prepass
-var g_prepassable = false          // the draw being recorded is one the prepass takes
-var g_prepass_cutout = false       // and it cuts holes by its colour's alpha (#1185)
 
 // Whether this device has the prepass's pipelines.
 prepass_available() -> bool { return vkpipes.prepass(0) != null && vkpipes.scene_after(0) != null }
@@ -3134,16 +3683,17 @@ prepass_end() {
 
 // The lit opaque draws over: what follows writes its own depth again.
 prepass_over() {
+    line = rec()
     g_prepassed = false
-    g_prepassable = false
-    g_prepass_cutout = false
+    line.prepassable = false
+    line.prepass_cutout = false
 }
 
 // Only this variant omits the fragment shader and all material reads.
-solid_prepass() -> bool { return g_prepass_on && g_prepassable && !g_prepass_cutout }
+solid_prepass() -> bool { return g_prepass_on && rec().prepassable && !rec().prepass_cutout }
 
-set_prepassable(on: bool) { g_prepassable = on }
-prepass_takes_draw() -> bool { return g_prepassable }
+set_prepassable(on: bool) { rec().prepassable = on }
+prepass_takes_draw() -> bool { return rec().prepassable }
 // Whether the prepass's draws are the ones being recorded.
 prepass_recording() -> bool { return g_prepass_on }
 
@@ -3155,40 +3705,41 @@ prepass_recording() -> bool { return g_prepass_on }
 // farther than the surface's (vkpipes), so a hole over something behind it
 // passes the test, and is dropped at the top of the lit shader, before its
 // lighting, at the cost of one texture read.
-set_prepass_cutout(on: bool) { g_prepass_cutout = on }
+set_prepass_cutout(on: bool) { rec().prepass_cutout = on }
 cutout_prepass_available() -> bool { return vkpipes.cutout_prepass(0) != null && vkpipes.skinned_cutout_prepass(0) != null }
 
 // The pipeline a lit draw of `handle` takes: by the mesh (skinned or not),
 // the pose bank (a crowd), the instances (points) and the blend state.
 pipeline_for(handle: int, points: bool) -> ptr {
+    line = rec()
     if g_pick_on { return pick_pipeline_for(handle, points) }
     if g_prepass_on { return prepass_pipeline_for(handle, points) }
-    opaque = vkpipes.scene(g_cull)
+    opaque = vkpipes.scene(line.cull)
     blended = vkpipes.scene_blend()
     skinned = vkmesh.skinned(handle)
-    if points && vkpipes.points(g_cull) != null && vkpipes.points_blend() != null {
-        opaque = vkpipes.points(g_cull)
+    if points && vkpipes.points(line.cull) != null && vkpipes.points_blend() != null {
+        opaque = vkpipes.points(line.cull)
         blended = vkpipes.points_blend()
-    } else if skinned && g_pose_bank > 0 && crowd_pipeline(g_cull) != null && crowd_blend_pipeline() != null {
-        opaque = crowd_pipeline(g_cull)
+    } else if skinned && line.pose_bank > 0 && crowd_pipeline(line.cull) != null && crowd_blend_pipeline() != null {
+        opaque = crowd_pipeline(line.cull)
         blended = crowd_blend_pipeline()
-    } else if skinned && vkpipes.skinned(g_cull) != null && vkpipes.skinned_blend() != null {
-        opaque = vkpipes.skinned(g_cull)
+    } else if skinned && vkpipes.skinned(line.cull) != null && vkpipes.skinned_blend() != null {
+        opaque = vkpipes.skinned(line.cull)
         blended = vkpipes.skinned_blend()
     }
-    if g_blend && g_additive {
+    if line.blend && line.additive {
         added = vkpipes.scene_add()
         if points { added = vkpipes.points_add() }
         if added != null { return added }
     }
-    if g_blend { return blended }
+    if line.blend { return blended }
     // Over the prepass, a surface it took tests against its depth.
-    if g_prepassed && g_prepassable && !points && g_pose_bank == 0 {
-        after = vkpipes.scene_after(g_cull)
-        if skinned { after = vkpipes.skinned_after(g_cull) }
+    if g_prepassed && line.prepassable && !points && line.pose_bank == 0 {
+        after = vkpipes.scene_after(line.cull)
+        if skinned { after = vkpipes.skinned_after(line.cull) }
         if after != null { return after }
     }
-    if g_prepassed && g_prepassable && points && g_field_map > 0 && vkpipes.points_after() != null {
+    if g_prepassed && line.prepassable && points && line.field_map > 0 && vkpipes.points_after() != null {
         return vkpipes.points_after()
     }
     return opaque
@@ -3197,18 +3748,19 @@ pipeline_for(handle: int, points: bool) -> ptr {
 // The prepass's pipeline for a draw, or none (the draw is not made): only a
 // plain opaque surface the renderer said the prepass takes.
 prepass_pipeline_for(handle: int, points: bool) -> ptr {
-    if !g_prepassable || g_blend || g_pose_bank > 0 { return null }
+    line = rec()
+    if !line.prepassable || line.blend || line.pose_bank > 0 { return null }
     // A grass field's cells are points, its blades opaque geometry (#1141).
     if points {
-        if g_field_map > 0 { return vkpipes.points_prepass() }
+        if line.field_map > 0 { return vkpipes.points_prepass() }
         return null
     }
-    if g_prepass_cutout {
-        if vkmesh.skinned(handle) { return vkpipes.skinned_cutout_prepass(g_cull) }
-        return vkpipes.cutout_prepass(g_cull)
+    if line.prepass_cutout {
+        if vkmesh.skinned(handle) { return vkpipes.skinned_cutout_prepass(line.cull) }
+        return vkpipes.cutout_prepass(line.cull)
     }
-    if vkmesh.skinned(handle) { return vkpipes.skinned_prepass(g_cull) }
-    return vkpipes.prepass(g_cull)
+    if vkmesh.skinned(handle) { return vkpipes.skinned_prepass(line.cull) }
+    return vkpipes.prepass(line.cull)
 }
 
 // The pick pass's pipeline for a mesh (#865): the surface, never blended,
@@ -3216,12 +3768,13 @@ prepass_pipeline_for(handle: int, points: bool) -> ptr {
 // surface added over the frame and a crowd's figure, which are not what a
 // click means.
 pick_pipeline_for(handle: int, points: bool) -> ptr {
+    line = rec()
     if points { return null }
-    if g_blend && g_additive { return null }
+    if line.blend && line.additive { return null }
     skinned = vkmesh.skinned(handle)
-    cull = g_cull
-    if g_blend { cull = 0 }
-    if skinned && g_pose_bank > 0 { return crowd_pick_pipeline(cull) }
+    cull = line.cull
+    if line.blend { cull = 0 }
+    if skinned && line.pose_bank > 0 { return crowd_pick_pipeline(cull) }
     return vkpick.pipeline(skinned, cull)
 }
 
@@ -3439,12 +3992,9 @@ marks_begin() -> bool {
     crowd_pick_ring()
     vkhost.set_pass_open(true)
     g_pick_on = true
-    g_bound_pipeline = null
+    pipeline_forget()
     vertices_forget()
-    g_bound_texture = 0 - 1
-    g_bound_normal = 0 - 1
-    g_bound_emissive = 0 - 1
-    g_bound_surface = 0 - 1
+    material_forget()
     return true
 }
 
@@ -3454,12 +4004,9 @@ marks_end() {
     vkhost.set_pass_open(false)
     g_pick_on = false
     g_marks_drawn = true
-    g_bound_pipeline = null
+    pipeline_forget()
     vertices_forget()
-    g_bound_texture = 0 - 1
-    g_bound_normal = 0 - 1
-    g_bound_emissive = 0 - 1
-    g_bound_surface = 0 - 1
+    material_forget()
 }
 
 // The marks laid over the shown frame (ae3d.shaders.marks), in the frame's
@@ -3526,6 +4073,7 @@ pick_on() -> bool { return g_pick_on }
 // draws between pick_begin and pick_end are the scene's, as the pick
 // pipelines draw them.
 pick_begin() -> bool {
+    line = rec()
     if !vkhost.recording() || vkhost.pass_open() || !vkpick.asked() { return false }
     if !frame_sets_now() {
         vkpick.forget()
@@ -3537,33 +4085,28 @@ pick_begin() -> bool {
     crowd_pick_ring()
     vkhost.set_pass_open(true)
     g_pick_on = true
-    g_pick_draws = g_draw_calls
-    g_pick_pipelines = g_pipeline_binds
-    g_pick_sets = g_set_binds
-    g_bound_pipeline = null
+    g_pick_draws = line.draw_calls
+    g_pick_pipelines = line.pipeline_binds
+    g_pick_sets = line.set_binds
+    pipeline_forget()
     vertices_forget()
-    g_bound_texture = 0 - 1
-    g_bound_normal = 0 - 1
-    g_bound_emissive = 0 - 1
-    g_bound_surface = 0 - 1
+    material_forget()
     return true
 }
 
 // The pass ended and the pixel asked about copied out.
 pick_end() {
+    line = rec()
     if !g_pick_on { return }
     vkpick.finish(commands_now(), g_frame, g_frame_serial)
     vkhost.set_pass_open(false)
     g_pick_on = false
-    g_draw_calls = g_pick_draws
-    g_pipeline_binds = g_pick_pipelines
-    g_set_binds = g_pick_sets
-    g_bound_pipeline = null
+    line.draw_calls = g_pick_draws
+    line.pipeline_binds = g_pick_pipelines
+    line.set_binds = g_pick_sets
+    pipeline_forget()
     vertices_forget()
-    g_bound_texture = 0 - 1
-    g_bound_normal = 0 - 1
-    g_bound_emissive = 0 - 1
-    g_bound_surface = 0 - 1
+    material_forget()
 }
 
 // A model's draw: its mesh, its texture, its instance stream and how many
@@ -3586,6 +4129,7 @@ draw_range(handle: int, texture: int, instances: int, instance_count: int, first
 // pose bank would have chosen for a lit draw, or the crowd's depth one in
 // the shadow pass (`shadow`), where only it draws.
 draw_indirect(handle: int, texture: int, instances: @keep ptr, draws: ptr, offset: long, shadow: bool) {
+    line = rec()
     if shadow && (vkpipes.shadow() == null || !g_in_shadow_pass) { return }
     if !vkhost.recording() || !vkmesh.in_range(handle) { return }
     if !shadow { open_scene_pass() }
@@ -3594,7 +4138,7 @@ draw_indirect(handle: int, texture: int, instances: @keep ptr, draws: ptr, offse
     if shadow {
         pipeline = vkpipes.shadow()
         if vkmesh.skinned(handle) && vkpipes.skinned_shadow() != null { pipeline = vkpipes.skinned_shadow() }
-        if g_pose_bank > 0 && crowd_shadow_pipeline() != null { pipeline = crowd_shadow_pipeline() }
+        if line.pose_bank > 0 && crowd_shadow_pipeline() != null { pipeline = crowd_shadow_pipeline() }
         vkdesc.set_program(vkdesc.PROGRAM_SCENE)
     } else {
         pipeline = pipeline_for(handle, false)
@@ -3620,7 +4164,7 @@ draw_indirect(handle: int, texture: int, instances: @keep ptr, draws: ptr, offse
     bind_hook_data(drawn, 0, 65536)
     vk.vkCmdBindIndexBuffer(commands_now(), vkmesh.index_buffer(handle), 0, vk.INDEX_TYPE_UINT32)
     vk.vkCmdDrawIndexedIndirect(commands_now(), draws, offset, 1, 20)
-    if !g_prepass_on { g_draw_calls = g_draw_calls + 1 } else { g_depth_draws = g_depth_draws + 1 }
+    if !g_prepass_on { line.draw_calls = line.draw_calls + 1 } else { line.depth_draws = line.depth_draws + 1 }
 }
 
 // A model's cluster cut (ae3d.vkclusterlod): `count` of the commands in
@@ -3630,6 +4174,7 @@ draw_indirect(handle: int, texture: int, instances: @keep ptr, draws: ptr, offse
 // stream, or the one identity), through the pipeline the mesh would draw
 // by. As many commands to a call as the device takes.
 draw_cut(handle: int, texture: int, instances: int, indices: ptr, draws: ptr, first: int, count: int, stride: int) {
+    line = rec()
     if !vkhost.recording() || !vkmesh.in_range(handle) || count <= 0 { return }
     open_scene_pass()
     if !vkmesh.drawable(handle) { return }
@@ -3643,7 +4188,7 @@ draw_cut(handle: int, texture: int, instances: int, indices: ptr, draws: ptr, fi
     if cut_pipeline == null { return }
     drawn = with_hooks(cut_pipeline)
     bind_scene_pipeline(cut_pipeline, drawn)
-    if material_moved(tex) { g_set_binds = g_set_binds + 1 }
+    if material_moved(tex) { line.set_binds = line.set_binds + 1 }
     bind_set(set, offset)
     bind_hook_set(drawn)
     if !crowd_bound(cut_pipeline) { return }
@@ -3663,7 +4208,7 @@ draw_cut(handle: int, texture: int, instances: int, indices: ptr, draws: ptr, fi
         n = count - done
         if n > most { n = most }
         vk.vkCmdDrawIndexedIndirect(commands_now(), draws, (first * 20 + done * stride) as long, n, stride)
-        if !g_prepass_on { g_draw_calls = g_draw_calls + 1 } else { g_depth_draws = g_depth_draws + 1 }
+        if !g_prepass_on { line.draw_calls = line.draw_calls + 1 } else { line.depth_draws = line.depth_draws + 1 }
         done = done + n
     }
 }
@@ -3674,9 +4219,10 @@ draw_cut(handle: int, texture: int, instances: int, indices: ptr, draws: ptr, fi
 // read through `pulled` (vkpipes.pull_set_layout's) by the crowd's pulling
 // pipeline. The block's pullVertexBits is the caller's to have set.
 draw_pulled(texture: int, pulled: @keep ptr, indices: ptr, draws: ptr, command: int) {
+    line = rec()
     if g_pick_on { return }
     if !vkhost.recording() || pulled == null { return }
-    pipeline = crowd_pull_pipeline(g_cull)
+    pipeline = crowd_pull_pipeline(line.cull)
     if pipeline == null { return }
     open_scene_pass()
     tex = texture
@@ -3687,15 +4233,15 @@ draw_pulled(texture: int, pulled: @keep ptr, indices: ptr, draws: ptr, command: 
     set = set_now(tex)
     if set == null { return }
     bind_pipeline(pipeline)
-    if material_moved(tex) { g_set_binds = g_set_binds + 1 }
+    if material_moved(tex) { line.set_binds = line.set_binds + 1 }
     bind_set(set, offset)
-    (g_set_cell as ptr[])[0..1][0] = pulled
+    (line.set_cell as ptr[])[0..1][0] = pulled
     vk.vkCmdBindDescriptorSets(commands_now(), vk.PIPELINE_BIND_POINT_GRAPHICS, vkpipes.pull_layout(), vkdesc.SCENE_SETS, 1,
-                               g_set_cell, 0, null)
+                               line.set_cell, 0, null)
     if !crowd_bound(pipeline) { return }
     vk.vkCmdBindIndexBuffer(commands_now(), indices, 0, vk.INDEX_TYPE_UINT32)
     vk.vkCmdDrawIndexedIndirect(commands_now(), draws, (command * 20) as long, 1, 20)
-    if !g_prepass_on { g_draw_calls = g_draw_calls + 1 } else { g_depth_draws = g_depth_draws + 1 }
+    if !g_prepass_on { line.draw_calls = line.draw_calls + 1 } else { line.depth_draws = line.depth_draws + 1 }
 }
 
 // The water's shaders with nothing set: what its blocks' places are read
@@ -3938,6 +4484,7 @@ water_texture(which: int, handle: int) {
 // sky's light at 10 and 12 -- through the pipeline the draw's blend and
 // culling choose.
 draw_water(handle: int, texture: int, instances: int, instance_count: int, first: int, indices: int) {
+    line = rec()
     p = g_water_pass as *QuotedPass
     if g_water_plan == null { water_plans() }
     if g_water_plan == null { return }
@@ -3945,12 +4492,12 @@ draw_water(handle: int, texture: int, instances: int, instance_count: int, first
     water_fill(g_water_vplan, g_water_vplan_count, g_water_vparams)
     water_fill(g_water_plan, g_water_plan_count, g_water_params)
     water_texture(WATER_IMAGE_SKY, texture)
-    if g_pose_bank == vkdesc.AUX_SCENE_DEPTH && vktargets.camdepth_view() != null && vktargets.camdepth_sampler() != null {
+    if line.pose_bank == vkdesc.AUX_SCENE_DEPTH && vktargets.camdepth_view() != null && vktargets.camdepth_sampler() != null {
         water_image(WATER_IMAGE_DEPTH, vktargets.camdepth_view(), vktargets.camdepth_sampler())
     } else {
         water_texture(WATER_IMAGE_DEPTH, g_default_texture)
     }
-    water_texture(WATER_IMAGE_RIPPLES, g_damage_mask)
+    water_texture(WATER_IMAGE_RIPPLES, line.damage_mask)
     water_image(WATER_IMAGE_LIGHT, vkdesc.sky_view(0), vkdesc.sky_sampler(0))
     water_image(WATER_IMAGE_IRRADIANCE, vkdesc.sky_view(2), vkdesc.sky_sampler(2))
     draw = g_water_draw
@@ -3963,16 +4510,16 @@ draw_water(handle: int, texture: int, instances: int, instance_count: int, first
     // draws: a sea that is the frame's first draw would otherwise read the
     // sets as they were left, or never written.
     if !frame_sets_now() { return }
-    bind_pipeline(vkquote.mesh_pipeline(p, g_blend, g_cull == 1))
+    bind_pipeline(vkquote.mesh_pipeline(p, line.blend, line.cull == 1))
     // Its own set at 0, the frame's camera and world sets at 1 and 2 (the
     // cascades, the light grid, the lamps' shadows and the clouds, as the
     // scene's surfaces read them; #1192, #1194), its vertex block at 3.
-    g_depth_block = false
+    line.depth_block = false
     vk.vkCmdBindDescriptorSets(commands_now(), vk.PIPELINE_BIND_POINT_GRAPHICS, vkquote.layout(p), 0, vkdesc.SCENE_SETS,
                                vkdesc.scene_sets(g_frame, set), 0, null)
-    (g_set_cell as ptr[])[0..1][0] = vset
+    (line.set_cell as ptr[])[0..1][0] = vset
     vk.vkCmdBindDescriptorSets(commands_now(), vk.PIPELINE_BIND_POINT_GRAPHICS, vkquote.layout(p), vkdesc.SCENE_SETS, 1,
-                               g_set_cell, 0, null)
+                               line.set_cell, 0, null)
     bind_vertices(0, vkmesh.vertex_buffer(handle))
     count = instance_count
     if vkmesh.in_range(instances) && instance_count > 0 {
@@ -3985,12 +4532,9 @@ draw_water(handle: int, texture: int, instances: int, instance_count: int, first
     if skin != null { bind_vertices(2, skin) } else { bind_vertices(2, empty_skin_buffer()) }
     vk.vkCmdBindIndexBuffer(commands_now(), vkmesh.index_buffer(handle), 0, vk.INDEX_TYPE_UINT32)
     vk.vkCmdDrawIndexed(commands_now(), indices, count, first, 0, 0)
-    if !g_prepass_on { g_draw_calls = g_draw_calls + 1 } else { g_depth_draws = g_depth_draws + 1 }
+    if !g_prepass_on { line.draw_calls = line.draw_calls + 1 } else { line.depth_draws = line.depth_draws + 1 }
     // The next scene draw binds the scene's set on the scene's layout.
-    g_bound_texture = 0 - 1
-    g_bound_normal = 0 - 1
-    g_bound_emissive = 0 - 1
-    g_bound_surface = 0 - 1
+    material_forget()
 }
 
 // The world text's shaders with nothing set: what a frame's values are
@@ -4024,6 +4568,7 @@ text_buffer(cells: ptr, bytes: int) -> *HostBuffer {
 // frame `height` pixels high as it is shown. Nothing is drawn for a frame
 // past TEXT_DRAWS, or when the pair could not be made.
 draw_world_text(w: *WorldText, atlas: @keep ptr, sampler: @keep ptr, view: *Mat4, projection: *Mat4, height: float) {
+    line = rec()
     if g_text_pass == null || atlas == null || sampler == null || !vkhost.recording() { return }
     n = worldtext.run_count(w)
     if n == 0 || worldtext.vertex_count(w) == 0 { return }
@@ -4047,24 +4592,21 @@ draw_world_text(w: *WorldText, atlas: @keep ptr, sampler: @keep ptr, view: *Mat4
     vset = vkquote.vertex_set(p, g_frame, draw)
     if set == null || vset == null { return }
     bind_pipeline(vkquote.mesh_pipeline(p, true, false))
-    (g_set_cell as ptr[])[0..1][0] = set
-    vk.vkCmdBindDescriptorSets(commands_now(), vk.PIPELINE_BIND_POINT_GRAPHICS, vkquote.layout(p), 0, 1, g_set_cell, 0, null)
-    (g_set_cell as ptr[])[0..1][0] = vset
-    vk.vkCmdBindDescriptorSets(commands_now(), vk.PIPELINE_BIND_POINT_GRAPHICS, vkquote.layout(p), 1, 1, g_set_cell, 0, null)
+    (line.set_cell as ptr[])[0..1][0] = set
+    vk.vkCmdBindDescriptorSets(commands_now(), vk.PIPELINE_BIND_POINT_GRAPHICS, vkquote.layout(p), 0, 1, line.set_cell, 0, null)
+    (line.set_cell as ptr[])[0..1][0] = vset
+    vk.vkCmdBindDescriptorSets(commands_now(), vk.PIPELINE_BIND_POINT_GRAPHICS, vkquote.layout(p), 1, 1, line.set_cell, 0, null)
     bind_vertices(0, vertices.buffer)
     bind_vertices(1, instances.buffer)
     i = 0
     while i < n {
         run = worldtext.run(w, i)
         vk.vkCmdDraw(commands_now(), run.count, 1, run.first, i)
-        g_draw_calls = g_draw_calls + 1
+        line.draw_calls = line.draw_calls + 1
         i = i + 1
     }
     // The next scene draw binds the scene's set on the scene's layout.
-    g_bound_texture = 0 - 1
-    g_bound_normal = 0 - 1
-    g_bound_emissive = 0 - 1
-    g_bound_surface = 0 - 1
+    material_forget()
 }
 
 // The sky's shaders, each with nothing set: what a frame's values are
@@ -4176,6 +4718,7 @@ draw_sky(handle: int, texture: int, clouds: int) {
 // a second one is in `clouds`, of its own scale and half texel (skydome.sky_frame).
 draw_sky_frame(handle: int, texture: int, clouds: int, scale: float, yaw: float, half_v: float, mip: float, second_scale: float, second_half_v: float,
                share: float) {
+    line = rec()
     if g_sky_pass == null || texture <= 0 || !vkhost.recording() || !vkmesh.in_range(handle) { return }
     open_scene_pass()
     if !vkmesh.drawable(handle) || vkmesh.index_count(handle) == 0 { return }
@@ -4196,27 +4739,24 @@ draw_sky_frame(handle: int, texture: int, clouds: int, scale: float, yaw: float,
     vset = vkquote.vertex_set(p, g_frame, 0)
     if set == null || vset == null { return }
     bind_pipeline(vkquote.pipeline(p))
-    (g_set_cell as ptr[])[0..1][0] = set
-    vk.vkCmdBindDescriptorSets(commands_now(), vk.PIPELINE_BIND_POINT_GRAPHICS, vkquote.layout(p), 0, 1, g_set_cell, 0, null)
+    (line.set_cell as ptr[])[0..1][0] = set
+    vk.vkCmdBindDescriptorSets(commands_now(), vk.PIPELINE_BIND_POINT_GRAPHICS, vkquote.layout(p), 0, 1, line.set_cell, 0, null)
     // Its material, the skybox and the clouds, counted as every scene
     // draw's is when it changes, which the sky's always is: the
     // hand-written sky was drawn through draw_pipeline and counted there,
     // and since it was quoted (#799) zombie_street's frame read 52 material
     // binds against the 53 it is held to.
-    g_set_binds = g_set_binds + 1
-    (g_set_cell as ptr[])[0..1][0] = vset
-    vk.vkCmdBindDescriptorSets(commands_now(), vk.PIPELINE_BIND_POINT_GRAPHICS, vkquote.layout(p), 1, 1, g_set_cell, 0, null)
+    line.set_binds = line.set_binds + 1
+    (line.set_cell as ptr[])[0..1][0] = vset
+    vk.vkCmdBindDescriptorSets(commands_now(), vk.PIPELINE_BIND_POINT_GRAPHICS, vkquote.layout(p), 1, 1, line.set_cell, 0, null)
     bind_vertices(0, vkmesh.vertex_buffer(handle))
     bind_vertices(1, identity_buffer())
     bind_vertices(2, empty_skin_buffer())
     vk.vkCmdBindIndexBuffer(commands_now(), vkmesh.index_buffer(handle), 0, vk.INDEX_TYPE_UINT32)
     vk.vkCmdDrawIndexed(commands_now(), vkmesh.index_count(handle), 1, 0, 0, 0)
-    if !g_prepass_on { g_draw_calls = g_draw_calls + 1 } else { g_depth_draws = g_depth_draws + 1 }
+    if !g_prepass_on { line.draw_calls = line.draw_calls + 1 } else { line.depth_draws = line.depth_draws + 1 }
     // The next scene draw binds the scene's set on the scene's layout.
-    g_bound_texture = 0 - 1
-    g_bound_normal = 0 - 1
-    g_bound_emissive = 0 - 1
-    g_bound_surface = 0 - 1
+    material_forget()
     if stamps_between_draws() { stamp_through(STAMP_SKY) }
 }
 
@@ -4359,7 +4899,7 @@ shadow_begin() -> bool {
     size = vktargets.shadow_atlas()
     // The pass leaves the atlas readable, whatever it draws.
     vktargets.set_shadow_ready(true)
-    begin_pass(vktargets.shadow_pass(), vktargets.shadow_framebuffer(), size, size, 1)
+    begin_drawn_pass(vktargets.shadow_pass(), vktargets.shadow_framebuffer(), size, size, 1)
     viewport(size, size)
     g_in_shadow_pass = true
     vkhost.set_pass_open(true)
@@ -4384,18 +4924,18 @@ shadow_draw(handle: int, texture: int, instances: int, instance_count: int, firs
 
 // Whether the draws into the shelter's map that follow are of what casts no
 // shadow: by the faces it turns to the sky.
-var g_shelter_faces = false
-set_shelter_faces(on: bool) { g_shelter_faces = on }
+set_shelter_faces(on: bool) { rec().shelter_faces = on }
 
 shadow_pipeline(handle: int, instances: int, instance_count: int) -> ptr {
+    line = rec()
     pipeline = vkpipes.shadow()
     if pipeline == null { return null }
-    if g_shelter_faces { return vkpipes.shelter() }
+    if line.shelter_faces { return vkpipes.shelter() }
     if instances_are_points(instances, instance_count) && vkpipes.point_shadow() != null {
         pipeline = vkpipes.point_shadow()
     } else if vkmesh.skinned(handle) && vkpipes.skinned_shadow() != null {
         pipeline = vkpipes.skinned_shadow()
-        if g_pose_bank > 0 && crowd_shadow_pipeline() != null { pipeline = crowd_shadow_pipeline() }
+        if line.pose_bank > 0 && crowd_shadow_pipeline() != null { pipeline = crowd_shadow_pipeline() }
     }
     return pipeline
 }
@@ -4457,7 +4997,7 @@ shelter_copy(corners: ptr, count: int, size: int) {
 tiles_begin(framebuffer: @keep ptr, size: int) -> bool {
     if !vkhost.recording() || framebuffer == null { return false }
     if vkhost.pass_open() { return false }
-    begin_pass(vktargets.lamp_pass(), framebuffer, size, size, 0)
+    begin_drawn_pass(vktargets.lamp_pass(), framebuffer, size, size, 0)
     g_in_shadow_pass = true
     vkhost.set_pass_open(true)
     return true
@@ -4607,7 +5147,7 @@ lighting_done() {
 
 shadow_end() {
     if !vkhost.recording() || !g_in_shadow_pass { return }
-    vk.vkCmdEndRenderPass(commands_now())
+    pass_end()
     g_in_shadow_pass = false
     vkhost.set_pass_open(false)
     viewport(vktargets.render_width(), vktargets.render_height())
@@ -4661,7 +5201,7 @@ resolve_depth(early: bool) -> bool {
     if !vkhost.recording() || !g_depth_split || g_depth_resolved { return false }
     if vktargets.camdepth_framebuffer() == null || !depth_resolvable() { return false }
     open_scene_pass()
-    vk.vkCmdEndRenderPass(commands_now())
+    pass_end()
     vkhost.set_pass_open(false)
     // The scene pass's edge: the opaque draws and the sky are done.
     if !early {
@@ -4819,9 +5359,9 @@ prepass_ao() {
     w = vktargets.render_width()
     h = vktargets.render_height()
     if guided_now() {
-        begin_pass(vktargets.guided_pass(3), vktargets.guided_framebuffer(), w, h, 0)
+        begin_drawn_pass(vktargets.guided_pass(3), vktargets.guided_framebuffer(), w, h, 0)
     } else {
-        begin_pass(vktargets.scene_pass_middle(), vktargets.scene_framebuffer(), w, h, 0)
+        begin_drawn_pass(vktargets.scene_pass_middle(), vktargets.scene_framebuffer(), w, h, 0)
     }
     viewport(w, h)
     vkhost.set_pass_open(true)
@@ -6338,10 +6878,7 @@ fn draw_canvases() {
         if c != null { draw_canvas(c, counts) }
     }
     free(counts)
-    g_bound_texture = 0 - 1
-    g_bound_normal = 0 - 1
-    g_bound_emissive = 0 - 1
-    g_bound_surface = 0 - 1
+    material_forget()
 }
 
 fn draw_canvas(c: *Canvas, counts: ptr) {
@@ -6383,6 +6920,7 @@ fn draw_canvas(c: *Canvas, counts: ptr) {
 }
 
 fn draw_canvas_mesh(p: *QuotedPass, at: int, d: *CanvasDraw) {
+    line = rec()
     textures = (d.textures as int[])[0..d.texture_count]
     views = (g_quoted_views as ptr[])[0..QUOTED_TEXTURES]
     samplers = (g_quoted_samplers as ptr[])[0..QUOTED_TEXTURES]
@@ -6395,10 +6933,10 @@ fn draw_canvas_mesh(p: *QuotedPass, at: int, d: *CanvasDraw) {
     vset = vkquote.vertex_set(p, g_frame, at)
     if set == null || vset == null { return }
     bind_pipeline(vkquote.program_pipeline(p, d.over, d.cull))
-    (g_set_cell as ptr[])[0..1][0] = set
-    vk.vkCmdBindDescriptorSets(commands_now(), vk.PIPELINE_BIND_POINT_GRAPHICS, vkquote.layout(p), 0, 1, g_set_cell, 0, null)
-    (g_set_cell as ptr[])[0..1][0] = vset
-    vk.vkCmdBindDescriptorSets(commands_now(), vk.PIPELINE_BIND_POINT_GRAPHICS, vkquote.layout(p), 1, 1, g_set_cell, 0, null)
+    (line.set_cell as ptr[])[0..1][0] = set
+    vk.vkCmdBindDescriptorSets(commands_now(), vk.PIPELINE_BIND_POINT_GRAPHICS, vkquote.layout(p), 0, 1, line.set_cell, 0, null)
+    (line.set_cell as ptr[])[0..1][0] = vset
+    vk.vkCmdBindDescriptorSets(commands_now(), vk.PIPELINE_BIND_POINT_GRAPHICS, vkquote.layout(p), 1, 1, line.set_cell, 0, null)
     bind_vertices(0, vkmesh.vertex_buffer(d.mesh))
     bind_vertices(1, identity_buffer())
     bind_vertices(2, empty_skin_buffer())
@@ -6516,6 +7054,7 @@ draw_quoted_with(p: *QuotedPass, draw: int) {
 // The same with the pixel shader's block `params` as a program queued it
 // (vkquote.prepare_with); null is the captures' values now.
 draw_quoted_params(p: *QuotedPass, draw: int, params: ptr) {
+    line = rec()
     if p == null || !vkmesh.drawable(g_screen_quad) || vkmesh.index_count(g_screen_quad) == 0 { return }
     if vkquote.textures(p) > QUOTED_TEXTURES { return }
     set = vkquote.prepare_with(p, g_frame, draw, (g_quoted_views as ptr[])[0..QUOTED_TEXTURES], (g_quoted_samplers as ptr[])[0..QUOTED_TEXTURES], params, null)
@@ -6525,12 +7064,12 @@ draw_quoted_params(p: *QuotedPass, draw: int, params: ptr) {
     if vkquote.reads_scene(p) && !frame_sets_now() { return }
     bind_pipeline(vkquote.pipeline(p))
     if vkquote.reads_scene(p) {
-        g_depth_block = false
+        line.depth_block = false
         vk.vkCmdBindDescriptorSets(commands_now(), vk.PIPELINE_BIND_POINT_GRAPHICS, vkquote.layout(p), 0, vkdesc.SCENE_SETS,
                                    vkdesc.scene_sets(g_frame, set), 0, null)
     } else {
-        (g_set_cell as ptr[])[0..1][0] = set
-        vk.vkCmdBindDescriptorSets(commands_now(), vk.PIPELINE_BIND_POINT_GRAPHICS, vkquote.layout(p), 0, 1, g_set_cell, 0, null)
+        (line.set_cell as ptr[])[0..1][0] = set
+        vk.vkCmdBindDescriptorSets(commands_now(), vk.PIPELINE_BIND_POINT_GRAPHICS, vkquote.layout(p), 0, 1, line.set_cell, 0, null)
     }
     bind_vertices(0, vkmesh.vertex_buffer(g_screen_quad))
     bind_vertices(1, identity_buffer())
@@ -7101,8 +7640,8 @@ frame_end() -> bool {
     if !vkhost.recording() { return false }
     flush_uploads()
     open_scene_pass()
+    pass_end()
     commands = commands_now()
-    vk.vkCmdEndRenderPass(commands)
     vkhost.set_pass_open(false)
     stamp_through(STAMP_SCENE)
 
@@ -8003,6 +8542,7 @@ dlss_image(index: int, image: @keep ptr, memory: @keep ptr, view: @keep ptr, lay
 // when DLSS did not run this frame. The renderer's bound state is
 // forgotten afterwards, since the evaluation bound its own.
 run_dlss(source: int) -> int {
+    line = rec()
     output = vktargets.dlss_output()
     velocity = vktargets.velocity_texture()
     if g_dlss_mode == 0 || output == 0 || velocity == 0 || vktargets.camdepth_view() == null { return 0 }
@@ -8086,10 +8626,10 @@ run_dlss(source: int) -> int {
     if !evaluated {
         return reject_dlss_frame()
     }
-    g_bound_pipeline = null
+    pipeline_forget()
     vertices_forget()
-    g_bound_texture = 0
-    g_bound_normal = 0
+    line.bound_texture = 0
+    line.bound_normal = 0
     return output
 }
 
@@ -8134,6 +8674,7 @@ fn scene_images(velocity: int) {
 reject_dlss_frame() -> int { return upscaler_refused(ae3d_dlss_last_error()) }
 
 fn upscaler_refused(why: string) -> int {
+    line = rec()
     if g_denoise {
         g_denoise_why = string.copy(why)
         io.stderr_write("ae3d: the denoiser off: ${why}\n")
@@ -8143,10 +8684,10 @@ fn upscaler_refused(why: string) -> int {
     vkdevice.fail(why)
     g_dlss_mode = 0
     g_dlss_failed = true
-    g_bound_pipeline = null
+    pipeline_forget()
     vertices_forget()
-    g_bound_texture = 0
-    g_bound_normal = 0
+    line.bound_texture = 0
+    line.bound_normal = 0
     return 0
 }
 
@@ -8434,11 +8975,12 @@ fn crowd_ring_of(pipeline: ptr) -> ptr {
 // of its ring, and its set bound with the pose bank. False when that ring
 // refuses the draw, which is then not made; true for any other pipeline.
 crowd_bound(pipeline: ptr) -> bool {
+    line = rec()
     ring = crowd_ring_of(pipeline)
     if ring == null { return true }
     r = ring as *VertexRing
     crowd_values(vkquote.ring_shader(r))
-    bank = g_pose_bank
+    bank = line.pose_bank
     if !vktexture.valid(bank) { bank = g_default_texture }
     (g_crowd_views as ptr[])[0..1][0] = vktexture.view(bank)
     (g_crowd_samplers as ptr[])[0..1][0] = vktexture.sampler_of(bank)

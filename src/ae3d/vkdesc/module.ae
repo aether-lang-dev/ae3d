@@ -39,6 +39,7 @@
 
 import contrib.vulkan.vk
 import ae3d.vkhost
+import ae3d.vklanes
 import ae3d.vkdevice
 import ae3d.vktexture
 import ae3d.vkscene
@@ -54,7 +55,8 @@ exports (
     set_inv_viewproj, set_float_array, set_vec3_array, offset, clip_correct, mat4_mul, mat4_invert,
     ring_begin, ring_push, ring_buffer, set_for, allocate, rewrite_shadow, set_sky_light, sky_view, sky_sampler,
     set_occlusion, set_smoke_light, name_occlusion, set_probes, set_reflections,
-    set_writes, ring_bytes, set_lookups, lookup_probes
+    set_writes, ring_bytes, set_lookups, lookup_probes,
+    lane_ready, lanes_begin, lane_begin, lanes_done
 )
 
 extern calloc(count: int, size: int) -> ptr
@@ -99,6 +101,9 @@ const DRAWS_PER_FRAME = 4096
 // And a view's slots', which a program with no view never draws in: a ring
 // is 11 MB at 4096 draws, and 1.4 at these.
 const DRAWS_PER_VIEW = 512
+// And a lane's beside the frame's own (ae3d.vklanes), which draws a piece of a
+// pass: sixteen of them hold what one more view does.
+const DRAWS_PER_LANE = 128
 // Rings a slot can have outgrown in one frame, kept until its fence passes.
 const RETIRED_MOST = 16
 // A ring is read as the draws' blocks (binding 0) and as the skin rows
@@ -123,76 +128,112 @@ var g_view_sets: ptr = null        // VkDescriptorSet[FRAMES]
 var g_world_sets: ptr = null       // VkDescriptorSet[FRAMES]
 var g_view_buffers: ptr = null     // *HostBuffer[FRAMES]: the camera block of each slot, mapped
 var g_world_buffers: ptr = null    // *HostBuffer[FRAMES]: the world block of each slot, mapped
-var g_scene_cell: ptr = null       // ptr[SCENE_SETS]: the three sets bound together
-var g_pool: ptr = null             // the pool sets come from now
-var g_pools: ptr = null            // VkDescriptorPool[g_pool_room]: every pool made
-var g_pool_count = 0
-var g_pool_room = 0
 var g_pool_rays = false            // whether the pools hold structures
-var g_blocks: ptr = null           // PROGRAM_COUNT scene blocks, SCENE_SIZE bytes each
-var g_program = 0
-// The frames' rings: a buffer each, mapped, how far apart the blocks sit
-// and how many a frame has taken.
-var g_ring_buffer: ptr = null      // VkBuffer[FRAMES]
-var g_ring_memory: ptr = null      // VkDeviceMemory[FRAMES]
-var g_ring_mapped: ptr = null      // void*[FRAMES]
-var g_ring_used: ptr = null        // int[FRAMES]: bytes of the slot's ring taken
-var g_ring_room: ptr = null        // int[FRAMES]: whole blocks the slot's ring holds
-var g_ring_gen: ptr = null         // int[FRAMES]: which ring of the slot this is
-var g_retired: ptr = null          // ptr[FRAMES * RETIRED_MOST * 3]: outgrown rings, buffer, memory, mapped
-var g_retired_count: ptr = null    // int[FRAMES]
-var g_stride = 0
+var g_stride = 0                   // how far apart the blocks sit in a ring
 var g_align = 16                   // what a slice of the ring starts on
-// A skinned draw's palettes, staged per program as its block is (#855):
-// PALETTE_VEC4S vec4s a bone, this frame's columns for every bone and then
-// last frame's rows; appended to the ring after the draw's block.
-var g_palettes: ptr = null         // ptr[PROGRAM_COUNT]
-var g_palette_room: ptr = null     // int[PROGRAM_COUNT]: bones each holds
-// The last uploaded rows per program in the current ring. Zero means
-// absent since every upload follows at least one full uniform block.
-var g_palette_base: ptr = null
-var g_palette_bones: ptr = null    // int[PROGRAM_COUNT]: bones staged now
-// Where the vertices of the next draws were last frame (set_last_places,
-// #2007): the caller's, a vec4 each, appended to the ring as the palettes are
-// at the first of those draws, and where they stand in it, in vec4s from its
-// start; 0 before.
-var g_last_places: ptr = null
-var g_last_count = 0
-var g_last_base = 0
-// Or whole vertices already in the ring (set_last_rows, #2017), as the block
-// says it: one past their row, below 0; 0 for none.
-var g_last_given = 0
-// Which ring, as its frame filled it, the rows are in: another number each
-// time a ring is begun or outgrown.
-var g_rows_stamp = 0
 // A draw that is not skinned takes this much of the ring, the block up to its
 // bone palettes, aligned (#726): its binding still spans the whole block, the
 // rest the next draw's, which a shader that poses nothing never reads.
 var g_short = 0
-// The set cache, per frame slot: the set and the three images it names.
-var g_sets: ptr = null             // VkDescriptorSet[FRAMES * MAX_SETS]
-var g_set_texture: ptr = null      // int[FRAMES * MAX_SETS]
-var g_set_normal: ptr = null
-var g_set_bank: ptr = null
-var g_set_mask: ptr = null         // a model's damage mask at binding 9 (#544)
-var g_set_emissive: ptr = null     // its emissive map at binding 11
-var g_set_surface: ptr = null      // its occlusion-roughness-metallic map at 12 (#1113)
-var g_set_layer_maps: ptr = null   // its ground layers' colours and normal maps at 14 (#1114)
-var g_set_gen: ptr = null          // the ring it names at binding 0 (g_ring_gen's)
 // Frame-local hints store indices plus one, never Vulkan handles.
 // Validate the complete tuple and current ring on every hit. Invalidated
 // cells, hash collisions and array growth all leave the scan authoritative.
 const SET_HINTS = 2048
-var g_set_hints: ptr = null
-var g_set_count: ptr = null        // int[FRAMES]
-// What a frame's draws cost to bind (#632): the sets it had to write, a
-// material combination the cache did not hold, and the bytes of uniform
-// blocks it copied into its ring.
-var g_set_writes = 0
-var g_set_lookups = 0
-var g_set_probes = 0
-var g_ring_bytes = 0
-var g_set_room = MAX_SETS          // cells each slot has
+
+// What one lane (ae3d.vklanes) writes a draw's words, slices and sets with:
+// all of it its own, since a descriptor pool, a ring and a cache are one
+// thread's at a time. Lane 0's is the frame's own, and the only one there is
+// until a pass is recorded in pieces.
+struct Desk {
+    blocks: ptr                    // PROGRAM_COUNT scene blocks, SCENE_SIZE bytes each
+    program: int
+    scene_cell: ptr                // ptr[SCENE_SETS]: the three sets bound together
+    pool: ptr                      // the pool sets come from now
+    pools: ptr                     // VkDescriptorPool[pool_room]: every pool made
+    pool_count: int
+    pool_room: int
+    // The frame slots' rings: a buffer each, mapped, and how much of it the
+    // slot's frame has taken.
+    ring_buffer: ptr               // VkBuffer[FRAMES]
+    ring_memory: ptr               // VkDeviceMemory[FRAMES]
+    ring_mapped: ptr               // void*[FRAMES]
+    ring_used: ptr                 // int[FRAMES]: bytes of the slot's ring taken
+    ring_room: ptr                 // int[FRAMES]: whole blocks the slot's ring holds
+    ring_gen: ptr                  // int[FRAMES]: which ring of the slot this is
+    retired: ptr                   // ptr[FRAMES * RETIRED_MOST * 3]: outgrown rings, buffer, memory, mapped
+    retired_count: ptr             // int[FRAMES]
+    // A skinned draw's palettes, staged per program as its block is (#855):
+    // PALETTE_VEC4S vec4s a bone, this frame's columns for every bone and then
+    // last frame's rows; appended to the ring after the draw's block.
+    palettes: ptr                  // ptr[PROGRAM_COUNT]
+    palette_room: ptr              // int[PROGRAM_COUNT]: bones each holds
+    // The last uploaded rows per program in the current ring. Zero means
+    // absent since every upload follows at least one full uniform block.
+    palette_base: ptr
+    palette_bones: ptr             // int[PROGRAM_COUNT]: bones staged now
+    // Where the vertices of the next draws were last frame (set_last_places,
+    // #2007): the caller's, a vec4 each, appended to the ring as the palettes
+    // are at the first of those draws, and where they stand in it, in vec4s
+    // from its start; 0 before.
+    last_places: ptr
+    last_count: int
+    last_base: int
+    // Or whole vertices already in the ring (set_last_rows, #2017), as the
+    // block says it: one past their row, below 0; 0 for none.
+    last_given: int
+    // Which ring, as its frame filled it, the rows are in: another number each
+    // time a ring is begun or outgrown.
+    rows_stamp: int
+    // The set cache, per frame slot: the set and the images it names.
+    sets: ptr                      // VkDescriptorSet[FRAMES * set_room]
+    set_texture: ptr               // int[FRAMES * set_room], as the rest
+    set_normal: ptr
+    set_bank: ptr
+    set_mask: ptr                  // a model's damage mask at binding 9 (#544)
+    set_emissive: ptr              // its emissive map at binding 11
+    set_surface: ptr               // its occlusion-roughness-metallic map at 12 (#1113)
+    set_layer_maps: ptr            // its ground layers' colours and normal maps at 14 (#1114)
+    set_gen: ptr                   // the ring it names at binding 0 (ring_gen's)
+    set_hints: ptr                 // int[FRAMES * SET_HINTS]
+    set_count: ptr                 // int[FRAMES]
+    set_room: int                  // cells each slot has
+    // What a frame's draws cost to bind (#632): the sets it had to write, a
+    // material combination the cache did not hold, and the bytes of uniform
+    // blocks it copied into its ring.
+    set_writes: int
+    set_lookups: int
+    set_probes: int
+    ring_bytes: int
+    // Scratch for one vkUpdateDescriptorSets at a time. A draw supplies
+    // two buffer descriptions (bindings 0 and 10) beside its seven images.
+    writes: ptr
+    infos: ptr
+    draw_buffers: ptr
+    cell: ptr
+}
+
+var g_desk: ptr = null             // *Desk: lane 0's
+var g_desks: ptr = null            // *Desk[LANES]: every lane's, null for one not made yet
+var g_shared_blocks: ptr = null    // the frame's own blocks as lanes_begin found them, SCENE_SIZE bytes a program
+var g_shared_program = 0
+
+// The calling thread's.
+desk() -> *Desk {
+    if vklanes.apart() { return (g_desks as ptr[])[0..vklanes.LANES][vklanes.lane()] as *Desk }
+    if g_desk == null {
+        g_desk = calloc(1, sizeof(Desk))
+        g_desks = calloc(vklanes.LANES, 8)
+        (g_desks as ptr[])[0..vklanes.LANES][0] = g_desk
+    }
+    return g_desk as *Desk
+}
+
+// Lane `which`'s, or null for one not made yet.
+fn desk_of(which: int) -> *Desk {
+    if g_desks == null { return null }
+    return (g_desks as ptr[])[0..vklanes.LANES][which] as *Desk
+}
+
 // The scene's clustered lamps, per frame slot (#468): the lamps and the
 // cells' lists ae3d.lightgrid builds, written by ae3d.vulkan into mapped,
 // coherent memory before the slot's draws, read by the scene fragment
@@ -233,67 +274,162 @@ struct VKCluster {
     mapped: ptr
     size: int
 }
-// Scratch for one vkUpdateDescriptorSets at a time. A draw supplies
-// two buffer descriptions (bindings 0 and 10) beside its seven images.
-var g_writes: ptr = null
-var g_infos: ptr = null
-var g_draw_buffers: ptr = null
+// Scratch for the structure's write (frame_sets).
 var g_structure: ptr = null
 var g_structure_handle: ptr = null
-var g_cell: ptr = null
 
-cell_at(frame: int, index: int) -> int { return frame * g_set_room + index }
+fn cell_at(own: *Desk, frame: int, index: int) -> int { return frame * own.set_room + index }
+
+// The arrays a desk keeps its rings and sets in, empty. False without the
+// memory.
+fn desk_make(own: *Desk) -> bool {
+    if own.blocks == null {
+        own.blocks = calloc(PROGRAM_COUNT, vkscene.SCENE_SIZE)
+        own.ring_buffer = calloc(FRAMES, 8)
+        own.ring_memory = calloc(FRAMES, 8)
+        own.ring_mapped = calloc(FRAMES, 8)
+        own.ring_used = calloc(FRAMES, 4)
+        own.ring_room = calloc(FRAMES, 4)
+        own.ring_gen = calloc(FRAMES, 4)
+        own.retired = calloc(FRAMES * RETIRED_MOST * 3, 8)
+        own.retired_count = calloc(FRAMES, 4)
+        own.set_room = MAX_SETS
+        own.sets = calloc(FRAMES * own.set_room, 8)
+        own.set_texture = calloc(FRAMES * own.set_room, 4)
+        own.set_normal = calloc(FRAMES * own.set_room, 4)
+        own.set_bank = calloc(FRAMES * own.set_room, 4)
+        own.set_mask = calloc(FRAMES * own.set_room, 4)
+        own.set_emissive = calloc(FRAMES * own.set_room, 4)
+        own.set_surface = calloc(FRAMES * own.set_room, 4)
+        own.set_layer_maps = calloc(FRAMES * own.set_room, 4)
+        own.set_gen = calloc(FRAMES * own.set_room, 4)
+        own.set_count = calloc(FRAMES, 4)
+        own.set_hints = calloc(FRAMES * SET_HINTS, 4)
+        own.writes = calloc(WRITES_MOST, sizeof(VkWriteDescriptorSet))
+        own.infos = calloc(WRITES_MOST, sizeof(VkDescriptorImageInfo))
+        own.draw_buffers = calloc(2, sizeof(VkDescriptorBufferInfo))
+        own.cell = calloc(4, 8)
+        own.scene_cell = calloc(SCENE_SETS, 8)
+    }
+    return own.blocks != null && own.writes != null && own.infos != null && own.draw_buffers != null
+}
+
+// Slot `frame`'s ring of `room` blocks. False, with the reason in the
+// device's last error, when it would not make.
+fn ring_make(own: *Desk, frame: int, room: int) -> bool {
+    host = vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.MEMORY_PROPERTY_HOST_COHERENT_BIT
+    ring = vkhost.buffer_of(g_stride * room, ring_usage(), host)
+    (own.ring_buffer as ptr[])[0..FRAMES][frame] = ring.buffer
+    (own.ring_memory as ptr[])[0..FRAMES][frame] = ring.memory
+    if ring.buffer == null {
+        vkdevice.fail("uniform vkCreateBuffer failed")
+        return false
+    }
+    r = vk.vkMapMemory(vkhost.device(), ring.memory, 0, vk.WHOLE_SIZE, 0, own.cell)
+    if r != vk.SUCCESS {
+        vkdevice.fail("uniform vkMapMemory failed")
+        return false
+    }
+    (own.ring_mapped as ptr[])[0..FRAMES][frame] = (own.cell as ptr[])[0..4][0]
+    (own.ring_used as int[])[0..FRAMES][frame] = 0
+    (own.ring_room as int[])[0..FRAMES][frame] = room
+    return true
+}
+
+// --- the lanes beside the frame's own ----------------------------------------------------------------------------
+
+// Lane `which` can record in slot `frame`'s frame: its desk, its pool and
+// that slot's ring, made now if they are not. On the frame's own thread,
+// before the pieces are recorded. False when something would not make.
+lane_ready(which: int, frame: int) -> bool {
+    if which == 0 { return true }
+    own = desk_of(which)
+    if own == null {
+        own = calloc(1, sizeof(Desk)) as *Desk
+        if own == null { return false }
+        (g_desks as ptr[])[0..vklanes.LANES][which] = own as ptr
+    }
+    if !desk_make(own) { return false }
+    if own.pool == null {
+        own.pool = make_pool(own)
+        if own.pool == null { return false }
+    }
+    return (own.ring_mapped as ptr[])[0..FRAMES][frame] != null || ring_make(own, frame, DRAWS_PER_LANE)
+}
+
+// The frame's own words put where every lane begins from (lane_begin), before
+// any of them records: the frame's own goes on writing its own meanwhile.
+lanes_begin() {
+    own = desk()
+    if g_shared_blocks == null { g_shared_blocks = calloc(PROGRAM_COUNT, vkscene.SCENE_SIZE) }
+    memcpy(g_shared_blocks, own.blocks, (PROGRAM_COUNT * vkscene.SCENE_SIZE) as long)
+    g_shared_program = own.program
+}
+
+// The calling thread's lane beginning a piece: the words as lanes_begin left
+// them, and no palette, no last places staged.
+lane_begin() {
+    own = desk()
+    memcpy(own.blocks, g_shared_blocks, (PROGRAM_COUNT * vkscene.SCENE_SIZE) as long)
+    own.program = g_shared_program
+    own.last_places = null
+    own.last_count = 0
+    own.last_base = 0
+    own.last_given = 0
+    if own.palette_bones != null {
+        memset(own.palette_bones, 0, (PROGRAM_COUNT * 4) as long)
+        memset(own.palette_base, 0, (PROGRAM_COUNT * 4) as long)
+    }
+}
+
+// The pieces recorded: what their lanes counted is the frame's.
+lanes_done() {
+    whole = desk()
+    which = 1
+    while which < vklanes.LANES {
+        own = desk_of(which)
+        if own != null {
+            whole.set_writes = whole.set_writes + own.set_writes
+            whole.set_lookups = whole.set_lookups + own.set_lookups
+            whole.set_probes = whole.set_probes + own.set_probes
+            whole.ring_bytes = whole.ring_bytes + own.ring_bytes
+            counts_zero(own)
+        }
+        which = which + 1
+    }
+}
+
+fn counts_zero(own: *Desk) {
+    own.set_writes = 0
+    own.set_lookups = 0
+    own.set_probes = 0
+    own.ring_bytes = 0
+}
 
 // The set layout, the pool and the frames' rings on the device ae3d.vkdevice
 // made. False, with the reason in its last error, when one would not make.
 start() -> bool {
-    d = vkhost.device()
+    own = desk()
     rays = vkdevice.ray_query()
-    if g_blocks == null {
-        g_blocks = calloc(PROGRAM_COUNT, vkscene.SCENE_SIZE)
-        g_ring_buffer = calloc(FRAMES, 8)
-        g_ring_memory = calloc(FRAMES, 8)
-        g_ring_mapped = calloc(FRAMES, 8)
-        g_ring_used = calloc(FRAMES, 4)
-        g_ring_room = calloc(FRAMES, 4)
-        g_ring_gen = calloc(FRAMES, 4)
-        g_retired = calloc(FRAMES * RETIRED_MOST * 3, 8)
-        g_retired_count = calloc(FRAMES, 4)
-        g_set_room = MAX_SETS
-        g_sets = calloc(FRAMES * g_set_room, 8)
-        g_set_texture = calloc(FRAMES * g_set_room, 4)
-        g_set_normal = calloc(FRAMES * g_set_room, 4)
-        g_set_bank = calloc(FRAMES * g_set_room, 4)
-        g_set_mask = calloc(FRAMES * g_set_room, 4)
-        g_set_emissive = calloc(FRAMES * g_set_room, 4)
-        g_set_surface = calloc(FRAMES * g_set_room, 4)
-        g_set_layer_maps = calloc(FRAMES * g_set_room, 4)
-        g_set_gen = calloc(FRAMES * g_set_room, 4)
-        g_set_count = calloc(FRAMES, 4)
-        g_set_hints = calloc(FRAMES * SET_HINTS, 4)
-        g_writes = calloc(WRITES_MOST, sizeof(VkWriteDescriptorSet))
-        g_infos = calloc(WRITES_MOST, sizeof(VkDescriptorImageInfo))
-        g_draw_buffers = calloc(2, sizeof(VkDescriptorBufferInfo))
+    if g_lights == null {
         g_sky_views = calloc(3, 8)
         g_sky_samplers = calloc(3, 8)
         g_lights = calloc(FRAMES, sizeof(VKCluster))
         g_words = calloc(FRAMES, sizeof(VKCluster))
         g_structure = calloc(1, sizeof(VkWriteDescriptorSetAccelerationStructureKHR))
         g_structure_handle = calloc(1, 8)
-        g_cell = calloc(4, 8)
         g_view_sets = calloc(FRAMES, 8)
         g_world_sets = calloc(FRAMES, 8)
         g_view_buffers = calloc(FRAMES, 8)
         g_world_buffers = calloc(FRAMES, 8)
-        g_scene_cell = calloc(SCENE_SETS, 8)
     }
-    if g_writes == null || g_infos == null || g_draw_buffers == null {
+    if !desk_make(own) {
         vkdevice.fail("cannot allocate descriptor write scratch")
         return false
     }
-    memset(g_blocks, 0, (PROGRAM_COUNT * vkscene.SCENE_SIZE) as long)
-    memset(g_set_count, 0, (FRAMES * 4) as long)
-    g_program = PROGRAM_SCENE
+    memset(own.blocks, 0, (PROGRAM_COUNT * vkscene.SCENE_SIZE) as long)
+    memset(own.set_count, 0, (FRAMES * 4) as long)
+    own.program = PROGRAM_SCENE
 
     // The draw's set: its block, read by both stages, its colour and normal
     // map, the auxiliary image at 4 (the pose bank the crowd's vertex
@@ -352,8 +488,8 @@ start() -> bool {
     if !frame_sets_make(rays) { return false }
 
     g_pool_rays = rays
-    g_pool = make_pool()
-    if g_pool == null {
+    own.pool = make_pool(own)
+    if own.pool == null {
         vkdevice.fail("vkCreateDescriptorPool failed")
         return false
     }
@@ -366,31 +502,11 @@ start() -> bool {
     g_align = alignment
     g_stride =(vkscene.DRAW_SIZE + alignment - 1) / alignment * alignment
     g_short = (vkscene.SCENE_SKIN_FROM + alignment - 1) / alignment * alignment
-    host = vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.MEMORY_PROPERTY_HOST_COHERENT_BIT
-    buffers = (g_ring_buffer as ptr[])[0..FRAMES]
-    memories = (g_ring_memory as ptr[])[0..FRAMES]
-    mapped = (g_ring_mapped as ptr[])[0..FRAMES]
-    used = (g_ring_used as int[])[0..FRAMES]
-    rooms = (g_ring_room as int[])[0..FRAMES]
     f = 0
     while f < FRAMES {
         room = DRAWS_PER_FRAME
         if f >= WINDOW_FRAMES { room = DRAWS_PER_VIEW }
-        ring = vkhost.buffer_of(g_stride * room, ring_usage(), host)
-        buffers[f] = ring.buffer
-        memories[f] = ring.memory
-        if ring.buffer == null {
-            vkdevice.fail("uniform vkCreateBuffer failed")
-            return false
-        }
-        r = vk.vkMapMemory(d, ring.memory, 0, vk.WHOLE_SIZE, 0, g_cell)
-        if r != vk.SUCCESS {
-            vkdevice.fail("uniform vkMapMemory failed")
-            return false
-        }
-        mapped[f] = (g_cell as ptr[])[0..4][0]
-        used[f] = 0
-        rooms[f] = room
+        if !ring_make(own, f, room) { return false }
         if !cluster_make(cluster_at(g_lights, f), CLUSTER_LIGHT_BYTES) ||
            !cluster_make(cluster_at(g_words, f), CLUSTER_WORD_BYTES) {
             return false
@@ -420,6 +536,7 @@ const VERTEX = 2
 // A set layout of `count` of the bindings `numbers`, each of `types`,
 // read by `stages`; null when it would not make.
 set_layout_of(numbers: int[], types: int[], stages: int[], count: int) -> ptr {
+    own = desk()
     bindings = calloc(count, sizeof(VkDescriptorSetLayoutBinding))
     i = 0
     while i < count {
@@ -436,16 +553,17 @@ set_layout_of(numbers: int[], types: int[], stages: int[], count: int) -> ptr {
     info.sType = vk.STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO
     info.bindingCount = count
     info.pBindings = bindings
-    r = vk.vkCreateDescriptorSetLayout(vkhost.device(), info as ptr, null, g_cell)
+    r = vk.vkCreateDescriptorSetLayout(vkhost.device(), info as ptr, null, own.cell)
     free(info as ptr)
     free(bindings)
     if r != vk.SUCCESS { return null }
-    return (g_cell as ptr[])[0..4][0]
+    return (own.cell as ptr[])[0..4][0]
 }
 
 // The camera's and the world's sets and blocks, one of each per frame slot,
 // from a pool of their own. False when one would not make.
 frame_sets_make(rays: bool) -> bool {
+    own = desk()
     d = vkhost.device()
     sizes = calloc(4, sizeof(VkDescriptorPoolSize))
     s0 = sizes as *VkDescriptorPoolSize
@@ -466,14 +584,14 @@ frame_sets_make(rays: bool) -> bool {
     info.poolSizeCount = 3
     if rays { info.poolSizeCount = 4 }
     info.pPoolSizes = sizes
-    r = vk.vkCreateDescriptorPool(d, info as ptr, null, g_cell)
+    r = vk.vkCreateDescriptorPool(d, info as ptr, null, own.cell)
     free(info as ptr)
     free(sizes)
     if r != vk.SUCCESS {
         vkdevice.fail("vkCreateDescriptorPool failed (the camera's and the world's sets)")
         return false
     }
-    g_frame_pool = (g_cell as ptr[])[0..4][0]
+    g_frame_pool = (own.cell as ptr[])[0..4][0]
     view_buffers = (g_view_buffers as ptr[])[0..FRAMES]
     world_buffers = (g_world_buffers as ptr[])[0..FRAMES]
     view_sets = (g_view_sets as ptr[])[0..FRAMES]
@@ -502,16 +620,17 @@ frame_sets_make(rays: bool) -> bool {
 }
 
 frame_set_of(layout: @keep ptr) -> ptr {
-    (g_cell as ptr[])[0..4][1] = layout
+    own = desk()
+    (own.cell as ptr[])[0..4][1] = layout
     alloc = calloc(1, sizeof(VkDescriptorSetAllocateInfo)) as *VkDescriptorSetAllocateInfo
     alloc.sType = vk.STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO
     alloc.descriptorPool = g_frame_pool
     alloc.descriptorSetCount = 1
-    alloc.pSetLayouts = g_cell + 8
-    r = vk.vkAllocateDescriptorSets(vkhost.device(), alloc as ptr, g_cell)
+    alloc.pSetLayouts = own.cell + 8
+    r = vk.vkAllocateDescriptorSets(vkhost.device(), alloc as ptr, own.cell)
     free(alloc as ptr)
     if r != vk.SUCCESS { return null }
-    return (g_cell as ptr[])[0..4][0]
+    return (own.cell as ptr[])[0..4][0]
 }
 
 // One buffer named at `binding` of `set`: `range` bytes of `buffer`
@@ -536,7 +655,7 @@ buffer_write(set: @keep ptr, binding: int, type: int, buffer: @keep ptr, range: 
 // A pool of MAX_SETS sets a slot, of the scene's layout, put on the list of
 // pools: what sets come from, and when it is out, the next one made. Null
 // when it would not make.
-make_pool() -> ptr {
+make_pool(own: *Desk) -> ptr {
     d = vkhost.device()
     sizes = calloc(3, sizeof(VkDescriptorPoolSize))
     s0 = sizes as *VkDescriptorPoolSize
@@ -553,31 +672,32 @@ make_pool() -> ptr {
     pool_info.maxSets = FRAMES * MAX_SETS
     pool_info.poolSizeCount = 3
     pool_info.pPoolSizes = sizes
-    r = vk.vkCreateDescriptorPool(d, pool_info as ptr, null, g_cell)
-    made = (g_cell as ptr[])[0..4][0]
+    r = vk.vkCreateDescriptorPool(d, pool_info as ptr, null, own.cell)
+    made = (own.cell as ptr[])[0..4][0]
     free(pool_info as ptr)
     free(sizes)
     if r != vk.SUCCESS { return null }
-    if g_pool_count >= g_pool_room {
-        room = g_pool_room * 2
+    if own.pool_count >= own.pool_room {
+        room = own.pool_room * 2
         if room < 4 { room = 4 }
         grown = calloc(room, 8)
-        if g_pools != null {
-            memcpy(grown, g_pools, (g_pool_count * 8) as long)
-            free(g_pools)
+        if own.pools != null {
+            memcpy(grown, own.pools, (own.pool_count * 8) as long)
+            free(own.pools)
         }
-        g_pools = grown
-        g_pool_room = room
+        own.pools = grown
+        own.pool_room = room
     }
-    (g_pools as ptr[])[0..g_pool_room][g_pool_count] = made
-    g_pool_count = g_pool_count + 1
+    (own.pools as ptr[])[0..own.pool_room][own.pool_count] = made
+    own.pool_count = own.pool_count + 1
     return made
 }
 
 // The set cache with twice the cells a slot: a scene naming more images
 // than it had (#725).
 grow_sets() {
-    room = g_set_room * 2
+    own = desk()
+    room = own.set_room * 2
     sets = calloc(FRAMES * room, 8)
     texture = calloc(FRAMES * room, 4)
     normal = calloc(FRAMES * room, 4)
@@ -589,46 +709,47 @@ grow_sets() {
     gen = calloc(FRAMES * room, 4)
     f = 0
     while f < FRAMES {
-        n = (g_set_count as int[])[0..FRAMES][f]
-        from = f * g_set_room
+        n = (own.set_count as int[])[0..FRAMES][f]
+        from = f * own.set_room
         to = f * room
-        memcpy(sets + to * 8, g_sets + from * 8, (n * 8) as long)
-        memcpy(texture + to * 4, g_set_texture + from * 4, (n * 4) as long)
-        memcpy(normal + to * 4, g_set_normal + from * 4, (n * 4) as long)
-        memcpy(bank + to * 4, g_set_bank + from * 4, (n * 4) as long)
-        memcpy(mask + to * 4, g_set_mask + from * 4, (n * 4) as long)
-        memcpy(emissive + to * 4, g_set_emissive + from * 4, (n * 4) as long)
-        memcpy(surface + to * 4, g_set_surface + from * 4, (n * 4) as long)
-        memcpy(layer_maps + to * 4, g_set_layer_maps + from * 4, (n * 4) as long)
-        memcpy(gen + to * 4, g_set_gen + from * 4, (n * 4) as long)
+        memcpy(sets + to * 8, own.sets + from * 8, (n * 8) as long)
+        memcpy(texture + to * 4, own.set_texture + from * 4, (n * 4) as long)
+        memcpy(normal + to * 4, own.set_normal + from * 4, (n * 4) as long)
+        memcpy(bank + to * 4, own.set_bank + from * 4, (n * 4) as long)
+        memcpy(mask + to * 4, own.set_mask + from * 4, (n * 4) as long)
+        memcpy(emissive + to * 4, own.set_emissive + from * 4, (n * 4) as long)
+        memcpy(surface + to * 4, own.set_surface + from * 4, (n * 4) as long)
+        memcpy(layer_maps + to * 4, own.set_layer_maps + from * 4, (n * 4) as long)
+        memcpy(gen + to * 4, own.set_gen + from * 4, (n * 4) as long)
         f = f + 1
     }
-    free(g_sets)
-    free(g_set_texture)
-    free(g_set_normal)
-    free(g_set_bank)
-    free(g_set_mask)
-    free(g_set_emissive)
-    free(g_set_surface)
-    free(g_set_layer_maps)
-    free(g_set_gen)
-    g_sets = sets
-    g_set_texture = texture
-    g_set_normal = normal
-    g_set_bank = bank
-    g_set_mask = mask
-    g_set_emissive = emissive
-    g_set_surface = surface
-    g_set_layer_maps = layer_maps
-    g_set_gen = gen
-    g_set_room = room
+    free(own.sets)
+    free(own.set_texture)
+    free(own.set_normal)
+    free(own.set_bank)
+    free(own.set_mask)
+    free(own.set_emissive)
+    free(own.set_surface)
+    free(own.set_layer_maps)
+    free(own.set_gen)
+    own.sets = sets
+    own.set_texture = texture
+    own.set_normal = normal
+    own.set_bank = bank
+    own.set_mask = mask
+    own.set_emissive = emissive
+    own.set_surface = surface
+    own.set_layer_maps = layer_maps
+    own.set_gen = gen
+    own.set_room = room
 }
 
 // A set's binding 0 pointed at its slot's ring now, and its binding 10, the
 // skin rows, at the same ring whole (#855).
-write_ring(set: @keep ptr, frame: int) {
+fn write_ring(own: *Desk, set: @keep ptr, frame: int) {
+    ring = (own.ring_buffer as ptr[])[0..FRAMES][frame]
     buffer = calloc(1, sizeof(VkDescriptorBufferInfo)) as *VkDescriptorBufferInfo
-    buffer.buffer = ring_buffer(frame)
+    buffer.buffer = ring
     buffer.offset = 0
     buffer.range = vkscene.DRAW_SIZE
     w = calloc(1, sizeof(VkWriteDescriptorSet)) as *VkWriteDescriptorSet
@@ -641,7 +762,7 @@ write_ring(set: @keep ptr, frame: int) {
     vk.vkUpdateDescriptorSets(vkhost.device(), 1, w as ptr, 0, null)
     free(w as ptr)
     free(buffer as ptr)
-    buffer_write(set, 10, vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, ring_buffer(frame), vk.WHOLE_SIZE)
+    buffer_write(set, 10, vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, ring, vk.WHOLE_SIZE)
 }
 
 // --- the clustered lamps -----------------------------------------------------------------------------------------
@@ -651,16 +772,17 @@ cluster_at(table: @into ptr, frame: int) -> *VKCluster { return (table + frame *
 // A cluster buffer `bytes` long, host-visible, coherent and mapped, zeroed
 // so a slot drawn before its first write lists no lamps.
 cluster_make(c: *VKCluster, bytes: int) -> bool {
+    own = desk()
     host = vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.MEMORY_PROPERTY_HOST_COHERENT_BIT
     made = vkhost.buffer_of(bytes, vk.BUFFER_USAGE_STORAGE_BUFFER_BIT, host)
     if made.buffer == null { return false }
     c.buffer = made.buffer
     c.memory = made.memory
-    if vk.vkMapMemory(vkhost.device(), made.memory, 0, vk.WHOLE_SIZE, 0, g_cell) != vk.SUCCESS {
+    if vk.vkMapMemory(vkhost.device(), made.memory, 0, vk.WHOLE_SIZE, 0, own.cell) != vk.SUCCESS {
         vkdevice.fail("cluster vkMapMemory failed")
         return false
     }
-    c.mapped = (g_cell as ptr[])[0..4][0]
+    c.mapped = (own.cell as ptr[])[0..4][0]
     memset(c.mapped, 0, bytes as long)
     c.size = bytes
     return true
@@ -743,13 +865,13 @@ clusters_words(frame: int) -> ptr { return cluster_at(g_words, frame).mapped }
 // array texture's handle, or 0 for the default array (no decals).
 set_decal_maps(handle: int) { g_decal_maps = handle }
 
-// Everything made here destroyed, the device idle: at shutdown.
-stop() {
+// What a desk made on the device destroyed, the device idle.
+fn desk_empty(own: *Desk) {
+    if own.blocks == null { return }
     d = vkhost.device()
-    if d == null || g_blocks == null { return }
-    buffers = (g_ring_buffer as ptr[])[0..FRAMES]
-    memories = (g_ring_memory as ptr[])[0..FRAMES]
-    mapped = (g_ring_mapped as ptr[])[0..FRAMES]
+    buffers = (own.ring_buffer as ptr[])[0..FRAMES]
+    memories = (own.ring_memory as ptr[])[0..FRAMES]
+    mapped = (own.ring_mapped as ptr[])[0..FRAMES]
     f = 0
     while f < FRAMES {
         memory = memories[f]
@@ -759,7 +881,45 @@ stop() {
         buffers[f] = null
         memories[f] = null
         mapped[f] = null
-        retire_done(f)
+        retire_done(own, f)
+        f = f + 1
+    }
+    pools = (own.pools as ptr[])[0..own.pool_count]
+    for k in 0..pools.len {
+        vk.vkDestroyDescriptorPool(d, pools[k], null)
+    }
+    own.pool_count = 0
+    own.pool = null
+    memset(own.set_count, 0, (FRAMES * 4) as long)
+    if own.palettes != null {
+        palettes = (own.palettes as ptr[])[0..PROGRAM_COUNT]
+        for p in 0..palettes.len {
+            if palettes[p] != null { free(palettes[p]) }
+        }
+        free(own.palettes)
+        free(own.palette_room)
+        free(own.palette_bones)
+        free(own.palette_base)
+        own.palette_base = null
+        own.palettes = null
+        own.palette_room = null
+        own.palette_bones = null
+    }
+}
+
+// Everything made here destroyed, the device idle: at shutdown.
+stop() {
+    own = desk()
+    d = vkhost.device()
+    if d == null || own.blocks == null { return }
+    which = 0
+    while which < vklanes.LANES {
+        k = desk_of(which)
+        if k != null { desk_empty(k) }
+        which = which + 1
+    }
+    f = 0
+    while f < FRAMES {
         cluster_destroy(cluster_at(g_lights, f))
         cluster_destroy(cluster_at(g_words, f))
         f = f + 1
@@ -767,11 +927,6 @@ stop() {
     vkhost.device_buffer_free(vkhost.DeviceBuffer { buffer: g_no_probes, memory: g_no_probes_memory })
     g_no_probes = null
     g_no_probes_memory = null
-    pools = (g_pools as ptr[])[0..g_pool_count]
-    for k in 0..pools.len {
-        vk.vkDestroyDescriptorPool(d, pools[k], null)
-    }
-    g_pool_count = 0
     if g_set_layout != null { vk.vkDestroyDescriptorSetLayout(d, g_set_layout, null) }
     if g_frame_pool != null { vk.vkDestroyDescriptorPool(d, g_frame_pool, null) }
     if g_view_layout != null { vk.vkDestroyDescriptorSetLayout(d, g_view_layout, null) }
@@ -793,23 +948,7 @@ stop() {
     g_frame_pool = null
     g_view_layout = null
     g_world_layout = null
-    g_pool = null
     g_set_layout = null
-    if g_set_count != null { memset(g_set_count, 0, (FRAMES * 4) as long) }
-    if g_palettes != null {
-        palettes = (g_palettes as ptr[])[0..PROGRAM_COUNT]
-        for p in 0..palettes.len {
-            if palettes[p] != null { free(palettes[p]) }
-        }
-        free(g_palettes)
-        free(g_palette_room)
-        free(g_palette_bones)
-        free(g_palette_base)
-        g_palette_base = null
-        g_palettes = null
-        g_palette_room = null
-        g_palette_bones = null
-    }
 }
 
 set_layout() -> ptr { return g_set_layout }
@@ -841,6 +980,7 @@ frame_blocks(frame: int) {
 frame_sets(frame: int, default_texture: int, shadow_view: @keep ptr, shadow_sampler: @keep ptr, structure: @keep ptr,
            lamp_view: @keep ptr, lamp_sampler: @keep ptr, default_array: int, cuts: @keep ptr, cuts_bytes: int,
            shelter_view: @keep ptr, shelter_sampler: @keep ptr) -> bool {
+    own = desk()
     if g_view_sets == null || (g_view_sets as ptr[])[0..FRAMES][frame] == null { return false }
     if g_sky_views == null || (g_sky_views as ptr[])[0..3][0] == null {
         vkdevice.fail("the frame's sets were asked for before the sky's light was made")
@@ -896,7 +1036,7 @@ frame_sets(frame: int, default_texture: int, shadow_view: @keep ptr, shadow_samp
         as_write.sType = vk.STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR
         as_write.accelerationStructureCount = 1
         as_write.pAccelerationStructures = g_structure_handle
-        w = (g_writes + count * sizeof(VkWriteDescriptorSet)) as *VkWriteDescriptorSet
+        w = (own.writes + count * sizeof(VkWriteDescriptorSet)) as *VkWriteDescriptorSet
         memset(w as ptr, 0, sizeof(VkWriteDescriptorSet) as long)
         w.sType = vk.STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
         w.pNext = as_write as ptr
@@ -906,7 +1046,7 @@ frame_sets(frame: int, default_texture: int, shadow_view: @keep ptr, shadow_samp
         w.descriptorType = vk.DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR
         count = count + 1
     }
-    vk.vkUpdateDescriptorSets(vkhost.device(), count, g_writes, 0, null)
+    vk.vkUpdateDescriptorSets(vkhost.device(), count, own.writes, 0, null)
     // The cut-outs' table, this frame's (ae3d.vkcuts): what the shadow rays
     // test a cut-out's triangles by.
     if vkdevice.ray_query() && cuts != null { buffer_write(world, 5, vk.DESCRIPTOR_TYPE_STORAGE_BUFFER, cuts, cuts_bytes as long) }
@@ -918,40 +1058,54 @@ frame_sets(frame: int, default_texture: int, shadow_view: @keep ptr, shadow_samp
 // Frame slot `frame`'s three scene sets, the draw's `set` first, as one
 // vkCmdBindDescriptorSets binds them (ptr[SCENE_SETS]).
 scene_sets(frame: int, set: @keep ptr) -> ptr {
-    sets = (g_scene_cell as ptr[])[0..SCENE_SETS]
+    own = desk()
+    sets = (own.scene_cell as ptr[])[0..SCENE_SETS]
     sets[0] = set
     sets[1] = (g_view_sets as ptr[])[0..FRAMES][frame]
     sets[2] = (g_world_sets as ptr[])[0..FRAMES][frame]
-    return g_scene_cell
+    return own.scene_cell
 }
-pool() -> ptr { return g_pool }
+pool() -> ptr { return desk().pool }
 
 // The pool emptied and the cache with it: every set handed out goes, for a
 // rebuild that destroys the images they name.
 reset() {
-    pools = (g_pools as ptr[])[0..g_pool_count]
-    for k in 0..pools.len {
-        vk.vkResetDescriptorPool(vkhost.device(), pools[k], 0)
+    which = 0
+    while which < vklanes.LANES {
+        own = desk_of(which)
+        if own != null && own.pools != null {
+            pools = (own.pools as ptr[])[0..own.pool_count]
+            for k in 0..pools.len {
+                vk.vkResetDescriptorPool(vkhost.device(), pools[k], 0)
+            }
+            if pools.len > 0 { own.pool = pools[0] }
+            memset(own.set_count, 0, (FRAMES * 4) as long)
+        }
+        which = which + 1
     }
-    if pools.len > 0 { g_pool = pools[0] }
-    // Before the first start there is no cache to empty: the counts are
-    // made with it.
-    if g_set_count != null { memset(g_set_count, 0, (FRAMES * 4) as long) }
 }
 
 // Every cached set of both frame slots written again when next claimed:
 // what they bind has changed under them (a structure remade, samplers
 // remade at a new bias).
 forget_all() {
-    if g_set_count == null { return }
-    counts = (g_set_count as int[])[0..FRAMES]
-    textures = (g_set_texture as int[])[0..FRAMES * g_set_room]
+    which = 0
+    while which < vklanes.LANES {
+        own = desk_of(which)
+        if own != null && own.set_count != null { forget_all_in(own) }
+        which = which + 1
+    }
+}
+
+fn forget_all_in(own: *Desk) {
+    counts = (own.set_count as int[])[0..FRAMES]
+    textures = (own.set_texture as int[])[0..FRAMES * own.set_room]
     f = 0
     while f < FRAMES {
         n = counts[f]
         i = 0
         while i < n {
-            textures[cell_at(f, i)] = SET_FREE
+            textures[cell_at(own, f, i)] = SET_FREE
             i = i + 1
         }
         f = f + 1
@@ -965,22 +1119,30 @@ forget_all() {
 // 36 draws through a destroyed view and sampler in tests/test_backend_parity).
 // The sets go back on the free list and are written again when claimed.
 forget_texture(handle: int) {
-    if g_set_count == null { return }
-    cells = FRAMES * g_set_room
-    counts = (g_set_count as int[])[0..FRAMES]
-    textures = (g_set_texture as int[])[0..cells]
-    normals = (g_set_normal as int[])[0..cells]
-    banks = (g_set_bank as int[])[0..cells]
-    masks = (g_set_mask as int[])[0..cells]
-    emissives = (g_set_emissive as int[])[0..cells]
-    surfaces = (g_set_surface as int[])[0..cells]
-    layers = (g_set_layer_maps as int[])[0..cells]
+    which = 0
+    while which < vklanes.LANES {
+        own = desk_of(which)
+        if own != null && own.set_count != null { forget_texture_in(own, handle) }
+        which = which + 1
+    }
+}
+
+fn forget_texture_in(own: *Desk, handle: int) {
+    cells = FRAMES * own.set_room
+    counts = (own.set_count as int[])[0..FRAMES]
+    textures = (own.set_texture as int[])[0..cells]
+    normals = (own.set_normal as int[])[0..cells]
+    banks = (own.set_bank as int[])[0..cells]
+    masks = (own.set_mask as int[])[0..cells]
+    emissives = (own.set_emissive as int[])[0..cells]
+    surfaces = (own.set_surface as int[])[0..cells]
+    layers = (own.set_layer_maps as int[])[0..cells]
     f = 0
     while f < FRAMES {
         n = counts[f]
         i = 0
         while i < n {
-            c = cell_at(f, i)
+            c = cell_at(own, f, i)
             if textures[c] == handle || normals[c] == handle || banks[c] == handle || masks[c] == handle ||
                emissives[c] == handle || surfaces[c] == handle || layers[c] == handle {
                 textures[c] = SET_FREE
@@ -994,16 +1156,24 @@ forget_texture(handle: int) {
 // The sets that bound the camera depth at binding 4, let go: its view is
 // about to go.
 forget_aux() {
-    if g_set_count == null { return }
-    counts = (g_set_count as int[])[0..FRAMES]
-    textures = (g_set_texture as int[])[0..FRAMES * g_set_room]
-    banks = (g_set_bank as int[])[0..FRAMES * g_set_room]
+    which = 0
+    while which < vklanes.LANES {
+        own = desk_of(which)
+        if own != null && own.set_count != null { forget_aux_in(own) }
+        which = which + 1
+    }
+}
+
+fn forget_aux_in(own: *Desk) {
+    counts = (own.set_count as int[])[0..FRAMES]
+    textures = (own.set_texture as int[])[0..FRAMES * own.set_room]
+    banks = (own.set_bank as int[])[0..FRAMES * own.set_room]
     f = 0
     while f < FRAMES {
         n = counts[f]
         i = 0
         while i < n {
-            c = cell_at(f, i)
+            c = cell_at(own, f, i)
             if banks[c] == AUX_SCENE_DEPTH { textures[c] = SET_FREE }
             i = i + 1
         }
@@ -1033,14 +1203,17 @@ texture_retire(handle: int) {
 // The program whose block the setters write: a program there is none of
 // falls back to the scene one, which is what the OpenGL backend does with
 // a shader that fails to compile.
-program() -> int { return g_program }
+program() -> int { return desk().program }
 set_program(p: int) {
-    g_program = PROGRAM_SCENE
-    if p >= 0 && p < PROGRAM_COUNT { g_program = p }
+    own = desk()
+    own.program = PROGRAM_SCENE
+    if p >= 0 && p < PROGRAM_COUNT { own.program = p }
 }
 
 // A program's block.
-block(p: int) -> ptr { return g_blocks + p * vkscene.SCENE_SIZE }
+block(p: int) -> ptr { return desk().blocks + p * vkscene.SCENE_SIZE }
+// The one the setters write, of a desk's.
+fn words(own: *Desk) -> ptr { return own.blocks + own.program * vkscene.SCENE_SIZE }
 
 // Whether `bytes` at `offset` are inside a block. A write past it -- a
 // uniform array longer than the block's -- is dropped, and said once.
@@ -1055,24 +1228,28 @@ fits(offset: int, bytes: int) -> bool {
 }
 
 set_float(offset: int, value: float) {
+    own = desk()
     if offset < 0 || !fits(offset, 4) { return }
-    ((block(g_program) + offset) as f32[])[0..1][0] = value as f32
+    ((words(own) + offset) as f32[])[0..1][0] = value as f32
 }
 set_int(offset: int, value: int) {
+    own = desk()
     if offset < 0 || !fits(offset, 4) { return }
-    ((block(g_program) + offset) as int[])[0..1][0] = value
+    ((words(own) + offset) as int[])[0..1][0] = value
 }
 set_vec3(offset: int, x: float, y: float, z: float) {
+    own = desk()
     if offset < 0 || !fits(offset, 12) { return }
-    v = ((block(g_program) + offset) as f32[])[0..3]
+    v = ((words(own) + offset) as f32[])[0..3]
     v[0] = x as f32
     v[1] = y as f32
     v[2] = z as f32
 }
 // Sixteen doubles, column-major, as floats.
 set_mat4(offset: int, m: ptr) {
+    own = desk()
     if m == null || offset < 0 || !fits(offset, 64) { return }
-    v = ((block(g_program) + offset) as f32[])[0..16]
+    v = ((words(own) + offset) as f32[])[0..16]
     src = (m as float[])[0..16]
     i = 0
     while i < 16 {
@@ -1096,19 +1273,21 @@ set_mat4_floats(p: int, offset: int, m: ptr) {
 // gives a mat4 array a stride of 64 bytes, which is the matrix itself, so
 // the run copies whole rather than a matrix at a time.
 set_mat4v(offset: int, count: int, values: ptr) {
+    own = desk()
     bytes = count * 64
     if values == null || count <= 0 || offset < 0 { return }
     if offset + bytes > vkscene.SCENE_SIZE { return }
-    memcpy(block(g_program) + offset, values, bytes as long)
+    memcpy(words(own) + offset, values, bytes as long)
 }
 
 // A run of vec4s that are already 32-bit floats: std140 gives a vec4 array a
 // stride of 16 bytes, the vec4 itself, so it copies whole.
 set_vec4v(offset: int, count: int, values: ptr) {
+    own = desk()
     bytes = count * 16
     if values == null || count <= 0 || offset < 0 { return }
     if offset + bytes > vkscene.SCENE_SIZE { return }
-    memcpy(block(g_program) + offset, values, bytes as long)
+    memcpy(words(own) + offset, values, bytes as long)
 }
 
 // The Vulkan clip correction (y down, z in 0..1) applied to a column-major
@@ -1220,24 +1399,26 @@ set_inv_viewproj(offset: int, m: ptr) {
 // 32-bit, then their count. std140 gives every array element a 16-byte slot
 // whatever it holds, so a wave table cannot be copied in as a flat run.
 set_float_array(offset: int, handle: ptr) {
+    own = desk()
     if handle == null || offset < 0 { return }
     count = ((handle + 8) as int[])[0..1][0]
     values = ((handle as ptr[])[0..1][0] as f32[])[0..count]
     i = 0
     while i < count && fits(offset + i * 16, 4) {
-        ((block(g_program) + offset + i * 16) as f32[])[0..1][0] = values[i]
+        ((words(own) + offset + i * 16) as f32[])[0..1][0] = values[i]
         i = i + 1
     }
 }
 
 set_vec3_array(offset: int, handle: ptr) {
+    own = desk()
     if handle == null || offset < 0 { return }
     total = ((handle + 8) as int[])[0..1][0]
     values = ((handle as ptr[])[0..1][0] as f32[])[0..total]
     count = total / 3
     i = 0
     while i < count && fits(offset + i * 16, 12) {
-        v = ((block(g_program) + offset + i * 16) as f32[])[0..3]
+        v = ((words(own) + offset + i * 16) as f32[])[0..3]
         values_row_at = i * 3
         values_row = values[values_row_at..values_row_at + 3]
         v[0] = values_row[0]
@@ -1256,36 +1437,42 @@ offset(name: string) -> int { return vkscene.offset_of(name) }
 // The frame slot's ring emptied, at the frame's start, its last
 // submission done: the rings it outgrew last time destroyed, and every
 // cached set still naming one pointed at the ring it has now.
-set_writes() -> int { return g_set_writes }
-set_lookups() -> int { return g_set_lookups }
-lookup_probes() -> int { return g_set_probes }
-ring_bytes() -> int { return g_ring_bytes }
+set_writes() -> int { return desk().set_writes }
+set_lookups() -> int { return desk().set_lookups }
+lookup_probes() -> int { return desk().set_probes }
+ring_bytes() -> int { return desk().ring_bytes }
 
-forget_rows() {
-    if g_palette_base != null { memset(g_palette_base, 0, (PROGRAM_COUNT * 4) as long) }
-    g_last_base = 0
-    g_last_given = 0
-    g_rows_stamp = g_rows_stamp + 1
+fn forget_rows(own: *Desk) {
+    if own.palette_base != null { memset(own.palette_base, 0, (PROGRAM_COUNT * 4) as long) }
+    own.last_base = 0
+    own.last_given = 0
+    own.rows_stamp = own.rows_stamp + 1
 }
 
 ring_begin(frame: int) {
-    forget_rows()
-    (g_ring_used as int[])[0..FRAMES][frame] = 0
-    g_set_writes = 0
-    g_set_lookups = 0
-    g_set_probes = 0
-    g_ring_bytes = 0
-    if g_retired_count == null || (g_retired_count as int[])[0..FRAMES][frame] == 0 { return }
-    retire_done(frame)
-    gen = (g_ring_gen as int[])[0..FRAMES][frame]
-    n = (g_set_count as int[])[0..FRAMES][frame]
-    sets = (g_sets as ptr[])[0..FRAMES * g_set_room]
-    gens = (g_set_gen as int[])[0..FRAMES * g_set_room]
+    which = 0
+    while which < vklanes.LANES {
+        own = desk_of(which)
+        if own != null && own.ring_used != null { ring_begin_in(own, frame) }
+        which = which + 1
+    }
+}
+
+fn ring_begin_in(own: *Desk, frame: int) {
+    forget_rows(own)
+    (own.ring_used as int[])[0..FRAMES][frame] = 0
+    counts_zero(own)
+    if (own.retired_count as int[])[0..FRAMES][frame] == 0 { return }
+    retire_done(own, frame)
+    gen = (own.ring_gen as int[])[0..FRAMES][frame]
+    n = (own.set_count as int[])[0..FRAMES][frame]
+    sets = (own.sets as ptr[])[0..FRAMES * own.set_room]
+    gens = (own.set_gen as int[])[0..FRAMES * own.set_room]
     i = 0
     while i < n {
-        c = cell_at(frame, i)
+        c = cell_at(own, frame, i)
         if gens[c] != gen {
-            write_ring(sets[c], frame)
+            write_ring(own, sets[c], frame)
             gens[c] = gen
         }
         i = i + 1
@@ -1293,11 +1480,11 @@ ring_begin(frame: int) {
 }
 
 // The rings slot `frame` outgrew destroyed: its fence has passed.
-retire_done(frame: int) {
-    if g_retired_count == null { return }
+fn retire_done(own: *Desk, frame: int) {
+    if own.retired_count == null { return }
     d = vkhost.device()
-    held = (g_retired as ptr[])[0..FRAMES * RETIRED_MOST * 3]
-    retired = (g_retired_count as int[])[0..FRAMES]
+    held = (own.retired as ptr[])[0..FRAMES * RETIRED_MOST * 3]
+    retired = (own.retired_count as int[])[0..FRAMES]
     k = 0
     while k < retired[frame] {
         at = (frame * RETIRED_MOST + k) * 3
@@ -1319,23 +1506,27 @@ retire_done(frame: int) {
 // from now name (#725). False when no ring could be made, or the slot has
 // outgrown RETIRED_MOST in one frame.
 ring_grow(frame: int, needed: int) -> bool {
-    retired = (g_retired_count as int[])[0..FRAMES]
-    rooms = (g_ring_room as int[])[0..FRAMES]
+    own = desk()
+    retired = (own.retired_count as int[])[0..FRAMES]
+    rooms = (own.ring_room as int[])[0..FRAMES]
     if retired[frame] >= RETIRED_MOST { return false }
     room = rooms[frame] * 2
     while room * g_stride < needed { room = room * 2 }
     host = vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.MEMORY_PROPERTY_HOST_COHERENT_BIT
+    // The device's memory is given out by one thread at a time.
+    vklanes.lock()
     ring = vkhost.buffer_of(g_stride * room, ring_usage(), host)
+    vklanes.unlock()
     if ring.buffer == null { return false }
-    if vk.vkMapMemory(vkhost.device(), ring.memory, 0, vk.WHOLE_SIZE, 0, g_cell) != vk.SUCCESS {
+    if vk.vkMapMemory(vkhost.device(), ring.memory, 0, vk.WHOLE_SIZE, 0, own.cell) != vk.SUCCESS {
         vkhost.device_buffer_free(vkhost.DeviceBuffer { buffer: ring.buffer, memory: ring.memory })
         return false
     }
-    buffers = (g_ring_buffer as ptr[])[0..FRAMES]
-    memories = (g_ring_memory as ptr[])[0..FRAMES]
-    mapped = (g_ring_mapped as ptr[])[0..FRAMES]
-    gens = (g_ring_gen as int[])[0..FRAMES]
-    held = (g_retired as ptr[])[0..FRAMES * RETIRED_MOST * 3]
+    buffers = (own.ring_buffer as ptr[])[0..FRAMES]
+    memories = (own.ring_memory as ptr[])[0..FRAMES]
+    mapped = (own.ring_mapped as ptr[])[0..FRAMES]
+    gens = (own.ring_gen as int[])[0..FRAMES]
+    held = (own.retired as ptr[])[0..FRAMES * RETIRED_MOST * 3]
     at = (frame * RETIRED_MOST + retired[frame]) * 3
     held_row = held[at..at + 3]
     held_row[0] = buffers[frame]
@@ -1344,10 +1535,10 @@ ring_grow(frame: int, needed: int) -> bool {
     retired[frame] = retired[frame] + 1
     buffers[frame] = ring.buffer
     memories[frame] = ring.memory
-    mapped[frame] = (g_cell as ptr[])[0..4][0]
+    mapped[frame] = (own.cell as ptr[])[0..4][0]
     rooms[frame] = room
-    forget_rows()
-    (g_ring_used as int[])[0..FRAMES][frame] = 0
+    forget_rows(own)
+    (own.ring_used as int[])[0..FRAMES][frame] = 0
     gens[frame] = gens[frame] + 1
     return true
 }
@@ -1357,17 +1548,18 @@ ring_grow(frame: int, needed: int) -> bool {
 // `previous` last frame's top three rows (twelve floats a bone, #639),
 // copied, as a block's uniforms are. A count of 0 stages none.
 set_palette(now: ptr, previous: ptr, count: int) {
-    p = g_program
-    if g_palettes == null {
-        g_palettes = calloc(PROGRAM_COUNT, 8)
-        g_palette_room = calloc(PROGRAM_COUNT, 4)
-        g_palette_bones = calloc(PROGRAM_COUNT, 4)
-        g_palette_base = calloc(PROGRAM_COUNT, 4)
+    own = desk()
+    p = own.program
+    if own.palettes == null {
+        own.palettes = calloc(PROGRAM_COUNT, 8)
+        own.palette_room = calloc(PROGRAM_COUNT, 4)
+        own.palette_bones = calloc(PROGRAM_COUNT, 4)
+        own.palette_base = calloc(PROGRAM_COUNT, 4)
     }
-    palettes = (g_palettes as ptr[])[0..PROGRAM_COUNT]
-    rooms = (g_palette_room as int[])[0..PROGRAM_COUNT]
-    bones = (g_palette_bones as int[])[0..PROGRAM_COUNT]
-    bases = (g_palette_base as int[])[0..PROGRAM_COUNT]
+    palettes = (own.palettes as ptr[])[0..PROGRAM_COUNT]
+    rooms = (own.palette_room as int[])[0..PROGRAM_COUNT]
+    bones = (own.palette_bones as int[])[0..PROGRAM_COUNT]
+    bases = (own.palette_base as int[])[0..PROGRAM_COUNT]
     // Compare the CPU copy. Neither a skeleton pointer nor its current
     // pose alone identifies the previous pose used by motion vectors.
     if bases[p] != 0 {
@@ -1399,8 +1591,9 @@ set_palette(now: ptr, previous: ptr, count: int) {
 // The bytes program `p`'s staged palettes take in the ring, a slice's
 // alignment whole.
 fn palette_bytes(p: int) -> int {
-    if g_palette_bones == null { return 0 }
-    bytes = (g_palette_bones as int[])[0..PROGRAM_COUNT][p] * PALETTE_VEC4S * 16
+    own = desk()
+    if own.palette_bones == null { return 0 }
+    bytes = (own.palette_bones as int[])[0..PROGRAM_COUNT][p] * PALETTE_VEC4S * 16
     return (bytes + g_align - 1) / g_align * g_align
 }
 
@@ -1414,30 +1607,33 @@ const LAST_PLACES_MOST = 2097152
 // vec4s, for their motion vectors (#2007), kept by the caller until they are
 // drawn; null for none, which every draw but a moved mesh's has.
 set_last_places(places: @keep ptr, count: int) {
-    g_last_places = places
-    g_last_count = count
-    if places == null || count > LAST_PLACES_MOST { g_last_count = 0 }
-    g_last_base = 0
-    g_last_given = 0
+    own = desk()
+    own.last_places = places
+    own.last_count = count
+    if places == null || count > LAST_PLACES_MOST { own.last_count = 0 }
+    own.last_base = 0
+    own.last_given = 0
 }
 
 // The same for vertices the device holds (#2017): whole ones of nine floats,
 // copied to `row`, which rows_take gave under `stamp`. None where the frame's
 // ring is another since.
 set_last_rows(row: int, stamp: int) {
-    g_last_count = 0
-    g_last_given = 0
-    if row >= 0 && stamp == g_rows_stamp { g_last_given = 0 - row - 1 }
+    own = desk()
+    own.last_count = 0
+    own.last_given = 0
+    if row >= 0 && stamp == own.rows_stamp { own.last_given = 0 - row - 1 }
 }
 
 // `bytes` of the frame's rows, for the caller to copy into on the device
 // before the frame's draws: the row they start at, or -1 where there is no
 // room for them. They are the caller's while rows_stamp says what it says now.
 rows_take(frame: int, bytes: int) -> int {
+    own = desk()
     if bytes <= 0 || bytes > LAST_PLACES_MOST * 16 { return 0 - 1 }
-    used_of = (g_ring_used as int[])[0..FRAMES]
+    used_of = (own.ring_used as int[])[0..FRAMES]
     size = (bytes + g_align - 1) / g_align * g_align
-    if used_of[frame] + g_stride + size > (g_ring_room as int[])[0..FRAMES][frame] * g_stride {
+    if used_of[frame] + g_stride + size > (own.ring_room as int[])[0..FRAMES][frame] * g_stride {
         if !ring_grow(frame, g_stride + size) { return 0 - 1 }
     }
     at = used_of[frame]
@@ -1445,12 +1641,13 @@ rows_take(frame: int, bytes: int) -> int {
     return at / 16
 }
 
-rows_stamp() -> int { return g_rows_stamp }
+rows_stamp() -> int { return desk().rows_stamp }
 
 // The bytes last frame's places take in the ring at the next draw.
 fn last_bytes() -> int {
-    if g_last_count == 0 || g_last_base != 0 { return 0 }
-    return (g_last_count * 16 + g_align - 1) / g_align * g_align
+    own = desk()
+    if own.last_count == 0 || own.last_base != 0 { return 0 }
+    return (own.last_count * 16 + g_align - 1) / g_align * g_align
 }
 
 // Program `p`'s block copied into the next slice of the frame's ring: its
@@ -1461,24 +1658,25 @@ fn last_bytes() -> int {
 // any other's ends where the skin's members begin. After either, at the first
 // draw of a mesh whose vertices moved, where they were (set_last_places).
 ring_push(frame: int, p: int, skinned: bool) -> int {
-    used_of = (g_ring_used as int[])[0..FRAMES]
+    own = desk()
+    used_of = (own.ring_used as int[])[0..FRAMES]
     used = used_of[frame]
     rows = 0
     base = 0
     if skinned {
-        if g_palette_base != null { base = (g_palette_base as int[])[0..PROGRAM_COUNT][p] }
+        if own.palette_base != null { base = (own.palette_base as int[])[0..PROGRAM_COUNT][p] }
         if base == 0 { rows = palette_bytes(p) }
     }
     // Its binding reaches a whole block past its start, whatever it copies,
     // and a skinned one's palettes follow that.
     last = last_bytes()
-    if used + g_stride + rows + last > (g_ring_room as int[])[0..FRAMES][frame] * g_stride {
+    if used + g_stride + rows + last > (own.ring_room as int[])[0..FRAMES][frame] * g_stride {
         // A new ring holds none of the rows the one before it held.
-        g_last_base = 0
+        own.last_base = 0
         last = last_bytes()
         if skinned { rows = palette_bytes(p) }
         if !ring_grow(frame, g_stride + rows + last) {
-            println("vkdesc: a frame's draws past ${(g_ring_room as int[])[0..FRAMES][frame]} blocks could not be given a larger ring; dropped")
+            println("vkdesc: a frame's draws past ${(own.ring_room as int[])[0..FRAMES][frame]} blocks could not be given a larger ring; dropped")
             return 0 - 1
         }
         used = 0
@@ -1493,84 +1691,87 @@ ring_push(frame: int, p: int, skinned: bool) -> int {
         bytes = vkscene.DRAW_SIZE
     }
     used_of[frame] = used + size + last
-    at = (g_ring_mapped as ptr[])[0..FRAMES][frame] + used
+    at = (own.ring_mapped as ptr[])[0..FRAMES][frame] + used
     memcpy(at, block(p), bytes as long)
-    if g_last_count > 0 {
+    if own.last_count > 0 {
         if last > 0 {
-            g_last_base = (used + size) / 16
-            memcpy(at + size, g_last_places, (g_last_count * 16) as long)
-            g_ring_bytes = g_ring_bytes + g_last_count * 16
+            own.last_base = (used + size) / 16
+            memcpy(at + size, own.last_places, (own.last_count * 16) as long)
+            own.ring_bytes = own.ring_bytes + own.last_count * 16
         }
         // One past where they start: 0 is a mesh whose vertices stood still.
-        (at as int[])[0..vkscene.SCENE_SKIN_FROM / 4][vkscene.OFF_LASTPLACES / 4] = g_last_base + 1
-    } else if g_last_given != 0 {
-        (at as int[])[0..vkscene.SCENE_SKIN_FROM / 4][vkscene.OFF_LASTPLACES / 4] = g_last_given
+        (at as int[])[0..vkscene.SCENE_SKIN_FROM / 4][vkscene.OFF_LASTPLACES / 4] = own.last_base + 1
+    } else if own.last_given != 0 {
+        (at as int[])[0..vkscene.SCENE_SKIN_FROM / 4][vkscene.OFF_LASTPLACES / 4] = own.last_given
     }
     if skinned {
         bones = 0
-        if g_palette_bones != null { bones = (g_palette_bones as int[])[0..PROGRAM_COUNT][p] }
+        if own.palette_bones != null { bones = (own.palette_bones as int[])[0..PROGRAM_COUNT][p] }
         if base == 0 { base = (used + g_stride) / 16 }
         // A skinned slice holds the draw's whole block.
         words = (at as int[])[0..vkscene.DRAW_SIZE / 4]
         words[vkscene.OFF_SKINBASE / 4] = base
         words[vkscene.OFF_SKINPREVBASE / 4] = base + bones * 4
         if rows > 0 {
-            (g_palette_base as int[])[0..PROGRAM_COUNT][p] = base
-            memcpy(at + g_stride, (g_palettes as ptr[])[0..PROGRAM_COUNT][p], (bones * PALETTE_VEC4S * 16) as long)
+            (own.palette_base as int[])[0..PROGRAM_COUNT][p] = base
+            memcpy(at + g_stride, (own.palettes as ptr[])[0..PROGRAM_COUNT][p], (bones * PALETTE_VEC4S * 16) as long)
             bytes = bytes + bones * PALETTE_VEC4S * 16
         }
     }
-    g_ring_bytes = g_ring_bytes + bytes
+    own.ring_bytes = own.ring_bytes + bytes
     return used
 }
 
-ring_buffer(frame: int) -> ptr { return (g_ring_buffer as ptr[])[0..FRAMES][frame] }
+ring_buffer(frame: int) -> ptr { return (desk().ring_buffer as ptr[])[0..FRAMES][frame] }
 
 // A set of the scene's layout, from the pool sets come from now, or, when
 // it is out, from the next one, made (#725). Null when no pool would make.
 allocate() -> ptr {
-    set = allocate_from(g_pool)
+    own = desk()
+    set = allocate_from(own.pool)
     if set != null { return set }
     // The pools after this one, reset with the rest, may have room again.
-    pools = (g_pools as ptr[])[0..g_pool_count]
+    pools = (own.pools as ptr[])[0..own.pool_count]
     for k in 0..pools.len {
-        if pools[k] != g_pool {
+        if pools[k] != own.pool {
             set = allocate_from(pools[k])
             if set != null {
-                g_pool = pools[k]
+                own.pool = pools[k]
                 return set
             }
         }
     }
-    made = make_pool()
+    made = make_pool(own)
     if made == null { return null }
-    g_pool = made
+    own.pool = made
     return allocate_from(made)
 }
 
 allocate_from(pool: @keep ptr) -> ptr {
+    own = desk()
     if pool == null { return null }
-    (g_cell as ptr[])[0..4][1] = g_set_layout
+    (own.cell as ptr[])[0..4][1] = g_set_layout
     alloc = calloc(1, sizeof(VkDescriptorSetAllocateInfo)) as *VkDescriptorSetAllocateInfo
     alloc.sType = vk.STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO
     alloc.descriptorPool = pool
     alloc.descriptorSetCount = 1
-    alloc.pSetLayouts = g_cell + 8
-    r = vk.vkAllocateDescriptorSets(vkhost.device(), alloc as ptr, g_cell)
+    alloc.pSetLayouts = own.cell + 8
+    r = vk.vkAllocateDescriptorSets(vkhost.device(), alloc as ptr, own.cell)
     free(alloc as ptr)
     if r != vk.SUCCESS { return null }
-    return (g_cell as ptr[])[0..4][0]
+    return (own.cell as ptr[])[0..4][0]
 }
 
 image_write(index: int, set: @keep ptr, binding: int, view: @keep ptr, sampler: @keep ptr, layout: int) {
+    own = desk()
     // The write's scratch is made with the backend: before its start there
     // is nothing to write into, and nothing to write.
-    if g_writes == null || g_infos == null { return }
-    info = (g_infos + index * sizeof(VkDescriptorImageInfo)) as *VkDescriptorImageInfo
+    if own.writes == null || own.infos == null { return }
+    info = (own.infos + index * sizeof(VkDescriptorImageInfo)) as *VkDescriptorImageInfo
     info.imageLayout = layout
     info.imageView = view
     info.sampler = sampler
-    w = (g_writes + index * sizeof(VkWriteDescriptorSet)) as *VkWriteDescriptorSet
+    w = (own.writes + index * sizeof(VkWriteDescriptorSet)) as *VkWriteDescriptorSet
     memset(w as ptr, 0, sizeof(VkWriteDescriptorSet) as long)
     w.sType = vk.STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
     w.dstSet = set
@@ -1580,13 +1781,13 @@ image_write(index: int, set: @keep ptr, binding: int, view: @keep ptr, sampler: 
     w.pImageInfo = info as ptr
 }
 
-matches(c: int, texture: int, normal_handle: int, bank_handle: int, mask_handle: int,
+fn matches(own: *Desk, c: int, texture: int, normal_handle: int, bank_handle: int, mask_handle: int,
         emissive_handle: int, surface_handle: int, layers_handle: int) -> bool {
-    cells = FRAMES * g_set_room
-    return (g_set_texture as int[])[0..cells][c] == texture && (g_set_normal as int[])[0..cells][c] == normal_handle &&
-           (g_set_bank as int[])[0..cells][c] == bank_handle && (g_set_mask as int[])[0..cells][c] == mask_handle &&
-           (g_set_emissive as int[])[0..cells][c] == emissive_handle && (g_set_surface as int[])[0..cells][c] == surface_handle &&
-           (g_set_layer_maps as int[])[0..cells][c] == layers_handle
+    cells = FRAMES * own.set_room
+    return (own.set_texture as int[])[0..cells][c] == texture && (own.set_normal as int[])[0..cells][c] == normal_handle &&
+           (own.set_bank as int[])[0..cells][c] == bank_handle && (own.set_mask as int[])[0..cells][c] == mask_handle &&
+           (own.set_emissive as int[])[0..cells][c] == emissive_handle && (own.set_surface as int[])[0..cells][c] == surface_handle &&
+           (own.set_layer_maps as int[])[0..cells][c] == layers_handle
 }
 
 // The frame slot's draw set binding `texture` at 1, `normal` at 3, `bank`
@@ -1597,10 +1798,11 @@ matches(c: int, texture: int, normal_handle: int, bank_handle: int, mask_handle:
 set_for(frame: int, texture: int, normal: int, bank: int, default_texture: int, depth_view: @keep ptr,
         depth_sampler: @keep ptr, mask: int, emissive: int, surface: int, layer_maps: int,
         default_array: int) -> ptr {
+    own = desk()
     // All nine writes must remain valid until the driver takes them.
     // Check before accessing the ring or allocating a descriptor (#1852).
-    writes = g_writes
-    if writes == null || g_infos == null || g_draw_buffers == null { return null }
+    writes = own.writes
+    if writes == null || own.infos == null || own.draw_buffers == null { return null }
     normal_handle = normal
     if !vktexture.valid(normal_handle) { normal_handle = default_texture }
     // Binding 9 is a model's damage mask (#544), or the default texture.
@@ -1624,55 +1826,55 @@ set_for(frame: int, texture: int, normal: int, bank: int, default_texture: int, 
     // Only sets naming the slot's ring now: one that names a ring the slot
     // outgrew this frame was bound by a draw already recorded, and is not
     // written again until the frame's fence has passed (ring_begin).
-    gen = (g_ring_gen as int[])[0..FRAMES][frame]
-    g_set_lookups = g_set_lookups + 1
+    gen = (own.ring_gen as int[])[0..FRAMES][frame]
+    own.set_lookups = own.set_lookups + 1
     reuse = 0 - 1
-    n = (g_set_count as int[])[0..FRAMES][frame]
-    sets = (g_sets as ptr[])[0..FRAMES * g_set_room]
-    gens = (g_set_gen as int[])[0..FRAMES * g_set_room]
-    textures = (g_set_texture as int[])[0..FRAMES * g_set_room]
+    n = (own.set_count as int[])[0..FRAMES][frame]
+    sets = (own.sets as ptr[])[0..FRAMES * own.set_room]
+    gens = (own.set_gen as int[])[0..FRAMES * own.set_room]
+    textures = (own.set_texture as int[])[0..FRAMES * own.set_room]
     hash = texture ^ (normal_handle * 31) ^ (bank_handle * 53) ^ (mask_handle * 79) ^
            (emissive_handle * 97) ^ (surface_handle * 113) ^ (layers_handle * 131)
     bucket = frame * SET_HINTS + (hash & (SET_HINTS - 1))
-    hints = (g_set_hints as int[])[0..FRAMES * SET_HINTS]
+    hints = (own.set_hints as int[])[0..FRAMES * SET_HINTS]
     hint = hints[bucket] - 1
     if hint >= 0 && hint < n {
-        c = cell_at(frame, hint)
-        g_set_probes = g_set_probes + 1
-        if gens[c] == gen && matches(c, texture, normal_handle, bank_handle, mask_handle,
+        c = cell_at(own, frame, hint)
+        own.set_probes = own.set_probes + 1
+        if gens[c] == gen && matches(own, c, texture, normal_handle, bank_handle, mask_handle,
                                      emissive_handle, surface_handle, layers_handle) {
             return sets[c]
         }
     }
     i = 0
     while i < n {
-        c = cell_at(frame, i)
+        c = cell_at(own, frame, i)
         if gens[c] == gen {
-            if matches(c, texture, normal_handle, bank_handle, mask_handle, emissive_handle, surface_handle, layers_handle) {
+            if matches(own, c, texture, normal_handle, bank_handle, mask_handle, emissive_handle, surface_handle, layers_handle) {
                 hints[bucket] = i + 1
-                g_set_probes = g_set_probes + i + 1
+                own.set_probes = own.set_probes + i + 1
                 return sets[c]
             }
             if textures[c] == SET_FREE && reuse < 0 { reuse = i }
         }
         i = i + 1
     }
-    g_set_probes = g_set_probes + n
+    own.set_probes = own.set_probes + n
     // More sets than the cache has cells: it grows (#725). At 256 a slot,
     // a set asked for past them was refused and its draw dropped.
-    if reuse < 0 && n >= g_set_room { grow_sets() }
+    if reuse < 0 && n >= own.set_room { grow_sets() }
     if !vktexture.valid(texture) { return null }
 
     set = null
     if reuse >= 0 {
-        set = (g_sets as ptr[])[0..FRAMES * g_set_room][cell_at(frame, reuse)]
+        set = (own.sets as ptr[])[0..FRAMES * own.set_room][cell_at(own, frame, reuse)]
     } else {
         set = allocate()
         if set == null { return null }
     }
-    g_set_writes = g_set_writes + 1
+    own.set_writes = own.set_writes + 1
 
-    buffer = g_draw_buffers as *VkDescriptorBufferInfo
+    buffer = own.draw_buffers as *VkDescriptorBufferInfo
     buffer.buffer = ring_buffer(frame)
     buffer.offset = 0
     buffer.range = vkscene.DRAW_SIZE
@@ -1698,7 +1900,7 @@ set_for(frame: int, texture: int, normal: int, bank: int, default_texture: int, 
     image_write(4, set, 9, vktexture.view(mask_handle), vktexture.sampler_of(mask_handle), read)
     // Binding 10, the skin rows: the same ring whole, where a skinned draw's
     // palettes follow its block (#855).
-    rows = (g_draw_buffers + sizeof(VkDescriptorBufferInfo)) as *VkDescriptorBufferInfo
+    rows = (own.draw_buffers + sizeof(VkDescriptorBufferInfo)) as *VkDescriptorBufferInfo
     rows.buffer = ring_buffer(frame)
     rows.offset = 0
     rows.range = vk.WHOLE_SIZE
@@ -1719,20 +1921,20 @@ set_for(frame: int, texture: int, normal: int, bank: int, default_texture: int, 
     index = reuse
     if reuse < 0 {
         index = n
-        (g_set_count as int[])[0..FRAMES][frame] = n + 1
+        (own.set_count as int[])[0..FRAMES][frame] = n + 1
     }
     // grow_sets may have moved the cache since the scan's views were taken.
-    cells = FRAMES * g_set_room
-    c = cell_at(frame, index)
-    (g_sets as ptr[])[0..cells][c] = set
-    (g_set_texture as int[])[0..cells][c] = texture
-    (g_set_normal as int[])[0..cells][c] = normal_handle
-    (g_set_bank as int[])[0..cells][c] = bank_handle
-    (g_set_mask as int[])[0..cells][c] = mask_handle
-    (g_set_emissive as int[])[0..cells][c] = emissive_handle
-    (g_set_surface as int[])[0..cells][c] = surface_handle
-    (g_set_layer_maps as int[])[0..cells][c] = layers_handle
-    (g_set_gen as int[])[0..cells][c] = gen
+    cells = FRAMES * own.set_room
+    c = cell_at(own, frame, index)
+    (own.sets as ptr[])[0..cells][c] = set
+    (own.set_texture as int[])[0..cells][c] = texture
+    (own.set_normal as int[])[0..cells][c] = normal_handle
+    (own.set_bank as int[])[0..cells][c] = bank_handle
+    (own.set_mask as int[])[0..cells][c] = mask_handle
+    (own.set_emissive as int[])[0..cells][c] = emissive_handle
+    (own.set_surface as int[])[0..cells][c] = surface_handle
+    (own.set_layer_maps as int[])[0..cells][c] = layers_handle
+    (own.set_gen as int[])[0..cells][c] = gen
     hints[bucket] = index + 1
     return set
 }
@@ -1786,6 +1988,7 @@ set_probes(irradiance: @keep ptr, distance: @keep ptr, sampler: @keep ptr, state
 }
 
 write_probes(set: @keep ptr, default_texture: int) {
+    own = desk()
     general = vk.IMAGE_LAYOUT_GENERAL
     if g_probe_irradiance != null {
         image_write(0, set, 6, g_probe_irradiance, g_probe_sampler, general)
@@ -1802,7 +2005,7 @@ write_probes(set: @keep ptr, default_texture: int) {
         state.buffer = g_probe_state
         state.range = g_probe_state_bytes
     }
-    w = (g_writes + 2 * sizeof(VkWriteDescriptorSet)) as *VkWriteDescriptorSet
+    w = (own.writes + 2 * sizeof(VkWriteDescriptorSet)) as *VkWriteDescriptorSet
     memset(w as ptr, 0, sizeof(VkWriteDescriptorSet) as long)
     w.sType = vk.STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET
     w.dstSet = set
@@ -1810,7 +2013,7 @@ write_probes(set: @keep ptr, default_texture: int) {
     w.descriptorCount = 1
     w.descriptorType = vk.DESCRIPTOR_TYPE_STORAGE_BUFFER
     w.pBufferInfo = state as ptr
-    vk.vkUpdateDescriptorSets(vkhost.device(), 3, g_writes, 0, null)
+    vk.vkUpdateDescriptorSets(vkhost.device(), 3, own.writes, 0, null)
     free(state as ptr)
 }
 
