@@ -3752,6 +3752,15 @@ the scene DSL writes `emissive(r, g, b, strength)` and `emissive_map(path)`.
 - a half-white map glows only on its white half;
 - OpenGL and Vulkan agree to 1 of 255.
 
+### A glTF's pictures scaled, turned and moved (#2159)
+
+`gltf.load` takes `KHR_texture_transform` into the mesh's UVs, so bark that
+asks for a tenth of its picture shows a tenth of it, at no cost when drawn and
+at every level of detail. So does a material laid by the file's second UV set.
+All of a material's pictures are drawn by one set: where a file lays them apart,
+its colour's is taken and `gltf.warning` names the material. It names every
+extension the file uses that the loader does not read, too.
+
 ### A surface's roughness, metallic and occlusion maps (#1113, Vulkan)
 
 Wet mud beside dry grass, polished metal beside its rust: one material whose
