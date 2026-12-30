@@ -385,6 +385,15 @@ validation_targets() {
     done
 }
 
+# A throwaway: memory and the lanes, one Linux leg.
+case "$(uname -s) $TIER:$SHARD" in
+    Linux*" suites:0/6") ;;
+    *) echo "nothing to do on this runner"; exit 0 ;;
+esac
+suite_sources() { for t in test_device_memory test_passes_apart test_written_mesh; do echo "tests/$t.ae"; done; }
+validation_targets() { echo test_device_memory; echo test_passes_apart; }
+benchmark_sources() { :; }
+
 if [ "${1:-}" = --list-validation ]; then
     if in_tier suites; then validation_targets "$(suite_sources)"; fi
     exit 0
@@ -1397,6 +1406,21 @@ fi
 
 fi
 
+step "what the suites said"
+./build/test_device_memory
+step "the new check against the code before"
+V=src/ae3d/vkhost/module.ae
+cp $V build/kept.txt
+sed -i '/^    vklanes\.lock()$/d; /^    vklanes\.unlock()$/d' $V
+if cmp -s $V build/kept.txt; then fail "old_list (nothing changed)"
+elif ! ./build.sh tests/test_device_memory.ae old_list >build/old_list.log 2>&1; then fail "old_list (build)"; tail -n 20 build/old_list.log
+else
+    failed=0
+    for n in 1 2 3 4 5; do ./build/old_list >build/old_list.out 2>&1 || { failed=$((failed + 1)); grep -aE "FAIL|checks" build/old_list.out; tail -n 2 build/old_list.out; }; done
+    if [ $failed = 0 ]; then fail "old_list passed five times: its check proves nothing"; else pass "old_list fails $failed times of 5, as it has to"; fi
+fi
+cp build/kept.txt $V
+for n in 1 2 3 4 5 6 7 8 9 10; do ./build/test_device_memory >build/again.out 2>&1 || { fail "run $n of ten"; grep -aE "FAIL" build/again.out; }; done
 if in_tier suites; then
 step "Vulkan under the validation layer, synchronization included"
 . scripts/validation_layer.sh
@@ -1454,6 +1478,10 @@ done
 reporting=0
 
 fi
+
+printf 'ci: %d failure(s)\n' "$failures"
+[ "$failures" -eq 0 ]
+exit
 
 if in_tier suites && first_shard; then
 step "the probes' light over the ray suites"
