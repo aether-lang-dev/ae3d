@@ -3684,7 +3684,20 @@ and the sun, before what is seen of it. So a cloud has a bright side and a dark
 one, its near puffs stand in the shade of those before them, and the ground, the
 grass and whatever else is lit under it are in its shade. Light goes on through
 smoke mostly the way it came, so with the sun behind it a cloud glows at its thin
-edges; what is sent on again and again is taken as Wrenninge's octaves take it.
+edges.
+
+It sends on as much as it takes in (#2177): over all the ways a white puff can be
+looked at it is a quarter as bright as a wall that faces the light, by as much as it
+hides. Light sent on once is all there is in a haze. What is sent on again and again
+needs smoke all round the place, so it goes by how thick the bank is along the
+light, before the place and behind it, which the grids hold too: a bank of many thin
+puffs is as bright on its lit side as the thick thing it is, 0.4 of a wall's under a
+sun at 30 degrees. Lamps are sent on by the same rule through the puff's own ball
+alone, so a puff in a headlight's beam has a bright side and glows against the
+lamp; what other smoke stops of a lamp is in no grid. Flakes and drops, which keep
+their edges (`core.model_set_soft` below 0), are lit as before.
+`tests/test_smoke_energy.ae` adds it up and holds it to photons counted through
+banks 0.1 to 8 deep.
 
 What stands before a place is one read of a grid. Each frame the particles are
 shared out among three grids of 64 cells a side, one in another before the eye, of
@@ -3699,8 +3712,8 @@ It is there whenever there is such smoke and the key light is the sun, and costs
 nothing otherwise. `engine.set_smoke_light(e, false)`, or `AE3D_SMOKE_LIGHT=0`,
 turns it off. What it does not do: particles born and moved on the device
 (`gpu(true)`) are lit by it and are not in it; some 4,100 particles stand for
-all of them, the rest picked evenly; the water is not in its shade; lamps shine
-through smoke as before; and OpenGL lights smoke evenly.
+all of them, the rest picked evenly; the water is not in its shade; a lamp is not
+dimmed by the smoke before a puff; and OpenGL lights smoke evenly.
 
 ![A plume of smoke with the sun low on the right and with the sun behind it, lit evenly on the left and by what gets through it on the right](images/smoke-light.webp)
 
