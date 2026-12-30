@@ -3242,7 +3242,8 @@ sparks from above:
 
 ```aether
 core.model_set_sheltered(m, velocity, shutter)    // again whenever they change
-core.model_set_shelters(tree, core.SHELTERS_YES)  // this one keeps it off too
+core.model_set_shelters(awning, core.SHELTERS_YES)  // seen through, and keeps it off all the same
+core.set_crown_share(0.1)                         // a denser wood: a tenth falls through; 0.25 as it starts
 ```
 
 The scene is seen once along the way the things fall, from above, into a small
@@ -3293,9 +3294,29 @@ or by ray.
 |---|---|
 | Opaque or glass, one piece (a building, a car, the ground) | yes |
 | The same with no shadow (`model_set_casts_shadow`) | by the faces it turns to the sky, so a dome round the scene is no roof |
-| A tree or grass in the wind, a figure, a crowd, points | no; `SHELTERS_YES` for a tree or a figure |
-| Seen through (`BLEND_ALPHA`), water too | no; `SHELTERS_YES`, or the splashes are on its bed (#2011) |
+| Water (`core.DRAW_WATER`: `ae3d.water`, `ae3d.shallow`), seen through or not | yes, at its surface: a sea's with the waves of this frame, a shallow's as its heights were last sent |
+| A tree in the wind (`SWAY_TREE`) | all but a share of it, `core.set_crown_share` |
+| A figure with a skeleton | by a box about each joint, the 32 nearest the eye within 40 m |
+| Grass in the wind, a crowd (`gltf_crowd`, a pose bank), points | no |
+| Anything else seen through (`BLEND_ALPHA`) | no; `SHELTERS_YES` |
 | Anything a program says `SHELTERS_NO` of | no |
+
+**Under a tree** a share of the rain falls as if there were no crown and the rest
+is not there (#2011). Rutter's canopies let a tenth to four tenths of it through
+their gaps (Agricultural Meteorology 9, 1971); the setting is one number for every
+tree, a quarter. Which drops are through is drawn by lot, drop by drop, and holds
+all the way down, so no part of the crown has a hole in it and there is no
+pattern. A tile with a tree in it has a second beside it with the crowns, and a
+scene with none has none. What drips from the leaves later is not drawn.
+
+**A figure** is as many boxes as it has joints with flesh on them
+(`ae3d.bodyboxes`), each at least a texel wide, so a head and shoulders are in the
+map at any size of it. They are drawn over what stands still in every frame, one
+instanced draw a tile, and nothing is skinned for them. `SHELTERS_YES` has the
+mesh itself instead, as it is posed.
+
+**A sea** is drawn into the map by its own vertex shader, so a drop ends on the
+wave that is there: a draw and a copy of the tile in every frame it is over.
 
 A texel is the edge's error: under the weather's rain, 150 m across, 0.3 m at
 512. Snow in a wind is asked for along 45 degrees at the flattest, as it is
