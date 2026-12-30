@@ -1,0 +1,307 @@
+// ae3d.shaders.television: the frame as a television signal carried it,
+// written with `quote` (#2103). What each number is comes from
+// ae3d.television, which works them out; ae3d.vkframe draws the passes, in
+// this order, for each field that is due:
+//
+//   smear    what is far over white in each column of the frame, one row
+//   camera   the frame's picture read into one field's lines: two rows of
+//            the raster a line, the camera's knee and its white, out as the
+//            brightness and the two colour signals
+//   coded    those as the signal carried them: each held to its bandwidth
+//            along the line, the edges sharpened, and for a composite signal
+//            all three in one number, the colour on its carrier
+//   decoded  what a set makes of it: the colour taken off the carrier, a
+//            notch where it was, back to red, green and blue
+//
+// and then once a frame
+//
+//   shown    both fields' lines on the tube, the older one's fading
+//
+// A line has a sample every quarter of a cycle of the colour carrier, so the
+// carrier's sine and cosine a sample on are plus or minus each other's, and
+// a filter can take the colour off it with no sine of its own.
+
+import std.quote
+import ae3d.gpu
+import ae3d.gpu (GpuShader, fragment)
+import ae3d.shaders.composite (haze_hash)
+import ae3d.shaderlib (vec2, vec3, vec4, Texture, texture, rgb, xyz, dot, max, min, clamp, floor, fract, sqrt, sin, cos, exp, pow, abs,
+                       max_v3, min_v3, splat2, splat3, mix, step, float_of)
+
+exports (smear, camera, coded, decoded, shown, Taps, taps_of, TAPS, SMEAR_ROWS)
+
+// A filter's weights: the middle one and those to one side, the other side's
+// the same. In x the brightness's, in y and z the two colour signals'.
+const TAPS = 12
+struct Taps {
+    w: vec4[12]
+}
+
+const SMEAR_ROWS = 270
+
+// An output line's row in the texture above it is `across` rows of it apart;
+// where a sample lies.
+@quotable
+tv_at(x: float, line: float, size: vec4) -> vec2 {
+    return vec2((x + 0.5) * size.z, (line + 0.5) * size.w)
+}
+
+// Noise of no bias and a spread of one (the sum of two even draws).
+@quotable
+tv_noise(p: vec2) -> float {
+    return (haze_hash(p) + haze_hash(p + vec2(71.7, 13.1)) - 1.0) * 2.449
+}
+
+// How much light over white each column of the picture holds: the mean over
+// its rows of what is past the white the camera clips at.
+//
+//   light   the scene's light
+//   rect    the picture's part of the frame, in uv: its corner and its size
+//   white   what makes white of the light
+smear(light: Texture, rect: vec4, white: float) -> *GpuShader {
+    return fragment("tv_smear") quote | uv: vec2 | {
+        sum = vec3(0.0, 0.0, 0.0)
+        k = 0
+        while k < 270 {
+            v = (float_of(k) + 0.5) / 270.0
+            c = rgb(texture(light, vec2(rect.x + rect.z * uv.x, rect.y + rect.w * v)))
+            sum = sum + max_v3(c * white - splat3(1.0), splat3(0.0))
+            k = k + 1
+        }
+        return vec4(min_v3(sum / 270.0, splat3(1000.0)), 1.0)
+    }
+}
+
+// One field's lines of the picture, brightness and colour signals.
+//
+//   frame     the frame, as it is shown
+//   columns   smear's row
+//   rect      as smear's
+//   size      the field: samples a line, lines, and one over each
+//   field     x which of the raster's two sets of rows it is (0, 1), y the
+//             rows of both
+//   curve     x the gain, y where the knee begins, z how much of the light
+//             past it is kept, w how much of a column's light it smears
+//   colour    the colour signals from blue less brightness (x, z) and red
+//             less brightness (y, w)
+camera(frame: Texture, columns: Texture, rect: vec4, size: vec4, field: vec2, curve: vec4, colour: vec4) -> *GpuShader {
+    return fragment("tv_camera") quote | uv: vec2 | {
+        line = floor(uv.y * size.y)
+        // A field reads the raster's rows in pairs, one pair a line, so what
+        // is one row high is in both fields and does not blink.
+        row = line * 2.0 + field.x + 0.5
+        sum = vec3(0.0, 0.0, 0.0)
+        k = 0
+        while k < 4 {
+            v = (row + (float_of(k) - 1.5) * 0.5) / field.y
+            y = rect.y + rect.w * v
+            sum = sum + rgb(texture(frame, vec2(rect.x + rect.z * (uv.x - 0.25 * size.z), y))) +
+                  rgb(texture(frame, vec2(rect.x + rect.z * (uv.x + 0.25 * size.z), y)))
+            k = k + 1
+        }
+        c = sum * (0.125 * curve.x)
+        if curve.w > 0.0 {
+            // Light adds as light, not as the signal does.
+            s = rgb(texture(columns, vec2(uv.x, 0.5))) * curve.w
+            c = vec3(sqrt(c.x * c.x + s.x), sqrt(c.y * c.y + s.y), sqrt(c.z * c.z + s.z))
+        }
+        over = max_v3(c - splat3(curve.y), splat3(0.0))
+        c = min_v3(c - over * (1.0 - curve.z), splat3(1.0))
+        y = dot(c, vec3(0.299, 0.587, 0.114))
+        blue = c.z - y
+        red = c.x - y
+        return vec4(vec3(y, colour.x * blue + colour.y * red, colour.z * blue + colour.w * red), 1.0)
+    }
+}
+
+// What the signal carries of a field.
+//
+//   field_in  camera's
+//   size      as camera's
+//   taps      the filter along the line
+//   carrier   x the carrier's cycles at the first sample, y its cycles from
+//             a line to the next, z the sign of the second colour signal on
+//             the first line, w 1 where it turns over from line to line
+//   signal    x 1 for a composite signal, y how much the lines above and
+//             below sharpen a line, z the level it is clipped at, w the
+//             number the noise of this field is drawn from
+//   noise     x the camera's in the dark, y the link's, z the share of the
+//             line that is torn by sparks, w 1 where there is no signal
+coded(field_in: Texture, size: vec4, taps: Taps, carrier: vec4, signal: vec4, noise: vec4) -> *GpuShader {
+    s = fragment("tv_coded") quote | uv: vec2 | {
+        x = floor(uv.x * size.x)
+        line = floor(uv.y * size.y)
+        middle = xyz(texture(field_in, tv_at(x, line, size)))
+        near = (texture(field_in, tv_at(x, line - 1.0, size)).x + texture(field_in, tv_at(x, line + 1.0, size)).x) * 0.5
+        lift = (middle.x - near) * signal.y
+        sum = middle * xyz(taps.w[0])
+        k = 1
+        while k < 12 {
+            f = float_of(k)
+            both = xyz(texture(field_in, tv_at(x + f, line, size))) + xyz(texture(field_in, tv_at(x - f, line, size)))
+            sum = sum + both * xyz(taps.w[k])
+            k = k + 1
+        }
+        y = clamp(sum.x + lift, 0.0, signal.z)
+        at = vec2(x + signal.w * 17.0, line + signal.w * 31.0)
+        // The camera's own noise is even in light, and its curve (1.099 the
+        // light to the 0.45, less 0.099) lifts the dark: the curve's slope
+        // at this level against its slope at black.
+        slope = 0.11 * pow((clamp(y, 0.081, 1.0) + 0.099) / 1.099, 0.0 - 1.2222)
+        grain = tv_noise(at) * (noise.x * slope + noise.y)
+        // Sparks: a link near its end drops out for a third of a
+        // microsecond at a time, to black or to white.
+        cell = floor(x / 6.0)
+        spark = haze_hash(vec2(cell + signal.w * 7.0, line + signal.w * 3.0))
+        hit = step(spark, noise.z)
+        way = step(0.5, haze_hash(vec2(cell + 91.0, line + signal.w * 5.0)))
+        out = vec3(y + grain, sum.y, sum.z)
+        if signal.x > 0.5 {
+            turns = fract(carrier.x + line * carrier.y + x * 0.25) * 6.283185307
+            odd = line - 2.0 * floor(line * 0.5)
+            sign_b = carrier.z * (1.0 - 2.0 * odd * carrier.w)
+            out = vec3(out.x + sum.y * sin(turns) + sum.z * sign_b * cos(turns), 0.0, 0.0)
+        } else {
+            out = vec3(out.x, out.y + tv_noise(at + vec2(311.0, 7.0)) * noise.y, out.z + tv_noise(at + vec2(7.0, 511.0)) * noise.y)
+        }
+        out = vec3(mix(out.x, way * 1.1 - 0.05, hit), out.y * (1.0 - hit), out.z * (1.0 - hit))
+        if noise.w > 0.5 {
+            out = vec3(0.4 + 0.3 * tv_noise(at), 0.0, 0.0)
+        }
+        return vec4(out, 1.0)
+    }
+    _w = gpu.capture_field(s, "taps", "w", offsetof(Taps, w))
+    return s
+}
+
+// A set's picture of the signal.
+//
+//   signal_in  coded's
+//   size, taps, carrier   as coded's, the filter the set's
+//   set        x 1 for a composite signal, y 1 where the colour of a line is
+//              the mean of it and the line before, z how much colour it
+//              shows, w the number this field's tears are drawn from
+//   tear       x the share of the bands of lines that are torn, y how far,
+//              in samples, z how many lines it takes to come back
+//   back       blue less brightness from the colour signals (x, y) and red
+//              less brightness (z, w)
+decoded(signal_in: Texture, size: vec4, taps: Taps, carrier: vec4, set: vec4, tear: vec4, back: vec4) -> *GpuShader {
+    s = fragment("tv_decoded") quote | uv: vec2 | {
+        x = floor(uv.x * size.x)
+        line = floor(uv.y * size.y)
+        // A torn line begins late or early, and the set's own oscillator
+        // brings those under it back. Whole samples: the burst that gives
+        // the carrier's phase moved with the line.
+        if tear.x > 0.0 {
+            shift = 0.0
+            b = 0
+            while b < 2 {
+                band = floor(line / 24.0) - float_of(b)
+                torn = step(haze_hash(vec2(band + 5.0, set.w * 3.0 + 1.0)), tear.x)
+                far = haze_hash(vec2(band + 47.0, set.w * 7.0 + 2.0)) * 2.0 - 1.0
+                shift = shift + torn * far * tear.y * exp(0.0 - (line - band * 24.0) / tear.z)
+                b = b + 1
+            }
+            x = x + floor(shift + 0.5)
+        }
+        if x < 0.0 || x >= size.x {
+            return vec4(vec3(0.0, 0.0, 0.0), 1.0)
+        }
+        y = 0.0
+        a = 0.0
+        b2 = 0.0
+        if set.x > 0.5 {
+            r = 0
+            while r < 2 {
+                here = max(line - float_of(r), 0.0)
+                turns = fract(carrier.x + here * carrier.y + x * 0.25) * 6.283185307
+                odd = here - 2.0 * floor(here * 0.5)
+                sign_b = carrier.z * (1.0 - 2.0 * odd * carrier.w)
+                mid = texture(signal_in, tv_at(x, here, size)).x
+                bright = mid * taps.w[0].x
+                p = mid * taps.w[0].y
+                q = 0.0
+                // The carrier k quarters on: its cosine and sine.
+                ck = 0.0
+                sk = 1.0
+                k = 1
+                while k < 12 {
+                    f = float_of(k)
+                    after = texture(signal_in, tv_at(x + f, here, size)).x
+                    before = texture(signal_in, tv_at(x - f, here, size)).x
+                    bright = bright + (after + before) * taps.w[k].x
+                    p = p + (after + before) * ck * taps.w[k].y
+                    q = q + (after - before) * sk * taps.w[k].y
+                    turned = 0.0 - sk
+                    sk = ck
+                    ck = turned
+                    k = k + 1
+                }
+                part = if (set.y > 0.5) { 0.5 } else { 1.0 }
+                a = a + (sin(turns) * p + cos(turns) * q) * 2.0 * part
+                b2 = b2 + (cos(turns) * p - sin(turns) * q) * 2.0 * sign_b * part
+                if r == 0 { y = bright }
+                r = r + 1
+                if set.y < 0.5 { break }
+            }
+        } else {
+            c = xyz(texture(signal_in, tv_at(x, line, size)))
+            y = c.x
+            a = c.y
+            b2 = c.z
+        }
+        a = a * set.z
+        b2 = b2 * set.z
+        blue = back.x * a + back.y * b2
+        red = back.z * a + back.w * b2
+        green = 0.0 - (0.299 * red + 0.114 * blue) / 0.587
+        c = vec3(clamp(y + red, 0.0, 1.0), clamp(y + green, 0.0, 1.0), clamp(y + blue, 0.0, 1.0))
+        return vec4(c, 1.0)
+    }
+    _w = gpu.capture_field(s, "taps", "w", offsetof(Taps, w))
+    return s
+}
+
+// Both fields on the tube.
+//
+//   even, odd   the fields of the raster's first set of rows and its second
+//   frame       the frame, for the sides
+//   rect        as smear's
+//   size        as camera's
+//   tube        x the raster's rows, y how wide a line's spot is, in rows,
+//               z how bright the even field's lines are, w the odd's
+//   sides       1 to leave the frame beside the picture, 0 for black
+shown(even: Texture, odd: Texture, frame: Texture, rect: vec4, size: vec4, tube: vec4, sides: float) -> *GpuShader {
+    return fragment("tv_shown") quote | uv: vec2 | {
+        at = vec2((uv.x - rect.x) / rect.z, (uv.y - rect.y) / rect.w)
+        if at.x < 0.0 || at.x > 1.0 || at.y < 0.0 || at.y > 1.0 {
+            return vec4(rgb(texture(frame, uv)) * sides, 1.0)
+        }
+        row = at.y * tube.x - 0.5
+        first = floor(row) - 1.0
+        sum = vec3(0.0, 0.0, 0.0)
+        k = 0
+        while k < 4 {
+            r = first + float_of(k)
+            k = k + 1
+            if r < 0.0 || r >= tube.x { continue }
+            line = floor(r * 0.5)
+            p = vec2(at.x, (line + 0.5) * size.w)
+            off = (r - row) / tube.y
+            // A spot's light over a line's pitch adds to one.
+            w = exp(0.0 - 0.5 * off * off) * 0.39894228 / tube.y
+            if r - 2.0 * line < 0.5 {
+                c = rgb(texture(even, p))
+                sum = sum + c * c * (w * tube.z)
+            } else {
+                c = rgb(texture(odd, p))
+                sum = sum + c * c * (w * tube.w)
+            }
+        }
+        // Light again as the signal has it.
+        return vec4(vec3(sqrt(min(sum.x, 1.0)), sqrt(min(sum.y, 1.0)), sqrt(min(sum.z, 1.0))), 1.0)
+    }
+}
+
+// The weights of a pass's filter, its cell, for what fills them.
+taps_of(s: *GpuShader) -> *Taps { return gpu.capture_struct(s, "taps", "Taps") as *Taps }

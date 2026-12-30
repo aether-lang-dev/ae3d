@@ -38,6 +38,7 @@ exports (
 // This module's own hooks, by their C names, for their addresses.
 extern ae3d_vkoverlay_record(context: ptr)
 extern ae3d_vkoverlay_release(context: ptr)
+extern ae3d_vkoverlay_signal(context: ptr)
 extern calloc(count: int, size: int) -> ptr
 extern free(p: ptr)
 extern memcpy(dst: ptr, src: ptr, n: long) -> ptr
@@ -69,6 +70,10 @@ struct Painter {
     framebuffers: ptr                // ptr[view_room]
     buffers: ptr                     // *HostBuffer[MAX_FRAMES], the vertices
     drawn: int                       // the vertices of this frame's overlay
+    through: int                     // the first of them, which went through a television signal this frame
+    signal_pass: ptr                 // that part's pass, and its framebuffer over the picture the signal is made of
+    signal_framebuffer: ptr
+    signal_serial: int               // which picture that is
     cover_pass: ptr                  // cover's pass, and its framebuffer over the last image it was given
     cover_view: ptr
     cover_framebuffer: ptr
@@ -124,6 +129,7 @@ set_overlay(o: @keep ptr) {
         p.hooked = true
         vkframe.add_hooks(vkframe.STAGE_DRAW, (&ae3d_vkoverlay_record) as ptr, null,
                           (&ae3d_vkoverlay_release) as ptr, null)
+        vkframe.set_signal_hook((&ae3d_vkoverlay_signal) as ptr)
     }
 }
 
@@ -473,7 +479,12 @@ release(p: *Painter) {
     p.cover_framebuffer = null
     p.cover_view = null
     p.cover_pass = null
+    if p.signal_framebuffer != null { vk.vkDestroyFramebuffer(d, p.signal_framebuffer, null) }
+    if p.signal_pass != null { vk.vkDestroyRenderPass(d, p.signal_pass, null) }
+    p.signal_framebuffer = null
+    p.signal_pass = null
     p.drawn = 0
+    p.through = 0
     p.pipeline = null
     p.pipeline_layout = null
     p.pool = null
@@ -750,21 +761,10 @@ atlas_view() -> ptr {
 
 atlas_sampler() -> ptr { return painter().sampler }
 
-// Recorded after the frame's last pass and the meter, before the readback:
-// the overlay's vertices over the frame's image, in one draw.
-@c_callback("ae3d_vkoverlay_record")
-record_hook(context: ptr) {
-    p = painter()
-    p.drawn = 0
-    o = p.overlay as *Hud
-    count = hud.vertex_count(o)
-    if count == 0 { return }
-    slot = vkframe.frame_slot()
-    view = vkframe.frame_view()
-    w = vkframe.frame_width()
-    h = vkframe.frame_height()
-    if slot < 0 || slot >= MAX_FRAMES || view == null || w <= 0 || h <= 0 { return }
-    if !prepare_atlas() { return }
+// The overlay's textures and its `count` vertices where this frame's draws
+// read them. False where they could not be.
+fn staged(p: *Painter, o: *Hud, count: int, slot: int) -> bool {
+    if slot < 0 || slot >= MAX_FRAMES || !prepare_atlas() { return false }
     commands = vkframe.frame_commands()
     page = p.images as *OverlayTexture
     page_serial = hud.image_serial(o)
@@ -772,18 +772,71 @@ record_hook(context: ptr) {
         if !upload_texture(p, page, commands, hud.image_page(o), hud.IMAGE_PAGE, hud.IMAGE_PAGE, 4,
                            vk.FORMAT_R8G8B8A8_UNORM, page_serial) {
             drop_texture(page)
-            return
+            return false
         }
     }
     name_texture(p, slot, 0, p.atlas as *OverlayTexture)
     name_texture(p, slot, 1, page)
-    fb = framebuffer_for(p, view, w, h)
     bytes = count * hud.VERTEX_BYTES
     vertices = vertices_for(p, slot, bytes)
-    if fb == null || vertices == null { return }
+    if vertices == null { return false }
     memcpy(vertices.mapped, hud.vertex_data(o), bytes as long)
-    draw_in(p, commands, p.pass, fb, slot, count, w, h)
+    return true
+}
+
+// Recorded after the frame's last pass and the meter, before the readback:
+// the overlay's vertices over the frame's image, in one draw, but for those
+// that went through a television signal and are in the picture already.
+@c_callback("ae3d_vkoverlay_record")
+record_hook(context: ptr) {
+    p = painter()
+    p.drawn = 0
+    through = p.through
+    p.through = 0
+    o = p.overlay as *Hud
+    count = hud.vertex_count(o)
+    if count == 0 { return }
+    slot = vkframe.frame_slot()
+    view = vkframe.frame_view()
+    w = vkframe.frame_width()
+    h = vkframe.frame_height()
+    if view == null || w <= 0 || h <= 0 { return }
+    // The signal's hook staged them all.
+    if through == 0 && !staged(p, o, count, slot) { return }
+    fb = framebuffer_for(p, view, w, h)
+    if fb == null { return }
+    draw_in(p, vkframe.frame_commands(), p.pass, fb, slot, through, count - through, w, h)
     p.drawn = count
+    p.through = through
+}
+
+// Recorded over the picture a television signal is about to be made of
+// (vkframe.signal_view): the overlay up to hud.through_signal.
+@c_callback("ae3d_vkoverlay_signal")
+signal_hook(context: ptr) {
+    p = painter()
+    p.through = 0
+    o = p.overlay as *Hud
+    through = hud.signal_vertices(o)
+    view = vkframe.signal_view()
+    slot = vkframe.frame_slot()
+    w = vkframe.frame_width()
+    h = vkframe.frame_height()
+    if through == 0 || view == null || w <= 0 || h <= 0 { return }
+    if !staged(p, o, hud.vertex_count(o), slot) { return }
+    if p.signal_pass == null {
+        read = vk.IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+        p.signal_pass = pass_of(p, p.device, vk.ATTACHMENT_LOAD_OP_LOAD, read, read)
+        if p.signal_pass == null { return }
+    }
+    if p.signal_serial != vkframe.signal_serial() || p.signal_framebuffer == null {
+        if p.signal_framebuffer != null { vk.vkDestroyFramebuffer(p.device, p.signal_framebuffer, null) }
+        p.signal_framebuffer = framebuffer_of(p, view, w, h)
+        p.signal_serial = vkframe.signal_serial()
+        if p.signal_framebuffer == null { return }
+    }
+    draw_in(p, vkframe.frame_commands(), p.signal_pass, p.signal_framebuffer, slot, 0, through, w, h)
+    p.through = through
 }
 
 // This frame's overlay again, and alone, into `view` -- a w by h image of the
@@ -805,14 +858,15 @@ cover(view: @keep ptr, w: int, h: int) -> bool {
         p.cover_view = view
         if p.cover_framebuffer == null { return false }
     }
-    draw_in(p, vkframe.frame_commands(), p.cover_pass, p.cover_framebuffer, vkframe.frame_slot(), p.drawn, w, h)
+    draw_in(p, vkframe.frame_commands(), p.cover_pass, p.cover_framebuffer, vkframe.frame_slot(), p.through, p.drawn - p.through, w, h)
     p.drawn = 0
+    p.through = 0
     return true
 }
 
-// The slot's `count` vertices in `pass`, over what `fb` holds or, where the
+// The slot's `count` vertices from `first` on in `pass`, over what `fb` holds or, where the
 // pass clears it, over nothing.
-fn draw_in(p: *Painter, commands: ptr, pass: ptr, fb: ptr, slot: int, count: int, w: int, h: int) {
+fn draw_in(p: *Painter, commands: ptr, pass: ptr, fb: ptr, slot: int, first: int, count: int, w: int, h: int) {
     clear = calloc(1, 16)
     begin = calloc(1, sizeof(VkRenderPassBeginInfo)) as *VkRenderPassBeginInfo
     begin.sType = vk.STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO
@@ -864,7 +918,7 @@ fn draw_in(p: *Painter, commands: ptr, pass: ptr, fb: ptr, slot: int, count: int
     vk.vkCmdBindVertexBuffers(commands, 0, 1, buffers, offsets)
     free(buffers)
     free(offsets)
-    vk.vkCmdDraw(commands, count, 1, 0, 0)
+    vk.vkCmdDraw(commands, count, 1, first, 0)
     vk.vkCmdEndRenderPass(commands)
 }
 
