@@ -845,6 +845,15 @@ float ae3d_shaders_lit_cloud_shadow(vec3 world_pos, vec2 drift) {
     return 1.0 - 0.65 * ae3d_shaders_lit_cloud_coverage(at, world.cloud_cover, drift);
 }
 
+float ae3d_shaders_lit_smoke_rise(vec4 ball, float cover) {
+    if (ball.w <= 0.0) {
+        return 0.0;
+    }
+    vec3 beside = (FragPos - ball.xyz) / ball.w;
+    vec3 out_ = beside - normalize(FragPos - eye.position) * sqrt(max(1.0 - dot(beside, beside), 0.0));
+    return 0.5 * clamp(cover, 0.0, 1.0) * clamp(out_.y, -1.0, 1.0);
+}
+
 float ae3d_shaders_lit_smoke_cell(int level, vec3 cell) {
     vec3 kept = clamp(cell, vec3(0.0), vec3(62.999));
     vec3 low = floor(kept);
@@ -888,10 +897,9 @@ float ae3d_shaders_lit_smoke_sent(float depth, float along) {
     return (once * exp(-depth) + again * 0.5 * exp(-0.5 * depth) + often * 0.25 * exp(-0.25 * depth)) / 1.75;
 }
 
-vec2 ae3d_shaders_lit_smoke_lit(vec4 ball, vec3 sun, float cover) {
+float ae3d_shaders_lit_smoke_lit(vec4 ball, vec3 sun, float cover) {
     if (ball.w <= 0.0) {
-        float before = ae3d_shaders_lit_smoke_over(FragPos, 0.0);
-        return vec2(exp(-before), 0.4 + 0.6 * exp(-0.5 * before));
+        return exp(-ae3d_shaders_lit_smoke_over(FragPos, 0.0));
     }
     vec3 view = normalize(FragPos - eye.position);
     vec3 beside = FragPos - ball.xyz;
@@ -902,8 +910,8 @@ vec2 ae3d_shaders_lit_smoke_lit(vec4 ball, vec3 sun, float cover) {
     float ahead = dot(seen, sun);
     float leaving = sqrt(max(ahead * ahead - dot(seen, seen) + square, 0.0)) - ahead;
     float own = thick * leaving / max(2.0 * chord, 0.6 * ball.w);
-    float depth = own + ae3d_shaders_lit_smoke_over(ball.xyz + seen + sun * leaving, ball.w);
-    return vec2(ae3d_shaders_lit_smoke_sent(depth, dot(view, sun)), 0.4 + 0.6 * exp(-0.5 * depth));
+    float others = ae3d_shaders_lit_smoke_over(ball.xyz + seen + sun * leaving, ball.w);
+    return ae3d_shaders_lit_smoke_sent(own + others, dot(view, sun));
 }
 
 vec3 ae3d_shaders_lit_kelvin_to_rgb(float kelvin_in) {
@@ -968,6 +976,19 @@ vec2 ae3d_shaders_lit_oct_encode(vec3 d_in) {
 
 vec2 ae3d_shaders_lit_oct_uv(vec3 d, float size) {
     return ((ae3d_shaders_lit_oct_encode(d) * 0.5 + vec2(0.5)) * (size - 2.0) + vec2(1.0)) / size;
+}
+
+vec3 ae3d_shaders_lit_sky_all_round() {
+    return (textureLod(sky_irradiance, ae3d_shaders_lit_oct_uv(vec3(0.57735027, 0.57735027, 0.57735027), 16.0), 0.0).rgb + textureLod(sky_irradiance, ae3d_shaders_lit_oct_uv(vec3(0.57735027, -0.57735027, -0.57735027), 16.0), 0.0).rgb + textureLod(sky_irradiance, ae3d_shaders_lit_oct_uv(vec3(-0.57735027, 0.57735027, -0.57735027), 16.0), 0.0).rgb + textureLod(sky_irradiance, ae3d_shaders_lit_oct_uv(vec3(-0.57735027, -0.57735027, 0.57735027), 16.0), 0.0).rgb) * 0.25;
+}
+
+vec3 ae3d_shaders_lit_smoke_sky(vec3 all_round, float rise) {
+    if (rise == 0.0) {
+        return all_round;
+    }
+    float way = rise > 0.0 ? 1.0 : -1.0;
+    vec3 there = textureLod(sky_irradiance, ae3d_shaders_lit_oct_uv(vec3(0.0, way, 0.0), 16.0), 0.0).rgb;
+    return all_round * mix(vec3(1.0), there / max(ae3d_shaders_lit_sky_all_round(), vec3(0.00001)), abs(rise));
 }
 
 float ae3d_shaders_lit_fog_height_share() {
@@ -2209,9 +2230,11 @@ void main() {
             mist_open = ae3d_shaders_lit_lamp_shadow(grid.key_lamp, mist_up, FragPos);
         }
         float mist_sunlit = world.cloud_shadow.x > 0.0 ? ae3d_shaders_lit_ground_cloud_shadow(FragPos, vec2(world.cloud_drift.x, world.cloud_drift.y)) : ae3d_shaders_lit_cloud_shadow(FragPos, vec2(world.cloud_drift.z, world.cloud_drift.w));
-        vec2 mist_lit = vec2(1.0, 1.0);
+        float mist_lit = 1.0;
+        float mist_rise = 0.0;
         if (smoke.across.w > 0.5 && world.light_count > 0 && world.lights[0].kind == 1) {
             vec4 mist_ball = draw.points != 0 && (draw.billboard == 1 || draw.billboard == 2) ? Splat : vec4(0.0);
+            mist_rise = ae3d_shaders_lit_smoke_rise(mist_ball, mist_dense);
             mist_lit = ae3d_shaders_lit_smoke_lit(mist_ball, normalize(world.lights[0].direction), mist_dense);
         }
         vec3 mist_lo = vec3(0.0);
@@ -2220,7 +2243,7 @@ void main() {
                 break;
             }
             vec3 mist_one = ae3d_shaders_lit_scattered_light(world.lights[mist_gi]);
-            mist_lo = mist_lo + (mist_gi == 0 ? mist_one * (mist_open * mist_sunlit * mist_lit.x) : mist_one);
+            mist_lo = mist_lo + (mist_gi == 0 ? mist_one * (mist_open * mist_sunlit * mist_lit) : mist_one);
         }
         if (grid.dims.w > 0.5) {
             int mist_cell = ae3d_shaders_lit_cluster_of(FragPos);
@@ -2239,7 +2262,13 @@ void main() {
                 mist_lo = mist_lo + mist_lamp;
             }
         }
-        vec3 mist_sky = world.gi_off != 0 ? vec3(0.0) : texture(sky_irradiance, ae3d_shaders_lit_oct_uv(mist_up, 16.0)).rgb;
+        vec3 mist_sky = vec3(0.0);
+        if (world.gi_off == 0) {
+            mist_sky = material.soft < 0.0 ? textureLod(sky_irradiance, ae3d_shaders_lit_oct_uv(mist_up, 16.0), 0.0).rgb : ae3d_shaders_lit_sky_all_round();
+        }
+        if (world.gi_off == 0) {
+            mist_sky = ae3d_shaders_lit_smoke_sky(mist_sky, mist_rise);
+        }
         vec3 mist_glow = material.emissive;
         if (material.emissive_map > 1) {
             mist_glow = HookData.xyz;
@@ -2247,7 +2276,7 @@ void main() {
         if (material.emissive_map == 1 || material.emissive_map == 3) {
             mist_glow = mist_glow * texture(emissive_map, fragTexCoord).rgb;
         }
-        vec3 mist_colour = mist.albedo * (mist_lo + mist_sky * (mist.occlusion * mist_lit.y) / 3.14159265) * material.exposure + mist_glow + mist.emissive;
+        vec3 mist_colour = mist.albedo * (mist_lo + mist_sky * mist.occlusion / 3.14159265) * material.exposure + mist_glow + mist.emissive;
         if (weather.fog != 0) {
             float mist_reach = length(FragPos - eye.position);
             if (weather.fog_height.y > 0.0) {
