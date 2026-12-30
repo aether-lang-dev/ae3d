@@ -4,7 +4,7 @@
 #
 #   web/index.html        the front page. Its pictures are copies of the ones in
 #                         docs/images, taken by name from the page itself.
-#   web/aevg/index.html   2D pages in a 3D world. Its pictures are drawn now, by
+#   web/aevg/index.html   Vector art in a 3D world. Its pictures are drawn now, by
 #                         the examples it describes.
 #
 #   scripts/site.sh [directory]        default build/site
