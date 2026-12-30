@@ -466,10 +466,9 @@ the map's counted. A block with lit windows has it as fine as the others. A
 model that gives no light, and whose surfaces are 0.1 apart in roughness or in
 metallic or have a map of them, has it at half the texels each way, with the
 metallic in its red. Any other has none. What no atlas holds is one mean over
-the whole, by the area of each surface and through the maps of roughness and
-metallic: both of them where there is no third atlas, the metallic where there
-is light in it, and always the specular, the porosity and the light that comes
-through. `impostor.matter_size` is its texels a side, 0 for none.
+the whole, by the area of each surface and through its maps: the roughness and
+the metallic where there is no third atlas, the metallic where there is light
+in it, and always the specular, the porosity and the light that comes through. `impostor.matter_size` is its texels a side, 0 for none.
 
 **The budget.** A kind of model is 1536 by 1536 texels twice, 6.3 MB on the
 device in blocks with their mips (`impostor.bytes`); a wood of eight kinds is

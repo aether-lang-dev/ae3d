@@ -5,8 +5,8 @@
   Painted steel with bare edges far off was half metal all over. At 0.8 MB a
   kind, as for roughness. A model that glows keeps one metallic, the mean: its
   atlas holds the light there.
-- **The means count the maps** of roughness and metallic, and the size each
-  part is drawn at. A model with a map was drawn with its factors, a metal of 1
+- **The means count the maps** of roughness, metallic and specular, and the
+  size each part is drawn at. A model with a map was drawn with its factors, a metal of 1
   where the map said none.
 - **Bake again**, with `tools/bake_far`, every still model's files
   (`NAME_far.json` and its pictures) and every thing baked with `--from`
