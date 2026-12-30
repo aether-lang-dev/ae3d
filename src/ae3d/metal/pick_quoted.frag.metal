@@ -111,7 +111,7 @@ struct DrawMaterial {
     float rain;
     float reflection_limit;
     float grazing_loss;
-    float2 sheet;
+    char ae_pad3[8];
 };
 static_assert(sizeof(DrawMaterial) == 320, "DrawMaterial: std140");
 static_assert(__builtin_offsetof(DrawMaterial, diffuse) == 0, "DrawMaterial.diffuse: std140");
@@ -162,7 +162,6 @@ static_assert(__builtin_offsetof(DrawMaterial, glass_ior) == 296, "DrawMaterial.
 static_assert(__builtin_offsetof(DrawMaterial, rain) == 300, "DrawMaterial.rain: std140");
 static_assert(__builtin_offsetof(DrawMaterial, reflection_limit) == 304, "DrawMaterial.reflection_limit: std140");
 static_assert(__builtin_offsetof(DrawMaterial, grazing_loss) == 308, "DrawMaterial.grazing_loss: std140");
-static_assert(__builtin_offsetof(DrawMaterial, sheet) == 312, "DrawMaterial.sheet: std140");
 
 struct Eye {
     float4x4 view_projection;
@@ -224,8 +223,9 @@ struct Draw {
     int last_places;
     int shelter;
     float shelter_fall;
-    int apart;
-    char ae_pad0[8];
+    float point_pixel;
+    float lens_spread;
+    float lens_focus;
     float4 streak;
     float4 drift_low;
     float4 drift_size;
@@ -260,7 +260,9 @@ static_assert(__builtin_offsetof(Draw, streak_rest) == 260, "Draw.streak_rest: s
 static_assert(__builtin_offsetof(Draw, last_places) == 264, "Draw.last_places: std140");
 static_assert(__builtin_offsetof(Draw, shelter) == 268, "Draw.shelter: std140");
 static_assert(__builtin_offsetof(Draw, shelter_fall) == 272, "Draw.shelter_fall: std140");
-static_assert(__builtin_offsetof(Draw, apart) == 276, "Draw.apart: std140");
+static_assert(__builtin_offsetof(Draw, point_pixel) == 276, "Draw.point_pixel: std140");
+static_assert(__builtin_offsetof(Draw, lens_spread) == 280, "Draw.lens_spread: std140");
+static_assert(__builtin_offsetof(Draw, lens_focus) == 284, "Draw.lens_focus: std140");
 static_assert(__builtin_offsetof(Draw, streak) == 288, "Draw.streak: std140");
 static_assert(__builtin_offsetof(Draw, drift_low) == 304, "Draw.drift_low: std140");
 static_assert(__builtin_offsetof(Draw, drift_size) == 320, "Draw.drift_size: std140");

@@ -202,7 +202,7 @@ struct DrawMaterial {
     float rain;
     float reflection_limit;
     float grazing_loss;
-    float2 sheet;
+    char ae_pad3[8];
 };
 static_assert(sizeof(DrawMaterial) == 320, "DrawMaterial: std140");
 static_assert(__builtin_offsetof(DrawMaterial, diffuse) == 0, "DrawMaterial.diffuse: std140");
@@ -253,7 +253,6 @@ static_assert(__builtin_offsetof(DrawMaterial, glass_ior) == 296, "DrawMaterial.
 static_assert(__builtin_offsetof(DrawMaterial, rain) == 300, "DrawMaterial.rain: std140");
 static_assert(__builtin_offsetof(DrawMaterial, reflection_limit) == 304, "DrawMaterial.reflection_limit: std140");
 static_assert(__builtin_offsetof(DrawMaterial, grazing_loss) == 308, "DrawMaterial.grazing_loss: std140");
-static_assert(__builtin_offsetof(DrawMaterial, sheet) == 312, "DrawMaterial.sheet: std140");
 
 struct WorldState {
     WorldLight lights[16];
@@ -454,8 +453,9 @@ struct Draw {
     int last_places;
     int shelter;
     float shelter_fall;
-    int apart;
-    char ae_pad0[8];
+    float point_pixel;
+    float lens_spread;
+    float lens_focus;
     float4 streak;
     float4 drift_low;
     float4 drift_size;
@@ -490,7 +490,9 @@ static_assert(__builtin_offsetof(Draw, streak_rest) == 260, "Draw.streak_rest: s
 static_assert(__builtin_offsetof(Draw, last_places) == 264, "Draw.last_places: std140");
 static_assert(__builtin_offsetof(Draw, shelter) == 268, "Draw.shelter: std140");
 static_assert(__builtin_offsetof(Draw, shelter_fall) == 272, "Draw.shelter_fall: std140");
-static_assert(__builtin_offsetof(Draw, apart) == 276, "Draw.apart: std140");
+static_assert(__builtin_offsetof(Draw, point_pixel) == 276, "Draw.point_pixel: std140");
+static_assert(__builtin_offsetof(Draw, lens_spread) == 280, "Draw.lens_spread: std140");
+static_assert(__builtin_offsetof(Draw, lens_focus) == 284, "Draw.lens_focus: std140");
 static_assert(__builtin_offsetof(Draw, streak) == 288, "Draw.streak: std140");
 static_assert(__builtin_offsetof(Draw, drift_low) == 304, "Draw.drift_low: std140");
 static_assert(__builtin_offsetof(Draw, drift_size) == 320, "Draw.drift_size: std140");
@@ -665,24 +667,6 @@ struct DecalSurface {
     float3 albedo;
     float3 normal;
     float rough;
-};
-
-struct OnGlass {
-    float3 normal;
-    float2 off;
-    float steep;
-    float pixel;
-    float3 u_way;
-    float3 v_way;
-    float cover;
-    float lets;
-};
-
-struct DropHere {
-    float2 off;
-    float radius;
-    float steep;
-    float share;
 };
 
 struct Grain {
@@ -2004,10 +1988,6 @@ static float3 ae3d_shaders_lit_f0_under_coat(float3 f0) {
     return clamp(f0 * (f0 * (float3(0.941892) - f0 * 0.263008) + float3(0.346479)) - float3(0.0285998), float3(0.0), float3(1.0));
 }
 
-static OnGlass ae3d_shaders_lit_dry_glass(float3 n) {
-    return OnGlass{n, float2(0.0, 0.0), 0.0, 0.0, float3(0.0), float3(0.0), 0.0, 1.0};
-}
-
 static float3 ae3d_shaders_lit_pane_normal(float3 n, float3 FragPos, constant DrawMaterial& material, constant WorldState& world) {
     float3 side = cross(float3(0.0, 1.0, 0.0), n);
     if (material.rain <= 0.0 || dot(side, side) < 0.01) {
@@ -2024,91 +2004,6 @@ static float3 ae3d_shaders_lit_pane_normal(float3 n, float3 FragPos, constant Dr
     float trail = (1.0 - smoothstep(0.0, 0.3, x * x)) * smoothstep(0.0, 0.5, y) * (1.0 - smoothstep(0.5, 3.0, y));
     float3 slope = side * (x * (bead + trail)) + cross(n, side) * (y * bead);
     return normalize(n + slope * (material.rain * (0.4 + drop.z)));
-}
-
-static float4 ae3d_shaders_pane_drop_word(float at, texture2d<float> surface_map, sampler ae_smp_surface_map) {
-    return surface_map.read(uint2(int2(float2(ae_mod(at, 256.0) + 0.5, floor(at / 256.0) + 0.5))), 0);
-}
-
-static float ae3d_shaders_pane_word(float low, float high) {
-    return floor(low * 255.0 + 0.5) + 256.0 * floor(high * 255.0 + 0.5);
-}
-
-static DropHere ae3d_shaders_pane_drop_over(float2 uv, float across, texture2d<float> surface_map, sampler ae_smp_surface_map) {
-    float2 p = float2(uv.x * across, uv.y);
-    float2 off = float2(0.0, 0.0);
-    float radius = 0.0;
-    float steep = 0.87;
-    float share = 1.0;
-    float top = 0.0;
-    float cell = 12288.0 + 4.0 * (min(floor(uv.y * 54.0), 53.0) * 96.0 + min(floor(uv.x * 96.0), 95.0));
-    float4 two = float4(0.0);
-    float k = 0.0;
-    while (k < 8.0) {
-        float one = 0.0;
-        if (ae_mod(k, 2.0) < 0.5) {
-            two = ae3d_shaders_pane_drop_word(cell + k * 0.5, surface_map, ae_smp_surface_map);
-            one = ae3d_shaders_pane_word(two.x, two.y);
-        } else {
-            one = ae3d_shaders_pane_word(two.z, two.w);
-        }
-        if (one < 0.5) {
-            break;
-        }
-        k = k + 1.0;
-        float from = (one - 1.0) * 3.0;
-        float4 place = ae3d_shaders_pane_drop_word(from, surface_map, ae_smp_surface_map);
-        float4 size = ae3d_shaders_pane_drop_word(from + 1.0, surface_map, ae_smp_surface_map);
-        float broad = ae3d_shaders_pane_word(size.x, size.y) * (0.5 / 65535.0);
-        float reach = ae3d_shaders_pane_word(size.z, size.w) * (0.5 / 65535.0);
-        float2 rel = p - float2((ae3d_shaders_pane_word(place.x, place.y) * (1.25 / 65535.0) - 0.125) * across, ae3d_shaders_pane_word(place.z, place.w) * (1.25 / 65535.0) - 0.125);
-        if (broad <= 0.0 || dot(rel, rel) > reach * reach * 2.09) {
-            continue;
-        }
-        float4 way = ae3d_shaders_pane_drop_word(from + 2.0, surface_map, ae_smp_surface_map);
-        float heading = ae3d_shaders_pane_word(way.x, way.y) * (6.2831853 / 65536.0);
-        float wx = cos(heading);
-        float wy = sin(heading);
-        float along = (rel.x * wx + rel.y * wy) / reach;
-        float beside = (rel.y * wx - rel.x * wy) / (broad * (1.0 + 0.35 * along * (1.0 - broad / reach)));
-        float round2 = max(along * along + beside * beside, 0.000001);
-        float lobes = (fract(way.w * 37.0) * 2.0 - 1.0) * along * beside * 2.0 / round2 + (fract(way.w * 91.0) * 2.0 - 1.0) * along * (along * along - 3.0 * beside * beside) / (round2 * sqrt(round2));
-        float told = floor(way.z * 255.0 + 0.5);
-        bool running = told > 127.5;
-        float stays = running ? (told - 128.0) / 127.0 : 1.0;
-        float uneven = 1.0 + 0.26 * lobes * stays;
-        float r2 = round2 * uneven;
-        if (r2 < 1.0 && (1.0 - r2) * broad * stays > top) {
-            top = (1.0 - r2) * broad * stays;
-            off = float2(along * wx - beside * wy, along * wy + beside * wx) * sqrt(uneven);
-            radius = broad;
-            share = stays;
-            float leans = running ? 1.0 : told / 127.0;
-            steep = 0.87 + 0.1 * leans * along;
-        }
-    }
-    return DropHere{off, radius, steep, share};
-}
-
-static OnGlass ae3d_shaders_lit_drop_on_glass(float2 uv, float2 uv_dx, float2 uv_dy, float3 p_dx, float3 p_dy, float3 n, float3 view_dir, texture2d<float> surface_map, sampler ae_smp_surface_map, constant DrawMaterial& material) {
-    OnGlass dry = ae3d_shaders_lit_dry_glass(n);
-    float wide = sqrt(length(cross(p_dx, p_dy)));
-    if (wide >= 0.0015 || uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
-        return dry;
-    }
-    DropHere here = ae3d_shaders_pane_drop_over(uv, material.sheet.x / material.sheet.y, surface_map, ae_smp_surface_map);
-    if (here.radius <= 0.0) {
-        return dry;
-    }
-    float r = min(length(here.off), 1.0);
-    float lean = min(r * here.steep, 0.98);
-    float turned = uv_dx.x * uv_dy.y - uv_dx.y * uv_dy.x < 0.0 ? -1.0 : 1.0;
-    float3 u_way = normalize((p_dx * uv_dy.y - p_dy * uv_dx.y) * turned);
-    float3 v_way = normalize((p_dy * uv_dx.x - p_dx * uv_dy.x) * turned);
-    float3 off = (u_way * here.off.x + v_way * here.off.y) / max(length(here.off), 0.0001);
-    float facing = sqrt(1.0 - lean * lean);
-    float edge = 1.0 - smoothstep(max(1.0 - 1.5 * wide / (here.radius * material.sheet.y), 0.0), 1.0, r);
-    return OnGlass{normalize(n * facing + off * lean), here.off, here.steep, wide / (here.radius * material.sheet.y), u_way, v_way, here.share * edge * (1.0 - smoothstep(0.0008, 0.0015, wide)), 0.98 * (1.0 - pow(1.0 - facing, 5.0))};
 }
 
 static bool ae3d_shaders_lit_ways_told(float held) {
@@ -2501,9 +2396,9 @@ static float4 ae3d_shaders_lit_occlusion_read(float2 uv, float w, texture2d<floa
     return abs(found.y - w) > 0.05 * w ? float4(0.0) : float4(float3(found.x, found.z, found.w), 1.0);
 }
 
-static float2 ae3d_shaders_lit_screen_occlusion(bool apart, constant Eye& eye, float4 ClipNow, float4 ClipPrev, texture2d<float> occlusion_map, sampler ae_smp_occlusion_map) {
+static float2 ae3d_shaders_lit_screen_occlusion(constant Eye& eye, float4 ClipNow, float4 ClipPrev, texture2d<float> occlusion_map, sampler ae_smp_occlusion_map) {
     float4 clip_prev = eye.history >= 2 ? ClipNow : ClipPrev;
-    if (eye.history == 0 || eye.history >= 2 && apart || clip_prev.w <= 0.0) {
+    if (eye.history == 0 || clip_prev.w <= 0.0) {
         return float2(1.0);
     }
     float2 uv = clip_prev.xy / clip_prev.w * 0.5 + float2(0.5);
@@ -2870,17 +2765,6 @@ static Mirrored ae3d_shaders_lit_mirror_light(float3 n, float3 dir, float spread
         }
     }
     return Mirrored{float4(light, there), stands};
-}
-
-static float ae3d_shaders_pane_drop_bend(float lean) {
-    return lean * (0.36 + 0.2 * lean * lean);
-}
-
-static float3 ae3d_shaders_lit_drop_way(OnGlass drop, float3 view_dir, float2 shift) {
-    float2 at = drop.off + shift * drop.pixel;
-    float r = max(length(at), 0.0001);
-    float lean = min(min(r, 1.0) * drop.steep, 0.98);
-    return normalize(-view_dir - (drop.u_way * at.x + drop.v_way * at.y) * (ae3d_shaders_pane_drop_bend(lean) / r));
 }
 
 static float3 ae3d_shaders_lit_sky_irradiance(float3 n, texture2d<float> sky_irradiance, sampler ae_smp_sky_irradiance) {
@@ -3571,15 +3455,10 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
     if (coat > 0.0) {
         f0 = mix(f0, ae3d_shaders_lit_f0_under_coat(f0), coat);
     }
-    OnGlass drop = ae3d_shaders_lit_dry_glass(norm);
     if (material.glass_ior > 1.0) {
         norm = ae3d_shaders_lit_pane_normal(norm, FragPos, material, world);
         if (dot(norm, view_dir) < 0.0) {
             norm = -norm;
-        }
-        if (blend_kind == 3 && material.sheet.x > 0.0) {
-            drop = ae3d_shaders_lit_drop_on_glass(uv, uv_dx, uv_dy, pos_dx, pos_dy, norm, view_dir, surface_map, ae_smp_surface_map, material);
-            norm = normalize(mix(norm, drop.normal, drop.cover));
         }
         float reflectance = (material.glass_ior - 1.0) / (material.glass_ior + 1.0);
         f0 = float3(reflectance * reflectance);
@@ -3741,7 +3620,7 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
             lo = lo + lit * shade;
         }
     }
-    if (world.ray_occlusion > 0.0 && (eye.history < 3 || blend_kind != 0 || draw.apart == 1)) {
+    if (world.ray_occlusion > 0.0 && (eye.history < 3 || blend_kind != 0)) {
         float hidden = 0.0;
         if (traced && (draw.points == 0 || blend_kind == 0)) {
             hidden = ae3d_shaders_lit_ray_occluded(scene, cuts, Normal, FragPos, eye, world, ae_frag_coord);
@@ -3749,7 +3628,7 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
         float shut_in = ae3d_shaders_lit_quad_mean(hidden, ae_frag_coord);
         baked = min(baked, clamp(1.0 - world.ray_occlusion_strength * shut_in, 0.0, 1.0));
     }
-    float2 by_screen = ae3d_shaders_lit_screen_occlusion(blend_kind != 0 || draw.apart != 0, eye, ClipNow, ClipPrev, occlusion_map, ae_smp_occlusion_map);
+    float2 by_screen = ae3d_shaders_lit_screen_occlusion(eye, ClipNow, ClipPrev, occlusion_map, ae_smp_occlusion_map);
     float shut = eye.history == 3 ? min(baked, min(by_screen.x, by_screen.y)) : baked * by_screen.x;
     float4 bounce = float4(0.0);
     float bounce_reach = 65504.0;
@@ -3776,52 +3655,20 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
         }
     }
     float4 coat_bounce = float4(0.0);
-    float3 through_drop = float3(0.0);
-    int rays = 0;
     if (coat > 0.0 && reflections.reach > 0.01 && coat_rough < rough_limit && world.gi_off == 0 && shading.ibl != 0) {
-        rays = 1;
-    }
-    if (drop.cover > 0.0) {
-        rays = drop.pixel > 0.15 && reflections.reach > 0.01 ? 4 : 1;
-    }
-    int ray = 0;
-    while (ray < 4) {
-        if (ray >= rays) {
-            break;
-        }
-        float3 coat_face = normalize(Normal);
         float3 coat_dir = reflect(-view_dir, coat_n);
-        float satin = coat_rough;
-        float3 around = float3(0.0);
-        if (drop.cover > 0.0) {
-            float2 shift = rays == 1 ? float2(0.0, 0.0) : float2(float((ray & 1)) * 0.5 - 0.25, float((ray >> 1)) * 0.5 - 0.25);
-            coat_dir = ae3d_shaders_lit_drop_way(drop, view_dir, shift);
-            if (dot(coat_face, coat_dir) < 0.0) {
-                coat_face = -coat_face;
-            }
-            satin = 0.1;
-            around = ae3d_shaders_lit_scene_reflection(FragPos, coat_dir, 0.1, sky_light, ae_smp_sky_light, reflections, reflection_maps, ae_smp_reflection_maps);
-        } else {
-            if (dot(coat_face, view_dir) < 0.0) {
-                coat_face = -coat_face;
+        float3 coat_face = normalize(Normal);
+        if (dot(coat_face, view_dir) < 0.0) {
+            coat_face = -coat_face;
+        }
+        if (dot(coat_face, coat_dir) > 0.0) {
+            Mirrored coat_light = ae3d_shaders_lit_mirror_light(coat_face, coat_dir, coat_rough, pixel_cone, scene, cuts, FragPos, reflections, cluster_lights, world, sky_irradiance, ae_smp_sky_irradiance, sky_light, ae_smp_sky_light, reflection_maps, ae_smp_reflection_maps, eye, weather, probes, ddgi_irradiance, ae_smp_ddgi_irradiance, ddgi_distance, ae_smp_ddgi_distance, ddgi_state);
+            float coat_fade = 1.0 - smoothstep(rough_limit * 0.5, rough_limit, coat_rough);
+            coat_bounce = float4(coat_light.light.xyz, coat_light.light.w * coat_fade);
+            if (coat_bounce.w > 0.0) {
+                coat_reach = coat_light.far;
             }
         }
-        float4 coat_seen = float4(0.0);
-        if (reflections.reach > 0.01 && dot(coat_face, coat_dir) > 0.0) {
-            Mirrored coat_light = ae3d_shaders_lit_mirror_light(coat_face, coat_dir, satin, pixel_cone, scene, cuts, FragPos, reflections, cluster_lights, world, sky_irradiance, ae_smp_sky_irradiance, sky_light, ae_smp_sky_light, reflection_maps, ae_smp_reflection_maps, eye, weather, probes, ddgi_irradiance, ae_smp_ddgi_irradiance, ddgi_distance, ae_smp_ddgi_distance, ddgi_state);
-            coat_seen = coat_light.light;
-            if (drop.cover <= 0.0) {
-                float coat_fade = 1.0 - smoothstep(rough_limit * 0.5, rough_limit, coat_rough);
-                coat_bounce = float4(coat_seen.xyz, coat_seen.w * coat_fade);
-                if (coat_bounce.w > 0.0) {
-                    coat_reach = coat_light.far;
-                }
-            }
-        }
-        if (drop.cover > 0.0) {
-            through_drop = through_drop + mix(around, coat_seen.xyz, coat_seen.w) / float(rays);
-        }
-        ray = ray + 1;
     }
     float3 apart = abs(norm - coat_n) + abs(about - coat_n);
     int same_face = apart.x + apart.y + apart.z == 0.0 ? 1 : 0;
@@ -3851,10 +3698,6 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
     if (blend_kind == 3) {
         float3 reflected = ae3d_shaders_lit_fresnel_schlick(ndotv, f0, f90);
         opacity = max(0.0001, 1.0 - (1.0 - material.alpha) * (1.0 - reflected.x));
-        if (drop.cover > 0.0) {
-            colour4 = colour4 + through_drop * (drop.lets * drop.cover * (1.0 - reflected.x));
-            opacity = 1.0 - (1.0 - opacity) * (1.0 - drop.cover);
-        }
         colour4 = colour4 / opacity;
     } else if (material.glass_ior > 1.0) {
         float eta = 1.0 / material.glass_ior;

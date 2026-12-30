@@ -54,8 +54,9 @@ struct Draw {
     int last_places;
     int shelter;
     float shelter_fall;
-    int apart;
-    char ae_pad0[8];
+    float point_pixel;
+    float lens_spread;
+    float lens_focus;
     float4 streak;
     float4 drift_low;
     float4 drift_size;
@@ -90,7 +91,9 @@ static_assert(__builtin_offsetof(Draw, streak_rest) == 260, "Draw.streak_rest: s
 static_assert(__builtin_offsetof(Draw, last_places) == 264, "Draw.last_places: std140");
 static_assert(__builtin_offsetof(Draw, shelter) == 268, "Draw.shelter: std140");
 static_assert(__builtin_offsetof(Draw, shelter_fall) == 272, "Draw.shelter_fall: std140");
-static_assert(__builtin_offsetof(Draw, apart) == 276, "Draw.apart: std140");
+static_assert(__builtin_offsetof(Draw, point_pixel) == 276, "Draw.point_pixel: std140");
+static_assert(__builtin_offsetof(Draw, lens_spread) == 280, "Draw.lens_spread: std140");
+static_assert(__builtin_offsetof(Draw, lens_focus) == 284, "Draw.lens_focus: std140");
 static_assert(__builtin_offsetof(Draw, streak) == 288, "Draw.streak: std140");
 static_assert(__builtin_offsetof(Draw, drift_low) == 304, "Draw.drift_low: std140");
 static_assert(__builtin_offsetof(Draw, drift_size) == 320, "Draw.drift_size: std140");
@@ -308,7 +311,7 @@ struct DrawMaterial {
     float rain;
     float reflection_limit;
     float grazing_loss;
-    float2 sheet;
+    char ae_pad3[8];
 };
 static_assert(sizeof(DrawMaterial) == 320, "DrawMaterial: std140");
 static_assert(__builtin_offsetof(DrawMaterial, diffuse) == 0, "DrawMaterial.diffuse: std140");
@@ -359,7 +362,6 @@ static_assert(__builtin_offsetof(DrawMaterial, glass_ior) == 296, "DrawMaterial.
 static_assert(__builtin_offsetof(DrawMaterial, rain) == 300, "DrawMaterial.rain: std140");
 static_assert(__builtin_offsetof(DrawMaterial, reflection_limit) == 304, "DrawMaterial.reflection_limit: std140");
 static_assert(__builtin_offsetof(DrawMaterial, grazing_loss) == 308, "DrawMaterial.grazing_loss: std140");
-static_assert(__builtin_offsetof(DrawMaterial, sheet) == 312, "DrawMaterial.sheet: std140");
 
 struct DrawBlock {
     Draw draw;
@@ -512,7 +514,11 @@ static float2 ae3d_shaders_lit_dry_kept(float3 a, float3 b, constant WorldState&
     return kept;
 }
 
-static StreakPlace ae3d_shaders_lit_streak_place(int which, float3 point, float widest, float own, float lands, constant Draw& draw, constant Eye& eye, constant WorldState& world) {
+static float ae3d_shaders_lit_point_least(constant Draw& draw) {
+    return draw.point_pixel > 0.0 ? draw.point_pixel * 2.34 : 0.0025;
+}
+
+static StreakPlace ae3d_shaders_lit_streak_place(int which, float3 point, float widest, float own, float2 lens, float4 plane, float lands, constant Draw& draw, constant Eye& eye, constant WorldState& world) {
     float3 whole = draw.streak.xyz;
     float3 a = point - whole * 0.5;
     float2 open_air = ae3d_shaders_lit_dry_kept(a, point + whole * 0.5, world);
@@ -521,7 +527,8 @@ static StreakPlace ae3d_shaders_lit_streak_place(int which, float3 point, float 
     float3 along = whole * max(kept.y - kept.x, 0.0);
     float3 middle = from + along * 0.5;
     float t = clamp(dot(eye.position - from, along) / max(dot(along, along), 0.000001), 0.0, 1.0);
-    float nearest = length(eye.position - from - along * t);
+    float3 near_end = from + along * t;
+    float nearest = length(eye.position - near_end);
     float3 to_eye = eye.position - middle;
     float3 forward = to_eye / max(length(to_eye), 0.0001);
     float3 across = whole - forward * dot(whole, forward);
@@ -530,17 +537,21 @@ static StreakPlace ae3d_shaders_lit_streak_place(int which, float3 point, float 
     float3 upright = dot(side, side) > 0.000001 ? normalize(cross(forward, side)) : float3(0.0, 0.0, 1.0);
     float3 up = seen_long > 0.0001 ? across / seen_long : upright;
     float3 right = cross(up, forward);
-    float wide = clamp(nearest * 0.0025, min(own, widest), widest);
+    float least = ae3d_shaders_lit_point_least(draw);
+    float sharp = clamp(nearest * least, min(own, widest), widest);
     float fade = draw.streak.w > 0.0 ? clamp(nearest / draw.streak.w - 1.0, 0.0, 1.0) : 1.0;
-    float share = min((draw.streak_rest + wide) / (seen_long + wide), 1.0);
-    float slight = clamp((0.0025 - widest / max(nearest, 0.0001)) / 0.0015, 0.0, 1.0);
-    float thin = pow(share, 0.5 - 0.5 * slight);
+    float share = min((draw.streak_rest + sharp) / (seen_long + sharp), 1.0);
+    float slight = clamp((least - widest / max(nearest, 0.0001)) / (least * 0.6), 0.0, 1.0);
+    float thin = max(share, 0.04 + 0.06 * slight);
     float many = share / thin;
     uint turn = uint(which) * uint(-1640531527);
     float place = float((turn >> 8u)) / 16777216.0;
     float drawn = clamp((many * 1.15 - place) / (many * 0.15), 0.0, 1.0);
-    float seen = kept.y > kept.x ? fade * thin * drawn : 0.0;
-    float shown = seen > 0.0 ? 1.0 : 0.0;
+    float off = lens.x * (dot(plane.xyz, near_end) + plane.w - lens.y);
+    float wide = off * off > 0.0 ? sqrt(sharp * sharp + off * off) : sharp;
+    float spread = sharp * (seen_long + sharp) / (wide * (seen_long + wide));
+    float seen = kept.y > kept.x ? fade * thin * drawn * spread : 0.0;
+    float shown = seen > 0.002 ? 1.0 : 0.0;
     return StreakPlace{float4x4(float4(right * (wide * shown), 0.0), float4((along + up * wide) * shown, 0.0), float4(forward * (wide * shown), 0.0), float4(middle, 1.0)), seen};
 }
 
@@ -853,7 +864,7 @@ vertex ae_lit_depth_plain_vertex_out ae_lit_depth_plain_vertex_vertex(
         float4 point = ae3d_shaders_lit_drift_place(instanceModel[0], draw);
         model_matrix = float4x4(draw.model[0] * point.w, draw.model[1] * point.w, draw.model[2] * point.w, float4(point.xyz, 1.0));
         if (draw.billboard == 3) {
-            StreakPlace placed = ae3d_shaders_lit_streak_place(int(ae_instance_id), point.xyz, length(draw.model[0].xyz) * point.w, length(draw.model[1].xyz) * point.w, 2.0, draw, eye, world);
+            StreakPlace placed = ae3d_shaders_lit_streak_place(int(ae_instance_id), point.xyz, length(draw.model[0].xyz) * point.w, length(draw.model[1].xyz) * point.w, float2(0.0, 0.0), float4(0.0), 2.0, draw, eye, world);
             model_matrix = placed.frame;
         } else if (draw.billboard == 4) {
             model_matrix = float4x4(float4(0.0), float4(0.0), float4(0.0), float4(point.xyz, 1.0));

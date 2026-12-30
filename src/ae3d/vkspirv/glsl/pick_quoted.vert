@@ -36,7 +36,9 @@ struct Draw {
     int last_places;
     int shelter;
     float shelter_fall;
-    int apart;
+    float point_pixel;
+    float lens_spread;
+    float lens_focus;
     vec4 streak;
     vec4 drift_low;
     vec4 drift_size;
@@ -170,7 +172,6 @@ struct DrawMaterial {
     float rain;
     float reflection_limit;
     float grazing_loss;
-    vec2 sheet;
 };
 layout(std140, set = 0, binding = 0) uniform DrawBlock {
     Draw draw;
