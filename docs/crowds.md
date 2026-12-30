@@ -36,6 +36,19 @@ figure's feet plant: the step each frame is the bank's pace, not a number
 chosen to look right. `gltf.bake_bank` strikes any glTF clip into a bank,
 so a figure from a public pack is a horde in one call (`examples/gltf_crowd.ae`).
 
+### In the depth prepass
+
+A crowd stands behind itself: most of its people are partly hidden by the next
+row. On Vulkan its copies go into the depth prepass with the rest of the scene,
+posed there as their lit draw poses them, so a pixel is lit once however many
+figures lie behind it (#2193). That goes for every level, for a figure with
+holes cut by its picture's alpha, and for a crowd the device sorts itself
+(`ae3d.vkcrowd`), whole or by its cluster cut; only such a cut of a picture with
+holes is left out. The picture is the same to the byte
+(`tests/test_crowd_prepass.ae`) but for one thing it gains: occlusion, by the
+screen or by ray, is worked out from that depth, so a crowd now has it as any
+other surface does.
+
 ### Drawn by its clusters
 
 The copies posed from a bank are cut into clusters as a prop's are
@@ -72,8 +85,7 @@ The bank is set first; copies posed by one skeleton take no levels.
 turned head is under a pixel, and posing for it is all cost: each vertex reads
 the bank for its four bones, twice over for the motion vectors. A level whose
 mesh has no skin is drawn as the mesh stands, as plain instances: no skin and
-nothing of the bank is read in the opaque pass or the shadow maps, its copies
-go into the depth prepass with the rest of the scene (posed ones do not), and
+nothing of the bank is read in the opaque pass or the shadow maps, and
 in the shadow rays (`crowd.pose_bank_rays`) each is traced by the level's own
 mesh. The near copies go on moving:
 

@@ -143,7 +143,7 @@ exports (frames_lost, stat_cpu_ms, fence_slow, picture_update, picture_update_pa
     SKY_PROJECTION, SKY_VIEW, SKY_CLOUD_SUN_COLOUR, SKY_SUN, SKY_CLOUD_FRAME, SKY_KIND, SKY_FLAT, SKY_TURBIDITY,
     SKY_CLOUD_SIZE, SKY_CLOUD_HISTORY, SKY_OVERCAST, SKY_OVERCAST_COLOUR, SKY_SUN_RADIUS, SKY_BYTES, sky_words, set_sky_int, set_sky_float, set_sky_vec3,
     set_sky_mat4, set_sky_clip_mat4, set_composite_haze, set_tone_mapper, set_grade, water_word, set_water_int, set_water_float, set_water_vec3,
-    set_water_array, draw_world_text, crowd_pull_pipeline, CROWD_FRAMES, CROWD_COLUMNS, CROWD_ROWS, CROWD_WIDTH, CROWD_HEIGHT,
+    set_water_array, draw_world_text, crowd_pull_pipeline, crowd_prepass, set_crowd_prepass, CROWD_FRAMES, CROWD_COLUMNS, CROWD_ROWS, CROWD_WIDTH, CROWD_HEIGHT,
     CROWD_TRAVEL, CROWD_TRAVEL_SIDE, CROWD_PHASE_STEP, CROWD_PULL_BITS, CROWD_REACH, set_crowd_int, set_crowd_float, set_crowd_vec3
 )
 
@@ -615,8 +615,14 @@ var g_crowd_pull_ring: ptr = null
 var g_crowd_depth_ring: ptr = null
 var g_crowd_pipes: ptr = null      // VkPipeline[2], by culling
 var g_crowd_blend_pipe: ptr = null
-var g_crowd_pull_pipes: ptr = null // VkPipeline[2]
+var g_crowd_pull_pipes: ptr = null // VkPipeline[6]: by culling, then those of the depth prepass, then those after it
 var g_crowd_shadow_pipe: ptr = null
+// The crowd in the depth prepass (#2193), by the depth ring, and its lit
+// draws after it, which test against that depth and write none; both or
+// neither.
+var g_crowd_prepass_pipes: ptr = null // VkPipeline[4]: by culling, then the same cutting holes
+var g_crowd_after_pipes: ptr = null   // VkPipeline[2]
+var g_crowd_prepass = true            // set_crowd_prepass
 // The pick pass's (#865): its ring and its pipelines, unculled then culled,
 // made the first time a pick is drawn.
 var g_crowd_pick_ring: ptr = null
@@ -3285,6 +3291,10 @@ pipeline_for(handle: int, points: bool) -> ptr {
     }
     if g_blend { return blended }
     // Over the prepass, a surface it took tests against its depth.
+    if g_prepassed && g_prepassable && !points && skinned && g_pose_bank > 0 {
+        after = crowd_after_pipeline(g_cull)
+        if after != null { return after }
+    }
     if g_prepassed && g_prepassable && !points && g_pose_bank == 0 {
         after = vkpipes.scene_after(g_cull)
         if skinned { after = vkpipes.skinned_after(g_cull) }
@@ -3299,7 +3309,11 @@ pipeline_for(handle: int, points: bool) -> ptr {
 // The prepass's pipeline for a draw, or none (the draw is not made): only a
 // plain opaque surface the renderer said the prepass takes.
 prepass_pipeline_for(handle: int, points: bool) -> ptr {
-    if !g_prepassable || g_blend || g_pose_bank > 0 { return null }
+    if !g_prepassable || g_blend { return null }
+    if g_pose_bank > 0 {
+        if points || !vkmesh.skinned(handle) { return null }
+        return crowd_prepass_pipeline(g_cull, g_prepass_cutout)
+    }
     // A grass field's cells are points, its blades opaque geometry (#1141).
     if points {
         if g_field_map > 0 { return vkpipes.points_prepass() }
@@ -3778,7 +3792,12 @@ draw_cut(handle: int, texture: int, instances: int, indices: ptr, draws: ptr, fi
 draw_pulled(texture: int, pulled: @keep ptr, indices: ptr, draws: ptr, command: int) {
     if g_pick_on { return }
     if !vkhost.recording() || pulled == null { return }
+    // In the prepass, a tier it takes, as deep as its lit draw comes to: the
+    // same vertex shader with no pixel shader after it.
     pipeline = crowd_pull_pipeline(g_cull)
+    if g_prepass_on && !g_prepassable { return }
+    if g_prepass_on { pipeline = crowd_pull_pipeline(g_cull + 2) }
+    else if g_prepassed && g_prepassable { pipeline = crowd_pull_pipeline(g_cull + 4) }
     if pipeline == null { return }
     open_scene_pass()
     tex = texture
@@ -8332,7 +8351,9 @@ crowd_depth_vertex_shader() -> *GpuShader {
 crowd_rings() {
     if g_crowd_pipes == null {
         g_crowd_pipes = calloc(2, 8)
-        g_crowd_pull_pipes = calloc(2, 8)
+        g_crowd_pull_pipes = calloc(6, 8)
+        g_crowd_prepass_pipes = calloc(4, 8)
+        g_crowd_after_pipes = calloc(2, 8)
     }
     if g_crowd_views == null {
         g_crowd_views = calloc(1, 8)
@@ -8368,7 +8389,7 @@ crowd_rings() {
             while cull < 2 {
                 p = vkquote.ring_pipeline(pull, vkspirv.CROWD_PULL_QUOTED_VERT, fragment, 0, true, true, render, cull == 1,
                                           true, true)
-                (g_crowd_pull_pipes as ptr[])[0..2][cull] = p
+                (g_crowd_pull_pipes as ptr[])[0..6][cull] = p
                 if p == null { ok = false }
                 cull = cull + 1
             }
@@ -8376,7 +8397,7 @@ crowd_rings() {
                 g_crowd_pull_ring = pull as ptr
             } else {
                 vkquote.vertex_ring_free(pull)
-                memset(g_crowd_pull_pipes, 0, 16 as long)
+                memset(g_crowd_pull_pipes, 0, 48 as long)
             }
         }
     }
@@ -8386,10 +8407,54 @@ crowd_rings() {
                                                     true, vktargets.shadow_pass(), false, true, false)
         if g_crowd_shadow_pipe != null {
             g_crowd_depth_ring = depth as ptr
+            crowd_prepass_pipes(lit, depth, fragment, render)
         } else {
             vkquote.vertex_ring_free(depth)
         }
     }
+}
+
+// The crowd's pipelines in the depth prepass and after it: none of them where
+// one would not build, or where the lit crowd or the prepass has none.
+fn crowd_prepass_pipes(lit: *VertexRing, depth: *VertexRing, fragment: int, render: @keep ptr) {
+    if g_crowd_ring == null || !prepass_available() { return }
+    before = (g_crowd_prepass_pipes as ptr[])[0..4]
+    after = (g_crowd_after_pipes as ptr[])[0..2]
+    ok = true
+    k = 0
+    while k < 4 {
+        cuts = vkquote.NO_FRAGMENT
+        if k >= 2 { cuts = vkspirv.LIT_DEPTH_QUOTED_FRAG }
+        before[k] = vkquote.ring_pipeline(depth, vkspirv.CROWD_DEPTH_QUOTED_VERT, cuts, vkpipes.BLEND_DEPTH_ONLY, true, true, render,
+                                          k % 2 == 1, true, false)
+        if before[k] == null { ok = false }
+        k = k + 1
+    }
+    cull = 0
+    while cull < 2 {
+        after[cull] = vkquote.ring_pipeline(lit, vkspirv.CROWD_QUOTED_VERT, fragment, 0, true, false, render, cull == 1, true, false)
+        if after[cull] == null { ok = false }
+        cull = cull + 1
+    }
+    if g_crowd_pull_ring != null {
+        pulled = (g_crowd_pull_pipes as ptr[])[0..6]
+        pull = g_crowd_pull_ring as *VertexRing
+        cull = 0
+        while cull < 2 {
+            pulled[cull + 2] = vkquote.ring_pipeline(pull, vkspirv.CROWD_PULL_QUOTED_VERT, vkquote.NO_FRAGMENT, vkpipes.BLEND_DEPTH_ONLY,
+                                                     true, true, render, cull == 1, true, true)
+            pulled[cull + 4] = vkquote.ring_pipeline(pull, vkspirv.CROWD_PULL_QUOTED_VERT, fragment, 0, true, false, render,
+                                                     cull == 1, true, true)
+            if pulled[cull + 2] == null || pulled[cull + 4] == null { ok = false }
+            cull = cull + 1
+        }
+    }
+    if !ok { crowd_prepass_forget() }
+}
+
+fn crowd_prepass_forget() {
+    memset(g_crowd_prepass_pipes, 0, 32 as long)
+    memset(g_crowd_after_pipes, 0, 16 as long)
 }
 
 fn crowd_lit_forget() {
@@ -8411,7 +8476,8 @@ crowd_rings_free() {
     g_crowd_depth_ring = null
     if g_crowd_pipes != null {
         crowd_lit_forget()
-        memset(g_crowd_pull_pipes, 0, 16 as long)
+        memset(g_crowd_pull_pipes, 0, 48 as long)
+        crowd_prepass_forget()
     }
     g_crowd_shadow_pipe = null
 }
@@ -8462,9 +8528,26 @@ crowd_blend_pipeline() -> ptr {
     return null
 }
 crowd_pull_pipeline(cull: int) -> ptr {
-    if g_crowd_pull_ring != null { return (g_crowd_pull_pipes as ptr[])[0..2][cull] }
+    if g_crowd_pull_ring != null { return (g_crowd_pull_pipes as ptr[])[0..6][cull] }
     return null
 }
+// The prepass's of a crowd, cutting its holes or not, and the lit one after
+// it; null where the prepass has no crowd.
+crowd_prepass_pipeline(cull: int, cuts: bool) -> ptr {
+    if g_crowd_prepass_pipes == null { return null }
+    at = cull
+    if cuts { at = cull + 2 }
+    return (g_crowd_prepass_pipes as ptr[])[0..4][at]
+}
+crowd_after_pipeline(cull: int) -> ptr {
+    if g_crowd_after_pipes == null { return null }
+    return (g_crowd_after_pipes as ptr[])[0..2][cull]
+}
+
+// Whether the prepass takes crowds, and whether it is to: on to begin with.
+crowd_prepass() -> bool { return g_crowd_prepass && crowd_prepass_pipeline(0, false) != null }
+set_crowd_prepass(on: bool) { g_crowd_prepass = on }
+
 crowd_shadow_pipeline() -> ptr {
     if g_crowd_depth_ring != null { return g_crowd_shadow_pipe }
     return null
@@ -8513,17 +8596,26 @@ fn crowd_ring_of(pipeline: ptr) -> ptr {
     if g_crowd_ring != null {
         lit = (g_crowd_pipes as ptr[])[0..2]
         if pipeline == lit[0] || pipeline == lit[1] ||
-           pipeline == g_crowd_blend_pipe {
+           pipeline == g_crowd_blend_pipe ||
+           pipeline == crowd_after_pipeline(0) || pipeline == crowd_after_pipeline(1) {
             return g_crowd_ring
         }
     }
     if g_crowd_pull_ring != null {
-        pulled = (g_crowd_pull_pipes as ptr[])[0..2]
-        if pipeline == pulled[0] || pipeline == pulled[1] {
-            return g_crowd_pull_ring
+        pulled = (g_crowd_pull_pipes as ptr[])[0..6]
+        k = 0
+        while k < 6 {
+            if pipeline == pulled[k] { return g_crowd_pull_ring }
+            k = k + 1
         }
     }
-    if g_crowd_depth_ring != null && pipeline == g_crowd_shadow_pipe { return g_crowd_depth_ring }
+    if g_crowd_depth_ring != null {
+        if pipeline == g_crowd_shadow_pipe { return g_crowd_depth_ring }
+        before = (g_crowd_prepass_pipes as ptr[])[0..4]
+        if pipeline == before[0] || pipeline == before[1] || pipeline == before[2] || pipeline == before[3] {
+            return g_crowd_depth_ring
+        }
+    }
     if g_crowd_pick_ring != null {
         picked = (g_crowd_pick_pipes as ptr[])[0..2]
         if pipeline == picked[0] || pipeline == picked[1] { return g_crowd_pick_ring }
