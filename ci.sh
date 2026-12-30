@@ -260,7 +260,9 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
         if [ "$TIER" = platform ]; then
             case "$platform" in *" $name "*) ;; *) continue ;; esac
         fi
-        if [ "${AE3D_CI_GPU:-1}" = 0 ]; then
+        if [ "${1:-}" = drawn ]; then
+            case "$gpu" in *" $name "*) ;; *) continue ;; esac
+        elif [ "${AE3D_CI_GPU:-1}" = 0 ]; then
             case "$gpu" in *" $name "*) continue ;; esac
         fi
         if [ "$SHARD_COUNT" -gt 1 ]; then
@@ -1322,8 +1324,15 @@ if [ -n "${AE3D_CI_LIB_DIR:-}" ]; then
     SUITES_BUILT="$source_only $against_lib"
 fi
 if [ "${AE3D_CI_GPU:-1}" = 0 ]; then
-    drawn="$(AE3D_CI_GPU=1 suite_sources | wc -l)"
-    drawn=$((drawn - $(printf '%s\n' $SUITES | wc -l)))
+    # The Mac leak shards hash each path independently. Count skipped
+    # graphics suites without hashing every CPU suite a second time.
+    # Round-robin shards still need every path to preserve the rotation.
+    if [ "$TIER" = leaks ]; then
+        drawn="$(suite_sources drawn | wc -l)"
+    else
+        drawn="$(AE3D_CI_GPU=1 suite_sources | wc -l)"
+        drawn=$((drawn - $(printf '%s\n' $SUITES | wc -l)))
+    fi
     [ "$drawn" -gt 0 ] && skip "$drawn suites that draw" "AE3D_CI_GPU=0: no window, GL context or Vulkan device here"
 fi
 . scripts/leak_workers.sh
