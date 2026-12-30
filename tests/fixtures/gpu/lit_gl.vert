@@ -172,6 +172,7 @@ struct DrawMaterial {
     float rain;
     float reflection_limit;
     float grazing_loss;
+    vec2 sheet;
 };
 uniform Draw draw;
 uniform DrawMaterial material;

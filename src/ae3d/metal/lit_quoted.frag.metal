@@ -193,7 +193,7 @@ struct DrawMaterial {
     float rain;
     float reflection_limit;
     float grazing_loss;
-    char ae_pad3[8];
+    float2 sheet;
 };
 static_assert(sizeof(DrawMaterial) == 320, "DrawMaterial: std140");
 static_assert(__builtin_offsetof(DrawMaterial, diffuse) == 0, "DrawMaterial.diffuse: std140");
@@ -244,6 +244,7 @@ static_assert(__builtin_offsetof(DrawMaterial, glass_ior) == 296, "DrawMaterial.
 static_assert(__builtin_offsetof(DrawMaterial, rain) == 300, "DrawMaterial.rain: std140");
 static_assert(__builtin_offsetof(DrawMaterial, reflection_limit) == 304, "DrawMaterial.reflection_limit: std140");
 static_assert(__builtin_offsetof(DrawMaterial, grazing_loss) == 308, "DrawMaterial.grazing_loss: std140");
+static_assert(__builtin_offsetof(DrawMaterial, sheet) == 312, "DrawMaterial.sheet: std140");
 
 struct WorldState {
     WorldLight lights[16];
@@ -630,6 +631,24 @@ struct DecalSurface {
     float3 albedo;
     float3 normal;
     float rough;
+};
+
+struct OnGlass {
+    float3 normal;
+    float2 off;
+    float steep;
+    float pixel;
+    float3 u_way;
+    float3 v_way;
+    float cover;
+    float lets;
+};
+
+struct DropHere {
+    float2 off;
+    float radius;
+    float steep;
+    float share;
 };
 
 struct Grain {
@@ -1718,6 +1737,10 @@ static float3 ae3d_shaders_lit_f0_under_coat(float3 f0) {
     return clamp(f0 * (f0 * (float3(0.941892) - f0 * 0.263008) + float3(0.346479)) - float3(0.0285998), float3(0.0), float3(1.0));
 }
 
+static OnGlass ae3d_shaders_lit_dry_glass(float3 n) {
+    return OnGlass{n, float2(0.0, 0.0), 0.0, 0.0, float3(0.0), float3(0.0), 0.0, 1.0};
+}
+
 static float3 ae3d_shaders_lit_pane_normal(float3 n, float3 FragPos, constant DrawMaterial& material, constant WorldState& world) {
     float3 side = cross(float3(0.0, 1.0, 0.0), n);
     if (material.rain <= 0.0 || dot(side, side) < 0.01) {
@@ -1734,6 +1757,91 @@ static float3 ae3d_shaders_lit_pane_normal(float3 n, float3 FragPos, constant Dr
     float trail = (1.0 - smoothstep(0.0, 0.3, x * x)) * smoothstep(0.0, 0.5, y) * (1.0 - smoothstep(0.5, 3.0, y));
     float3 slope = side * (x * (bead + trail)) + cross(n, side) * (y * bead);
     return normalize(n + slope * (material.rain * (0.4 + drop.z)));
+}
+
+static float4 ae3d_shaders_pane_drop_word(float at, texture2d<float> surface_map, sampler ae_smp_surface_map) {
+    return surface_map.read(uint2(int2(float2(ae_mod(at, 256.0) + 0.5, floor(at / 256.0) + 0.5))), 0);
+}
+
+static float ae3d_shaders_pane_word(float low, float high) {
+    return floor(low * 255.0 + 0.5) + 256.0 * floor(high * 255.0 + 0.5);
+}
+
+static DropHere ae3d_shaders_pane_drop_over(float2 uv, float across, texture2d<float> surface_map, sampler ae_smp_surface_map) {
+    float2 p = float2(uv.x * across, uv.y);
+    float2 off = float2(0.0, 0.0);
+    float radius = 0.0;
+    float steep = 0.87;
+    float share = 1.0;
+    float top = 0.0;
+    float cell = 12288.0 + 4.0 * (min(floor(uv.y * 54.0), 53.0) * 96.0 + min(floor(uv.x * 96.0), 95.0));
+    float4 two = float4(0.0);
+    float k = 0.0;
+    while (k < 8.0) {
+        float one = 0.0;
+        if (ae_mod(k, 2.0) < 0.5) {
+            two = ae3d_shaders_pane_drop_word(cell + k * 0.5, surface_map, ae_smp_surface_map);
+            one = ae3d_shaders_pane_word(two.x, two.y);
+        } else {
+            one = ae3d_shaders_pane_word(two.z, two.w);
+        }
+        if (one < 0.5) {
+            break;
+        }
+        k = k + 1.0;
+        float from = (one - 1.0) * 3.0;
+        float4 place = ae3d_shaders_pane_drop_word(from, surface_map, ae_smp_surface_map);
+        float4 size = ae3d_shaders_pane_drop_word(from + 1.0, surface_map, ae_smp_surface_map);
+        float broad = ae3d_shaders_pane_word(size.x, size.y) * (0.5 / 65535.0);
+        float reach = ae3d_shaders_pane_word(size.z, size.w) * (0.5 / 65535.0);
+        float2 rel = p - float2((ae3d_shaders_pane_word(place.x, place.y) * (1.25 / 65535.0) - 0.125) * across, ae3d_shaders_pane_word(place.z, place.w) * (1.25 / 65535.0) - 0.125);
+        if (broad <= 0.0 || dot(rel, rel) > reach * reach * 2.09) {
+            continue;
+        }
+        float4 way = ae3d_shaders_pane_drop_word(from + 2.0, surface_map, ae_smp_surface_map);
+        float heading = ae3d_shaders_pane_word(way.x, way.y) * (6.2831853 / 65536.0);
+        float wx = cos(heading);
+        float wy = sin(heading);
+        float along = (rel.x * wx + rel.y * wy) / reach;
+        float beside = (rel.y * wx - rel.x * wy) / (broad * (1.0 + 0.35 * along * (1.0 - broad / reach)));
+        float round2 = max(along * along + beside * beside, 0.000001);
+        float lobes = (fract(way.w * 37.0) * 2.0 - 1.0) * along * beside * 2.0 / round2 + (fract(way.w * 91.0) * 2.0 - 1.0) * along * (along * along - 3.0 * beside * beside) / (round2 * sqrt(round2));
+        float told = floor(way.z * 255.0 + 0.5);
+        bool running = told > 127.5;
+        float stays = running ? (told - 128.0) / 127.0 : 1.0;
+        float uneven = 1.0 + 0.26 * lobes * stays;
+        float r2 = round2 * uneven;
+        if (r2 < 1.0 && (1.0 - r2) * broad * stays > top) {
+            top = (1.0 - r2) * broad * stays;
+            off = float2(along * wx - beside * wy, along * wy + beside * wx) * sqrt(uneven);
+            radius = broad;
+            share = stays;
+            float leans = running ? 1.0 : told / 127.0;
+            steep = 0.87 + 0.1 * leans * along;
+        }
+    }
+    return DropHere{off, radius, steep, share};
+}
+
+static OnGlass ae3d_shaders_lit_drop_on_glass(float2 uv, float2 uv_dx, float2 uv_dy, float3 p_dx, float3 p_dy, float3 n, float3 view_dir, texture2d<float> surface_map, sampler ae_smp_surface_map, constant DrawMaterial& material) {
+    OnGlass dry = ae3d_shaders_lit_dry_glass(n);
+    float wide = sqrt(length(cross(p_dx, p_dy)));
+    if (wide >= 0.0015 || uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+        return dry;
+    }
+    DropHere here = ae3d_shaders_pane_drop_over(uv, material.sheet.x / material.sheet.y, surface_map, ae_smp_surface_map);
+    if (here.radius <= 0.0) {
+        return dry;
+    }
+    float r = min(length(here.off), 1.0);
+    float lean = min(r * here.steep, 0.98);
+    float turned = uv_dx.x * uv_dy.y - uv_dx.y * uv_dy.x < 0.0 ? -1.0 : 1.0;
+    float3 u_way = normalize((p_dx * uv_dy.y - p_dy * uv_dx.y) * turned);
+    float3 v_way = normalize((p_dy * uv_dx.x - p_dx * uv_dy.x) * turned);
+    float3 off = (u_way * here.off.x + v_way * here.off.y) / max(length(here.off), 0.0001);
+    float facing = sqrt(1.0 - lean * lean);
+    float edge = 1.0 - smoothstep(max(1.0 - 1.5 * wide / (here.radius * material.sheet.y), 0.0), 1.0, r);
+    return OnGlass{normalize(n * facing + off * lean), here.off, here.steep, wide / (here.radius * material.sheet.y), u_way, v_way, here.share * edge * (1.0 - smoothstep(0.0008, 0.0015, wide)), 0.98 * (1.0 - pow(1.0 - facing, 5.0))};
 }
 
 static bool ae3d_shaders_lit_ways_told(float held) {
@@ -2169,6 +2277,17 @@ static float3 ae3d_shaders_lit_ember_light(float3 FragPos, constant WorldState& 
     }
     float h2 = heat * heat;
     return ae3d_shaders_lit_black_body(heat * material.embers) * (h2 * h2) * material.ember_glow;
+}
+
+static float ae3d_shaders_pane_drop_bend(float lean) {
+    return lean * (0.36 + 0.2 * lean * lean);
+}
+
+static float3 ae3d_shaders_lit_drop_way(OnGlass drop, float3 view_dir, float2 shift) {
+    float2 at = drop.off + shift * drop.pixel;
+    float r = max(length(at), 0.0001);
+    float lean = min(min(r, 1.0) * drop.steep, 0.98);
+    return normalize(-view_dir - (drop.u_way * at.x + drop.v_way * at.y) * (ae3d_shaders_pane_drop_bend(lean) / r));
 }
 
 static float ae3d_shaders_film_film_pack(float holds, float share) {
@@ -2648,10 +2767,15 @@ fragment ae_lit_frag_out ae_lit_fragment(
     if (coat > 0.0) {
         f0 = mix(f0, ae3d_shaders_lit_f0_under_coat(f0), coat);
     }
+    OnGlass drop = ae3d_shaders_lit_dry_glass(norm);
     if (material.glass_ior > 1.0) {
         norm = ae3d_shaders_lit_pane_normal(norm, FragPos, material, world);
         if (dot(norm, view_dir) < 0.0) {
             norm = -norm;
+        }
+        if (blend_kind == 3 && material.sheet.x > 0.0) {
+            drop = ae3d_shaders_lit_drop_on_glass(uv, uv_dx, uv_dy, pos_dx, pos_dy, norm, view_dir, surface_map, ae_smp_surface_map, material);
+            norm = normalize(mix(norm, drop.normal, drop.cover));
         }
         float reflectance = (material.glass_ior - 1.0) / (material.glass_ior + 1.0);
         f0 = float3(reflectance * reflectance);
@@ -2796,6 +2920,11 @@ fragment ae_lit_frag_out ae_lit_fragment(
     if (blend_kind == 3) {
         float3 reflected = ae3d_shaders_lit_fresnel_schlick(ndotv, f0, f90);
         opacity = max(0.0001, 1.0 - (1.0 - material.alpha) * (1.0 - reflected.x));
+        if (drop.cover > 0.0) {
+            float3 behind = ae3d_shaders_lit_scene_reflection(ae3d_shaders_lit_drop_way(drop, view_dir, float2(0.0, 0.0)), 0.1, FragPos, sky_light, ae_smp_sky_light, reflections, reflection_maps, ae_smp_reflection_maps);
+            colour4 = colour4 + behind * (drop.lets * drop.cover * (1.0 - reflected.x));
+            opacity = 1.0 - (1.0 - opacity) * (1.0 - drop.cover);
+        }
         colour4 = colour4 / opacity;
     } else if (material.glass_ior > 1.0) {
         float eta = 1.0 / material.glass_ior;
