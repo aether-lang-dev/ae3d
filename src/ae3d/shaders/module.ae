@@ -2650,13 +2650,15 @@ GLSL_END
 // The light that gets through the smoke in the air (#1334; ae3d.vksmoke).
 // SMOKE_LEVELS grids of 64 cells a side lie one in another round the eye, their
 // cells 0.5, 2 and 8 m, their third axis the way to the key light. So what
-// stands between any cell and the light is the sum of one column of them. Two
+// stands between any cell and the light is the sum of one column of them. Three
 // passes a frame:
 //   - COMPUTE_SMOKE_LAY: each puff shared out among the cells it is in, by a
 //     smooth ball as wide as it is, or as a cell where it is smaller; all of
 //     what it stops is kept, in every grid;
 //   - COMPUTE_SMOKE_SWEEP: down each column from the light, the optical depth
-//     so far. A grid's columns begin with what the next wider one has over them.
+//     so far. A grid's columns begin with what the next wider one has over them;
+//   - COMPUTE_SMOKE_SHAPE: whether each column goes through a flat wide bank or
+//     through a round cloud, and how the bank lies to the light (#2188).
 // A cell of what is read holds its own, the next one's across, the next one's
 // toward the light and the one's beyond both, so that two reads are all eight
 // corners round a point.
@@ -2742,10 +2744,13 @@ layout(std140, set = 0, binding = 0) uniform Smoke {
     ivec4 counts;
 };
 layout(std430, set = 0, binding = 2) readonly buffer Cells { uint cells[]; };
+// The grids' cells, then each grid's columns three times over: as the scene's
+// shaders read them, their sums as laid here, and those smoothed.
 layout(std430, set = 0, binding = 3) buffer Light { vec4 light[]; };
 layout(push_constant) uniform Which { int level; };
 
 const float SCALE = 65536.0;
+const int LAID = 798720;
 
 // The optical depth over `place`, along the three axes, in the grid `l`.
 float over(int l, vec3 place) {
@@ -2768,6 +2773,9 @@ void main() {
         sum = vec2(over(level + 1, top), over(level + 1, top + vec3(float(beside - column.x) * side, 0.0, 0.0)));
     }
     vec2 next = sum;
+    // What is in the column, that by its heights and that by their squares:
+    // so where the middle of it is, and how far it reaches.
+    vec3 laid = vec3(0.0);
     for (int z = 63; z >= 0; z--) {
         int row = level * 262144 + (z * 64 + column.y) * 64;
         vec2 own = vec2(cells[row + column.x], cells[row + beside]) / SCALE;
@@ -2776,7 +2784,158 @@ void main() {
         light[row + column.x] = vec4(here, next);
         next = here;
         sum += own;
+        laid += own.x * vec3(1.0, float(z), float(z * z));
     }
+    light[LAID + (level * 64 + column.y) * 64 + column.x] = vec4(laid, 0.0);
+}
+GLSL_END
+
+// How the smoke in a column lies, for light sent on again and again leaves a
+// flat bank through its two faces and a round cloud on every side (#2188):
+//   - `mu`, the cosine between the light and the bank's face, from how the
+//     middles of the columns round about climb;
+//   - `wide`, 1 where the smoke goes on as thick as here for one and a half times
+//     its own thickness every way, 0 where it ends within that, as a ball's does.
+// A grid that has not all of the smoke round a column (it is wider than the grid
+// or leaves it at an end) takes the next wider one's word for it.
+// With `level` 3 the sums the sweep left are smoothed first, over less than the
+// smoke is thick: puffs a cell or two wide make a bank's columns uneven. How
+// thick that is through its faces, and not along a low sun that comes in aslant,
+// takes a first rough slope, kept beside the sums.
+const COMPUTE_SMOKE_SHAPE = <<GLSL_END
+#version 450
+
+layout(local_size_x = 64) in;
+
+layout(std140, set = 0, binding = 0) uniform Smoke {
+    vec4 across;
+    vec4 up;
+    vec4 toward;
+    vec4 low[3];
+    ivec4 counts;
+};
+layout(std430, set = 0, binding = 3) buffer Light { vec4 light[]; };
+layout(push_constant) uniform Which { int level; };
+
+const int COLUMNS = 786432;
+const int LAID = 798720;
+const int SMOOTH = 811008;
+const vec2 WAYS[4] = vec2[4](vec2(1.0, 0.0), vec2(0.70710678, 0.70710678), vec2(0.0, 1.0), vec2(-0.70710678, 0.70710678));
+
+// A row of columns, each to be kept beside the next across.
+shared vec2 rows[64];
+
+// What grid `l`'s columns from `first` on hold at `at`, counted in columns.
+vec4 held(int first, int l, vec2 at) {
+    vec2 g = clamp(at, vec2(0.0), vec2(62.999));
+    ivec2 i = ivec2(g);
+    vec2 f = g - vec2(i);
+    int k = first + (l * 64 + i.y) * 64 + i.x;
+    return mix(mix(light[k], light[k + 1], f.x), mix(light[k + 64], light[k + 65], f.x), f.y);
+}
+
+// How thick smoke is along the light, in cells: an even layer has a twelfth of
+// its thickness squared as its heights' spread.
+float thickness(vec4 m) {
+    float middle = m.y / max(m.x, 0.000001);
+    return sqrt(max(12.0 * (m.z / max(m.x, 0.000001) - middle * middle), 1.0));
+}
+
+vec2 unpacked(float p) {
+    float high = floor(p / 4096.0);
+    return vec2(high, p - high * 4096.0) / 4095.0;
+}
+
+// The cosine between the light and the face of the bank at `at`, and which way of
+// the grid it climbs: how the middles of the columns `reach` to every side do.
+float slope(int first, int l, vec2 at, float here, float reach, out vec2 climb) {
+    vec2 climbs = vec2(0.0);
+    float counted = 0.0;
+    for (int k = 0; k < 4; k++) {
+        vec4 a = held(first, l, at + WAYS[k] * reach);
+        vec4 b = held(first, l, at - WAYS[k] * reach);
+        // Past the smoke's end there is no middle to climb to.
+        float both = min(min(a.x, b.x) / here, 1.0);
+        climbs += WAYS[k] * both * (a.y / max(a.x, 0.000001) - b.y / max(b.x, 0.000001)) / (2.0 * reach);
+        counted += both;
+    }
+    climbs /= max(0.5 * counted, 0.001);
+    climb = climbs / max(length(climbs), 0.000001);
+    return 1.0 / sqrt(1.0 + dot(climbs, climbs));
+}
+
+// The next wider grid's word for the place, mu and wide.
+vec2 wider(vec2 at) {
+    vec2 g = clamp(at, vec2(0.0), vec2(62.999));
+    ivec2 i = ivec2(g);
+    vec2 f = g - vec2(i);
+    int k = COLUMNS + ((level + 1) * 64 + i.y) * 64 + i.x;
+    vec4 a = light[k];
+    vec4 b = light[k + 64];
+    return mix(mix(unpacked(a.z), unpacked(a.w), f.x), mix(unpacked(b.z), unpacked(b.w), f.x), f.y);
+}
+
+// mu and wide of the smoke at column `at`.
+vec2 shape(vec2 at) {
+    vec4 here = held(SMOOTH, level, at);
+    if (here.x < 0.0005) { return vec2(1.0, 0.0); }
+    float thick = thickness(here);
+    vec2 climb;
+    float mu = slope(SMOOTH, level, at, here.x, clamp(0.3 * thick * here.w, 1.0, 12.0), climb);
+    // Rings that are round on the bank's face: its thickness through its faces,
+    // which is mu of that along the light, and shorter by mu again the way it
+    // climbs, for that way the grid sees it aslant.
+    vec2 aside[4];
+    for (int k = 0; k < 4; k++) { aside[k] = WAYS[k] - climb * dot(WAYS[k], climb) * (1.0 - mu); }
+    float near = max(0.75 * thick * mu, 1.0);
+    float wide = 0.0;
+    for (int ring = 1; ring <= 2; ring++) {
+        float sum = 0.0;
+        for (int k = 0; k < 4; k++) {
+            sum += min(held(SMOOTH, level, at + aside[k] * near * float(ring)).x, 1.5 * here.x) +
+                   min(held(SMOOTH, level, at - aside[k] * near * float(ring)).x, 1.5 * here.x);
+        }
+        wide += 0.5 * clamp((sum / (8.0 * here.x) - 0.4) / 0.3, 0.0, 1.0);
+    }
+    vec2 own = vec2(mu, wide);
+    if (level == 2) { return own; }
+    float to = low[level].w / low[level + 1].w;
+    vec2 first = (low[level].xy + 0.5 * low[level].w - low[level + 1].xy) / low[level + 1].w - 0.5;
+    float mine = here.x;
+    float whole = held(SMOOTH, level + 1, first + at * to).x;
+    for (int k = 0; k < 8; k++) {
+        vec2 there = at + WAYS[k & 3] * (k < 4 ? 2.0 : -2.0) * near;
+        if (all(greaterThan(there, vec2(-1.0))) && all(lessThan(there, vec2(64.0)))) { mine += held(SMOOTH, level, there).x; }
+        whole += held(SMOOTH, level + 1, first + there * to).x;
+    }
+    return mix(wider(first + at * to), own, smoothstep(0.7, 0.95, mine / max(whole, 0.000001)));
+}
+
+void main() {
+    ivec2 column = ivec2(gl_GlobalInvocationID.xy);
+    if (level == 3) {
+        int l = column.y / 64;
+        vec2 at = vec2(column.x, column.y - l * 64);
+        vec4 sum = light[LAID + column.y * 64 + column.x];
+        float thick = thickness(sum);
+        vec2 climb;
+        float mu = max(slope(LAID, l, at, max(sum.x, 0.000001), clamp(0.15 * thick, 1.5, 6.0), climb), 0.2);
+        for (int k = 0; k < 4; k++) {
+            for (int ring = 1; ring <= 2; ring++) {
+                vec2 aside = WAYS[k] * clamp(0.2 * float(ring) * thick * mu, 0.5, 8.0);
+                sum += held(LAID, l, at + aside) + held(LAID, l, at - aside);
+            }
+        }
+        light[SMOOTH + column.y * 64 + column.x] = vec4(sum.xyz / 17.0, mu);
+        return;
+    }
+    vec2 lies = shape(vec2(column));
+    rows[column.x] = vec2(light[level * 262144 + column.y * 64 + column.x].x,
+                          floor(lies.x * 4095.0 + 0.5) * 4096.0 + floor(lies.y * 4095.0 + 0.5));
+    barrier();
+    vec2 own = rows[column.x];
+    vec2 next = rows[min(column.x + 1, 63)];
+    light[COLUMNS + (level * 64 + column.y) * 64 + column.x] = vec4(own.x, next.x, own.y, next.y);
 }
 GLSL_END
 

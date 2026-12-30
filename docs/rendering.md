@@ -3842,14 +3842,25 @@ lamp; what other smoke stops of a lamp is in no grid. Flakes and drops, which ke
 their edges (`core.model_set_soft` below 0), are lit as before.
 `tests/test_smoke_energy.ae` adds it up and holds it to photons counted through
 banks 0.1 to 8 deep, and `tests/test_smoke_drawn.ae` holds what is drawn to them, a
-ball and a bank of 1,400 puffs. A wide flat bank with the sun high over
-it is the one shape left too dark, by up to a half (#2188): nothing leaves such a
-bank by its sides, and the smoke is not asked how wide it is.
+ball and banks of 1,400 puffs.
+
+How bright a thick cloud is goes by its shape too (#2188). Light sent on again
+and again leaves a round cloud on every side and a wide bank through its two
+faces alone, so under a high sun a bank of mist over a field is up to twice as
+bright as a round cloud as deep, and under a low one, whose light is spread over
+more of it, half as bright. The engine tells the two apart by the smoke itself:
+how the middles of the columns round a place climb says how the bank lies to the
+sun, and whether they hold as much one and a half times its thickness away says
+how wide it is. In between it is mixed: a bank as wide as it is thick is a
+cloud, one three times as wide more than halfway to a bank, and one six times as
+wide is one. No setting is needed, and none is there. What it does not do: smoke
+seen in a mirror's ray, and what a lamp lights, is always taken for a cloud.
 
 What stands before a place is one read of a grid. Each frame the particles are
 shared out among three grids of 64 cells a side, one in another before the eye, of
 0.5, 2 and 8 m a cell, whose third axis is the way to the sun; then what each cell
-stops is summed down its column. A particle stops as much as its
+stops is summed down its column, and once a column how the smoke there lies is
+worked out for all that ask. A particle stops as much as its
 picture hides at that place in its flipbook, keeps all of it wherever it stands
 between the cells, and is spread over no less than a cell and a half, so
 the shade does not jump from cell to cell as smoke drifts. The cost goes by the
