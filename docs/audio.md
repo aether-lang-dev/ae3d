@@ -54,7 +54,10 @@ wins, even when the listener stays on the same object.
 - **Doppler.** `f' = f (c - v_l.u) / (c - v_s.u)`, where `u` runs from the
   source to the listener, `c` is 343 m/s, and each velocity is its object's
   movement over the frame. `set_doppler` scales the shift (0 turns it off),
-  and the pitch is kept between half and double.
+  and the pitch is kept between half and double. A sound that starts takes
+  the lesser of its last two frames' speeds: a source kept for many short
+  sounds can be put anywhere and played in the same frame, and one that was
+  already going is pitched from its first frame.
 
 ### A separate stereo viewpoint
 
