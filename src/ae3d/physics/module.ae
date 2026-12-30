@@ -13225,7 +13225,8 @@ struct CharacterController {
     pushed_count: int
     lift: float                    // the object's origin above its feet: 0 for a figure whose origin is its feet
     driven: bool                   // something has moved it (character_move); until then the world stands it
-    world_only: bool               // an overlap query of the static world alone
+    world_only: bool               // a query of the static world alone
+    shoved: bool                   // a plane gathered is of something that moves
     owned: bool                    // made from a scene record: the world's to free
     ignore: ptr                    // *Ragdoll: its own figure's, not met (character_ignore)
     pass_ragdolls: bool            // every ragdoll's bodies passed, neither met nor pushed (character_pass_ragdolls)
@@ -13481,6 +13482,7 @@ character_plane_visitor(shape_id: ShapeId, results: PlaneResult[], count: int, c
             }
         }
         if taken {
+            if !c.shoved { c.shoved = dynamics.body_get_type(dynamics.shape_get_body(shape_id)) != dynamics.BODY_STATIC }
             planes[c.plane_count] = mover.collision_plane(plane, pushed_at_most(c, shape_id, plane.normal, results[i].point), true)
             c.plane_count = c.plane_count + 1
         }
@@ -13625,6 +13627,7 @@ character_cast_filter(shape_id: ShapeId, context: ptr) -> bool {
     if dynamics.shape_is_sensor(shape_id) { return false }
     if context == null { return true }
     c = context as *CharacterController
+    if c.world_only && dynamics.body_get_type(dynamics.shape_get_body(shape_id)) != dynamics.BODY_STATIC { return false }
     return !own_body(c, shape_id) && !driven_figure(c, shape_id) && !passed_ragdoll(c, shape_id) && !passed_object(c, shape_id)
 }
 
@@ -14526,6 +14529,7 @@ near_planes(c: *CharacterController, feet: Vec3) {
         // CHARACTER_PART's worth.
         least = c.near_gap[k] + CHARACTER_PART * c.step_seconds
         if least > 0.0 - CHARACTER_SOFT { least = 0.0 - CHARACTER_SOFT }
+        if gap < least { c.shoved = true }
         planes[c.plane_count] = mover.collision_plane(math.plane(way, 0.0 - (gap - least)), math.MAX_FLOAT, true)
         c.plane_count = c.plane_count + 1
         k = k + 1
@@ -14650,6 +14654,38 @@ character_carry(c: *CharacterController, velocity: Vec3, delta: float, landed: b
     if landed { c.velocity = core.vec3(c.velocity.x, 0.0, c.velocity.z) }
 }
 
+// Where the capsule at `feet` comes to by a push out of what it is in, out of
+// the planes just gathered. Out of the static world alone it is all of the
+// push. One by something that moves stops at the static world and slides along
+// it, as a move does: the planes hold only what the capsule touches already, and
+// between a body that comes on and a wall the solve gives way to both. A figure
+// beside a wall walked into by a kinematic body went into the wall at the body's
+// 3 m/s, and once its middle was past the face out of the far side (#2145). The
+// wall holds it now and the body goes on into the capsule, which nothing stops.
+pushed_out(c: *CharacterController, feet: Vec3, push: Vec3) -> Vec3 {
+    if !c.shoved || core.v3_len(push) < 0.0001 { return core.v3_add(feet, push) }
+    p = c.physics as *Physics
+    capsule = character_capsule(c)
+    filter = shape.default_query_filter()
+    at = feet
+    left = push
+    c.world_only = true
+    k = 0
+    while k < CHARACTER_ITERATIONS {
+        fraction = physics_world.cast_mover(p.world_id, at, capsule, left, filter, true, character_cast_filter, c as ptr)
+        at = core.v3_add(at, core.v3_mul(left, fraction))
+        c.plane_count = 0
+        physics_world.collide_mover(p.world_id, at, capsule, filter, character_plane_visitor, c as ptr)
+        out = mover.solve_planes(core.vec3(0.0, 0.0, 0.0), c.planes as CollisionPlane[], c.plane_count)
+        at = core.v3_add(at, out.delta)
+        left = mover.clip_vector(core.v3_mul(left, 1.0 - fraction), c.planes as CollisionPlane[], c.plane_count)
+        if core.v3_len(left) < 0.0001 { break }
+        k = k + 1
+    }
+    c.world_only = false
+    return at
+}
+
 character_step(c: *CharacterController, walk: Vec3, jump: float, delta: float) {
     p = c.physics as *Physics
     o = c.object as *GameObject
@@ -14696,6 +14732,7 @@ character_step(c: *CharacterController, walk: Vec3, jump: float, delta: float) {
         fraction = physics_world.cast_mover(p.world_id, feet, capsule, remaining, filter, true, character_cast_filter, c as ptr)
         feet = core.v3_add(feet, core.v3_mul(remaining, fraction))
         c.plane_count = 0
+        c.shoved = false
         c.pushing = true
         c.origin = feet
         physics_world.collide_mover(p.world_id, feet, capsule, filter, character_plane_visitor, c as ptr)
@@ -14703,10 +14740,11 @@ character_step(c: *CharacterController, walk: Vec3, jump: float, delta: float) {
         near_planes(c, feet)
         ledge_plane(c, feet)
         solved = mover.solve_planes(core.vec3(0.0, 0.0, 0.0), c.planes as CollisionPlane[], c.plane_count)
-        feet = core.v3_add(feet, solved.delta)
-        c.out = core.v3_add(c.out, solved.delta)
         remaining = mover.clip_vector(core.v3_mul(remaining, 1.0 - fraction), c.planes as CollisionPlane[], c.plane_count)
         c.velocity = mover.clip_vector(c.velocity, c.planes as CollisionPlane[], c.plane_count)
+        was = feet
+        feet = pushed_out(c, feet, solved.delta)
+        c.out = core.v3_add(c.out, core.v3_sub(feet, was))
         if core.v3_len(remaining) < 0.0001 { break }
         iteration = iteration + 1
     }
@@ -14764,12 +14802,13 @@ character_step(c: *CharacterController, walk: Vec3, jump: float, delta: float) {
     // capsule sat 10 mm into the upper, standing or landing: out of
     // whatever it ends in, by the planes it touches, as a move is.
     c.plane_count = 0
+    c.shoved = false
     c.origin = feet
     physics_world.collide_mover(p.world_id, feet, capsule, filter, character_plane_visitor, c as ptr)
     near_planes(c, feet)
     ledge_plane(c, feet)
     out = mover.solve_planes(core.vec3(0.0, 0.0, 0.0), c.planes as CollisionPlane[], c.plane_count)
-    feet = core.v3_add(feet, out.delta)
+    feet = pushed_out(c, feet, out.delta)
     behaviour.object_set_position(o, core.vec3(feet.x, feet.y + c.lift, feet.z))
 }
 

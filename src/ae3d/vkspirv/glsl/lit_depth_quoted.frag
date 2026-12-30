@@ -76,9 +76,10 @@ struct DrawMaterial {
     float rain;
     float reflection_limit;
     float grazing_loss;
+    vec2 sheet;
 };
 layout(std140, set = 0, binding = 0) uniform DrawBlock {
-    vec4 draw_unread[29];
+    vec4 draw_unread[30];
     DrawMaterial material;
     vec4 shading_unread[7];
     Cut cut;

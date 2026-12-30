@@ -126,7 +126,8 @@ way: `position`, `direction` (and its cone), `rate`, `life`, `speed`,
 `gravity`, `drag`, `size` (start and end), `colour` and its colour keys
 (`colour_over_life`, alias of `add_color_key`), `spin`, `stretch`, `seed`,
 `set_area` (a disc), `ground`, `burst`, and the look: `blend` (opaque, alpha,
-added), `glow`, `soft`, `texture` and its flipbook, `set_fire`, `set_heat`,
+added), `set_opacity` (a share of whatever alpha the particles have, for
+what fades them from outside), `glow`, `soft`, `texture` and its flipbook, `set_fire`, `set_heat`,
 `set_smoke`, `set_books` (the texture's frames are several flipbooks one after
 the other, and each particle plays one), `set_light`, `set_haze`, and two of
 the builder's: `size_vary(share)`, each its own size, up to that share larger
