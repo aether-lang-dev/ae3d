@@ -42,6 +42,8 @@ fi
 for t in test_beside_solids test_carried_box test_carried_load test_humanoid test_balance; do
     build tests/$t.ae $t && run $t.new $t A=1
 done
+run beside.mesh0 test_beside_solids AE3D_BESIDE_SCENE=0 AE3D_BS_MESH=1
+run beside.mesh1 test_beside_solids AE3D_BESIDE_SCENE=1 AE3D_BS_MESH=1
 grep -aHE "FAIL|checks passed|failure\(s\)" "$out"/*.txt | sed 's/.*parity-diag.//' | cut -c1-400 | head -300
 # The artifact is kept of a leg that fails alone.
 exit 1
