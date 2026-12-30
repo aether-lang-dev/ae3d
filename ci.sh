@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # A throwaway, not for merging: what the recording threads share, on the first Linux leg alone.
 [ "$(uname -s) ${AE3D_CI_SHARD:-}" = "Linux 0/6" ] || { echo "nothing to do on this runner"; exit 0; }
-export AE3D_HIDDEN=1 AE3D_AUDIO=0
+export AE3D_HIDDEN=1 AE3D_AUDIO=0 AE3D_BENCH_FRAMES=60
 out="${AE3D_PARITY_DUMP_FAILED:-parity-diag}"
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
