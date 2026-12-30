@@ -8,11 +8,17 @@
 - `ae3d.breakoff` uses it. No hull is baked in the step a part breaks in, and a
   part mounted on a part that is itself mounted on another goes along with
   them: it stayed on the car before. A dented part's hull is made from its mesh
-  in a later step, one part a step.
+  in a later step, one part a step in the whole process. Until then it collides
+  by the hull it had on the body.
 - A part let go free meets its body again once their colliders are clear of
   each other, not once the spheres round their models are. Only what is deep in
   the rest of the body is set apart: a part whose own pieces overlap no longer
   counts as that.
+- The body of a part that broke off has the frame of the body it left, not its
+  object's. Code that asks aephysics by `physics.rigidbody_body` for a place, a
+  turning, a local point or a mass centre reads that frame: use
+  `physics.rigidbody_position`, `rigidbody_rotation`, `rigidbody_world_point`,
+  `rigidbody_local_point` and `rigidbody_mass_data`, which go by the object's.
 - A part that breaks off is on the layer of the body it left, unless the game
   gave its object one (`physics.set_layer`). It was on layer 0 before.
 - A part's speed as it leaves is right for a model whose origin is not its
