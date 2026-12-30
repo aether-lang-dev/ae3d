@@ -384,6 +384,15 @@ validation_targets() {
         echo "$name"
     done
 }
+# A throwaway: a start's textures over the pool and its sections (#2169, #1392), one Linux leg.
+case "$(uname -s) $TIER:$SHARD" in
+    Linux*" suites:0/6") ;;
+    *) echo "nothing to do on this runner"; exit 0 ;;
+esac
+suite_sources() { for t in test_texture_lay test_start test_second_scene test_start_uploads test_clouds test_texture_swap test_texture_release test_texture_stream test_surface_maps test_ground_layers test_anisotropy test_mirror_pictures test_blocks test_decals test_pipeline_cache test_mesh_swap test_mesh_materials test_television test_engine_settings test_cluster_cut; do echo "tests/$t.ae"; done; }
+validation_targets() { for t in test_texture_lay test_start test_start_uploads test_second_scene; do echo $t; done; }
+benchmark_sources() { :; }
+
 
 if [ "${1:-}" = --list-validation ]; then
     if in_tier suites; then validation_targets "$(suite_sources)"; fi
@@ -1396,6 +1405,58 @@ if [ -s "$BUILD_DIR/runs" ]; then
 fi
 
 fi
+
+step "what the suites said"
+for t in test_start test_start_uploads test_texture_lay; do ./build/$t || true; done
+./build/test_clouds | grep -E "baked|pool"
+seed() {   # seed <name> <test> <file> <sed expression>...: the check fails without the rule
+    local name=$1 suite=$2 file=$3; shift 3
+    cp $file build/kept.txt
+    for x in "$@"; do sed -i "$x" $file; done
+    cmp -s $file build/kept.txt && fail "$name: nothing changed"
+    if ./build.sh tests/$suite.ae $name >build/$name.log 2>&1; then
+        if timeout 300 ./build/$name >build/$name.txt 2>&1; then fail "$name passed: $suite proves nothing of it"; else pass "$name fails, as it has to"; fi
+        grep -E "FAIL" build/$name.txt | head -8
+    else fail "$name (build)"; tail -n 20 build/$name.log; fi
+    cp build/kept.txt $file
+}
+step "each rule broken"
+L=src/ae3d/texturelay/module.ae; V=src/ae3d/vulkan/module.ae; D=src/ae3d/vkdevice/module.ae; E=src/ae3d/engine/module.ae; C=src/ae3d/cloudnoise/module.ae
+seed all_dropped test_texture_lay $V 's/ \&\& !strarr_has(kept, texturelay.source(l, j))//'
+seed no_bumps test_texture_lay $L 's/^        if l.bumps {$/        if false {/'
+seed one_by_one test_texture_lay $L 's/^    geometry.run_blocks(to - from, 1, .*$/    fill_some((\&f) as ptr, 0, to - from)/'
+seed never_let_go test_texture_lay $V 's/^    for k in 0..list.size(r.laid_textures) {.*$//'
+seed rough_lost test_texture_lay $L 's/^    l.rough = rough$/    l.rough = null as ptr/'
+seed swapped test_texture_lay $L 's/^    l.occlusion = occlusion$/    l.occlusion = rough/'
+seed own_scale test_clouds $C 's/\[0..size\]\[0\]$/[0..size][start]/'
+seed counted_twice test_start_uploads $D 's/^    return seconds() - counted$/    return seconds()/'
+seed no_first_frame test_start $E 's/^    if drawn { start_times_mark(e, "the first frame") } else/    if !drawn/'
+seed told_early test_start $E 's/^    if g_start_open || g_start_names == null { return 0 }$/    if g_start_names == null { return 0 }/'
+step "a start, before and after"
+OLD=build/old
+git fetch -q --depth 1 origin 0e4fef7d4b73891dbb87e0ecdd8c506544ef59de && git worktree add -q $OLD FETCH_HEAD && cp -r deps/. $OLD/deps/ && cp benchmarks/bench_start.ae $OLD/benchmarks/
+cp tests/noise_sum.ae $OLD/tests/
+if ./build.sh tests/noise_sum.ae noise_sum >build/ns.log 2>&1 && (cd $OLD && ./build.sh tests/noise_sum.ae noise_sum) >build/no.log 2>&1; then
+    is="$(./build/noise_sum)"; was="$($OLD/build/noise_sum)"; echo "$was / $is"
+    if [ -n "$is" ] && [ "$is" = "$was" ]; then pass "the clouds' bytes are those of before"; else fail "the clouds' bytes changed"; fi
+else fail "noise_sum (build)"; tail -n 20 build/ns.log build/no.log; fi
+nproc; free -m | head -2
+if ./build.sh benchmarks/bench_start.ae bench_start >build/bs.log 2>&1 && ./build.sh benchmarks/bench_texture_start.ae bench_texture_start >build/bt.log 2>&1 && (cd $OLD && ./build.sh benchmarks/bench_start.ae bench_start) >build/bo.log 2>&1; then
+    export AE3D_START_TIMES=1 AE3D_BENCH_MODELS=24 AE3D_BENCH_SIZE=1024 AE3D_AUDIO=0
+    unset AE3D_BENCH_FRAMES
+    ./build/bench_start >/dev/null 2>&1; cp build/bench_start_*.png $OLD/build/; (cd $OLD && ./build/bench_start >/dev/null 2>&1)
+    for round in 1 2 3; do
+        for jobs in 1 0; do
+            echo "-- round $round, AE3D_JOBS=$jobs, before"; (cd $OLD && AE3D_JOBS=$jobs timeout 300 ./build/bench_start | grep -vE "^$")
+            echo "-- round $round, AE3D_JOBS=$jobs, after"; AE3D_JOBS=$jobs timeout 300 ./build/bench_start | grep -vE "^$"
+        done
+    done
+    for jobs in 1 0; do AE3D_JOBS=$jobs timeout 600 ./build/bench_texture_start; done
+else fail "the benchmarks (build)"; tail -n 20 build/bs.log build/bt.log build/bo.log; fi
+printf 'ci: %d failure(s)\n' "$failures"
+[ "$failures" -eq 0 ]
+exit
+
 
 if in_tier suites; then
 step "Vulkan under the validation layer, synchronization included"
