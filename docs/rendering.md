@@ -2278,8 +2278,11 @@ they are without it (left) and with `AE3D_GLOSSY=1` (right).*
   the camera's place the most light, by the boxes of the models' materials that
   have an emissive colour (`ae3d.vkglows`, `ae3d.shaders.glows`). That ray and
   the lobe's own share the light between them, so the mean is what it was
-  (Veach and Guibas, 1995). A pixel whose lobe no lamp reaches sends none, and
-  a scene where nothing glows pays nothing.
+  (Veach and Guibas, 1995). A pixel whose lobe no lamp reaches sends none.
+  Where nothing glows, or with `engine.set_glow_rays(e, false)`
+  (`AE3D_GLOW_RAYS=0`, `quality_glow_rays` for a level), the draws are by the
+  [forms](#what-a-surface-leaves-alone-vulkan) of their pipelines without that
+  ray's code, for a pixel that sent none paid for the code all the same.
 - Of a coat and what is under it, the one that gives the eye the more is
   filtered. The other keeps the ray down the middle of its lobe.
 - Blended things (glass, smoke, streaks) are drawn over it as ever; their own
@@ -4829,13 +4832,14 @@ One pixel shader draws every surface: cut and wounded ones, layers, tiles laid
 by the world, coats, damage. Most surfaces have none of it, and still paid for
 the code: registers held for it, and a discard somewhere in it, which puts a
 pixel's depth off until the whole of it has run (#2115). So a pipeline has
-forms. A draw's switches are in six groups (`ae3d.shaders.lit`, `HELD_CUTS`,
+forms. A draw's switches are in seven groups (`ae3d.shaders.lit`, `HELD_CUTS`,
 `HELD_GROUND`, `HELD_COAT`, `HELD_DAMAGE`, and of the pixel shader that traces
-`HELD_RAYS` and `HELD_MIRROR`), and a draw that has a whole group off is drawn by
+`HELD_RAYS`, `HELD_MIRROR` and `HELD_GLOWS`), and a draw that has a whole group off is drawn by
 the form of its pipeline that takes those switches as off, by a specialization
 constant a group (`gpu.holds`). A surface rougher than the reflections' limit
-has the last one off, where nothing makes a pixel of it smoother (a map, water,
-a decal, a coat, a program's surface hook). The driver drops the code behind them;
+has the reflections off, where nothing makes a pixel of it smoother (a map, water,
+a decal, a coat, a program's surface hook), and the ray a glossy mirror sends at
+what glows is off where nothing in the scene does (#2125). The driver drops the code behind them;
 the picture is the same but for rounding: 97 of the 2.07 million pixels of
 `examples/race_track.ae` are 1 of 255 off. Over 2560 by 1440 pixels at 4 samples on an RTX
 4070 Ti (`benchmarks/bench_lit_pixel`) a matte surface goes from 0.43 ms to 0.21
