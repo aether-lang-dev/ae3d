@@ -642,7 +642,9 @@ not bodies at all but a model each, stepped with the world.
   a soaked road is `1 - (1 - a)^w` from one of wetness `w` (Beer and Lambert),
   a thin even mist ([before and after](images/spray-damp-road.webp)). `thins` in the look says how much of the missing water
   thins the puffs, 1 all of it; what it leaves makes them fewer, down to 0,
-  which costs less to draw on a damp road and shows them apart. The drops are mostly 0.1 mm and
+  which costs less to draw on a damp road and shows them apart. `carries`, 0.05, is
+  the least share of that water a puff has: at wetness 0.01 there are a fifth as
+  many puffs with 0.05 each. The drops are mostly 0.1 mm and
   under (TRL's spray studies; Weir, Strange and Heffley, FHWA 1978), the
   air's within 0.03 s (Stokes), so the spray is a mist that rises a metre
   or so, hangs in the wake and settles at 0.3 m/s: the car behind drives
