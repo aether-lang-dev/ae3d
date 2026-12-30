@@ -385,6 +385,15 @@ validation_targets() {
     done
 }
 
+# A throwaway: written meshes (#2031, #2030, #1647), one Linux leg.
+case "$(uname -s) $TIER:$SHARD" in
+    Linux*" suites:0/6") ;;
+    *) echo "nothing to do on this runner"; exit 0 ;;
+esac
+suite_sources() { for t in test_written_mesh test_vk_mesh test_velocity test_batching test_ray_shadows test_ray_occlusion test_gpu_lit test_lamp_shadows test_instance_lod test_second_scene test_start test_geometry test_device_memory test_gi test_view test_passes_apart test_backend_parity; do echo "tests/$t.ae"; done; }
+validation_targets() { for t in test_written_mesh test_velocity test_batching test_ray_shadows test_vk_mesh; do echo $t; done; }
+benchmark_sources() { :; }
+
 if [ "${1:-}" = --list-validation ]; then
     if in_tier suites; then validation_targets "$(suite_sources)"; fi
     exit 0
@@ -1397,6 +1406,95 @@ fi
 
 fi
 
+step "what the suites said"
+for t in test_written_mesh test_velocity test_ray_shadows; do
+    echo "== $t"
+    ./build/$t 2>&1 | grep -E "FAIL|SKIP|twenty|draw calls|one by one|traces|traced|owed|its own move|move it made|levels|same vertices|checks" | head -70
+done
+step "the new checks against the code before"
+R=src/ae3d/vulkan/module.ae; M=src/ae3d/vkmesh/module.ae
+old_code() { # NAME TEST FILE SCRIPT: TEST with FILE changed by SCRIPT, which has to fail
+    cp "$3" build/kept.txt
+    sed -i "$4" "$3"
+    if cmp -s "$3" build/kept.txt; then fail "$1 (nothing changed)"; return; fi
+    if ! ./build.sh tests/$2.ae "$1" >build/$1.log 2>&1; then
+        fail "$1 (build)"; tail -n 20 build/$1.log
+    elif ./build/$1 >build/$1.out 2>&1; then
+        fail "$1 passed: its checks prove nothing"
+    else
+        pass "$1 fails, as it has to"
+    fi
+    grep -E "FAIL|SKIP|checks" build/$1.out | head -20
+    cp build/kept.txt "$3"
+}
+old_code old_casters test_written_mesh $M 's/return shape.vertices != null || (shape.edited .*/return shape.vertices != null/'
+old_code old_scene test_written_mesh $R '/^batchable(/,/^}/s/if m.morph != null { return false }/if reshapes(m) { return false }/'
+old_code old_moves test_velocity $R '/^batchable(/,/^}/s/if m.morph != null { return false }/if reshapes(m) { return false }/'
+old_code no_places test_velocity $R 's/^    if first.vertices_moved { stage_last_places(first) }$//'
+old_code any_alike test_velocity $R 's/^    return !a.vertices_moved || (a.mesh == b.mesh .*/    return true/'
+old_code old_colours test_written_mesh $R 's/^    if vertex_coloured(first) { coloured = 1 }$//'
+old_code old_updates test_written_mesh $M 's/if g_written == null || !vkrays.traced() { return }/if g_written == null { return }/'
+old_code old_levels test_ray_shadows $R 's/lm, lm.vbo, mask, looks)/lm, lm.vbo, mask, probe_surface_of(m))/'
+step "what is let go of, one thread at a time"
+./build/test_device_memory
+V=src/ae3d/vkhost/module.ae
+cp $V build/kept.txt
+sed -i '/^    locked()$/d; /^    unlocked()$/d' $V
+if cmp -s $V build/kept.txt; then fail "old_list (nothing changed)"
+elif ! ./build.sh tests/test_device_memory.ae old_list >build/old_list.log 2>&1; then fail "old_list (build)"; tail -n 20 build/old_list.log
+else
+    failed=0
+    for n in 1 2 3 4 5; do timeout 120 ./build/old_list >build/old_list.out 2>&1 || { failed=$((failed + 1)); grep -aE "FAIL|checks" build/old_list.out; tail -n 2 build/old_list.out; }; done
+    if [ $failed = 0 ]; then fail "old_list passed five times: its check proves nothing"; else pass "old_list fails $failed times of 5, as it has to"; fi
+fi
+cp build/kept.txt $V
+for n in 1 2 3 4 5 6 7 8 9 10; do ./build/test_device_memory >build/again.out 2>&1 || { fail "run $n of ten"; grep -aE "FAIL" build/again.out; }; done
+step "the walk of a model's groups"
+cp $R build/kept.txt
+sed -i 's/    renderer_new, renderer_free, renderer_serial, probe_surfaces_summed,/    probe_surface_red, renderer_new, renderer_free, renderer_serial, probe_surfaces_summed,/' $R
+printf '\nprobe_surface_red(m: *Model) -> float {\n    s = probe_surface_of(m)\n    return s.albedo.x\n}\n' >> $R
+cat > tests/walk.ae <<'WALK'
+// What the walk of a model's groups costs a traced model (#1647): a throwaway's.
+import std.os
+import std.list
+import ae3d.core
+import ae3d.vulkan
+
+main() {
+    for groups in [0, 1, 4, 16] {
+        models = list.new()
+        i = 0
+        while i < 3000 {
+            m = core.model_new()
+            g = 0
+            while g < groups {
+                core.model_add_group(m, core.material_new("m"), g * 3, 3)
+                g = g + 1
+            }
+            list.add_raw(models, m as ptr)
+            i = i + 1
+        }
+        best = 1000000.0
+        turn = 0
+        total = 0.0
+        while turn < 20 {
+            started = os.now_monotonic_ns()
+            i = 0
+            while i < 3000 {
+                total = total + vulkan.probe_surface_red(list.get_raw(models, i) as *Model)
+                i = i + 1
+            }
+            took = ((os.now_monotonic_ns() - started) as float) / 3000.0
+            if took < best { best = took }
+            turn = turn + 1
+        }
+        println("== walk: ${groups} groups, ${best} ns a model, ${best * 3000.0 / 1000000.0} ms for 3000 (${total})")
+    }
+}
+
+WALK
+if AE3D_PROGRAM_CFLAGS=-O2 ./build.sh tests/walk.ae walk >build/walk.log 2>&1; then ./build/walk; else fail walk; tail -n 20 build/walk.log; fi
+cp build/kept.txt $R
 if in_tier suites; then
 step "Vulkan under the validation layer, synchronization included"
 . scripts/validation_layer.sh
@@ -1454,6 +1552,10 @@ done
 reporting=0
 
 fi
+
+printf 'ci: %d failure(s)\n' "$failures"
+[ "$failures" -eq 0 ]
+exit
 
 if in_tier suites && first_shard; then
 step "the probes' light over the ray suites"
