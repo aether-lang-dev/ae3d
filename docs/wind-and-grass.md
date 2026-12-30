@@ -157,7 +157,7 @@ grass.grass_field_free(e, f)
   they do in a wet road's film: lawns glisten toward a low sun. They are then
   lighter than ground of porosity 1. A third number says how rough that water is
   (0.4, a look and no measurement). Dry, nothing of it is worked out
-  (`tests/test_grass_wet.ae`). On a dense field: MEASURED.
+  (`tests/test_grass_wet.ae`).
 - **Levels of detail.** Cells of 2 m, 4 m and 8 m, each of 128 blades: four
   times fewer a square metre at each step out, each four times wider, so the
   clumps far off cover the ground the blades near do. A cell is drawn at the

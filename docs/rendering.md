@@ -3293,7 +3293,7 @@ stops, with nothing for the game to do but the depth. State the depth or a
 roughness that has the rain in it (`material_set_wet_roughness`), not both. A
 depth wets nothing: the scene's wetness, a game's own or the weather's, does.
 `tests/test_pool_waves.ae` holds the waves to that table and looks for any of them
-that comes again. On a card: MEASURED.
+that comes again.
 
 `engine.shelter_stats(e)` counts the tiles, how often one was placed, its still
 layer drawn and copied, and what moves drawn over it. `tests/test_shelter.ae`
@@ -3812,7 +3812,7 @@ What keeps the picture:
   is behind it, and else what is behind it keeps its own, as without.
 
 By itself it is done where it pays: where the clouds of a run would fill the
-picture FILL times over. `vulkan.renderer_set_small_clouds(r, mode)` asks for it
+picture three times over. `vulkan.renderer_set_small_clouds(r, mode)` asks for it
 never (`SMALL_CLOUDS_NEVER`) or always (`SMALL_CLOUDS_ALWAYS`), and
 `renderer_small_clouds_laid(r)` is how many runs the last frame laid. It is for
 clouds shaded by blocks (`core.model_set_shade_size` 2 or 4, what a soft cloud
@@ -3822,8 +3822,6 @@ frames go on, and until they are the clouds are drawn into the picture as before
 A view that is seen small, a mirror or a map, can state a coarser block for its
 clouds: `engine.engine_view_set_cloud_blocks(e, view, 4)` shades them once for 4
 by 4 of its pixels, whatever the models ask, and 0 goes back to theirs.
-
-MEASURED
 
 A CPU emitter moves its particles in the fixed step and writes them to its
 model once a frame, after the last of them (#1962), so a frame that holds three
