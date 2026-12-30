@@ -3265,6 +3265,36 @@ whole at any distance and slant.
 
 ![Lamps in standing water, still and in rain of 25 mm an hour](images/rain-rings.png)
 
+**Water that stands.** Those rings are all there is on a road's film. Where water
+stands deeper, rain raises longer waves too, 2 to 6 cm, which last and cross one
+another (#2201). A surface says how deep it is:
+
+```aether
+core.material_set_water_depth(puddle, 0.009)   // metres; 0, the default, says nothing
+core.model_set_water_depth(m, 0.009)           // of every material of a model
+```
+
+| Rain, mm an hour | No depth stated, far off | 3.5 mm | 9 mm | Deep |
+|---|---|---|---|---|
+| 10 | 0.14 | 0.25 | 0.34 | 0.39 |
+| 25 | 0.17 | 0.28 | 0.38 | 0.44 |
+| 50 | 0.20 | 0.31 | 0.42 | 0.49 |
+
+*How rough the water is once its waves are too small to be seen: the fourth root
+of their mean square slope.* The deep column is Craeye, Sobieski and Bliven's fit
+to measured ring waves (1997), as Balasubramaniam and Ruf quote it (Remote Sensing
+of Environment 239, 2020); their own paper was not read. The thin ones are worked
+out and not measured: the fit, less what the bed's drag takes of each wave after
+linear wave theory, over clean water. Dirt or oil on it would leave more.
+
+As the rings, a pixel shows what it can of the waves and has the rest as
+roughness. They come and go with the rain, so a puddle is a mirror again when it
+stops, with nothing for the game to do but the depth. State the depth or a
+roughness that has the rain in it (`material_set_wet_roughness`), not both. A
+depth wets nothing: the scene's wetness, a game's own or the weather's, does.
+`tests/test_pool_waves.ae` holds the waves to that table and looks for any of them
+that comes again. On a card: MEASURED.
+
 `engine.shelter_stats(e)` counts the tiles, how often one was placed, its still
 layer drawn and copied, and what moves drawn over it. `tests/test_shelter.ae`
 holds the tiles to their numbers, `tests/test_shelter_drawn.ae` the drop under a
@@ -4591,8 +4621,9 @@ a material state it together, and two that state different ones are two draws.
 The rain's rings (#2012) are not in the number: where it rains the shader adds
 their slopes to whatever is stated, those too small for the picture as
 roughness, to the fourth power 0.00075 at 25 mm an hour and in proportion to
-the rate. **State what the water has without its rings**: what the drops churn
-up besides, the wind, a car that has just gone through. A number measured with
+the rate; and where a depth is stated, the waves of water that stands (below the
+rings, "Water that stands"). **State what the water has without them**: the wind,
+a car that has just gone through. A number measured with
 all of the rain in it has the rings twice, which is little on churned water
 (at 50 mm an hour 0.31 is drawn as 0.32 and 0.42 as 0.425) and much on still
 water (0.08 as 0.2). To take them out, state the fourth root of its fourth
