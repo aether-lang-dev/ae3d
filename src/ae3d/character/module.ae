@@ -16062,6 +16062,9 @@ character_fixed(state: ptr, e: *Engine, dt: float) {
     c = state as *Character
     c.rest.out = false
     if posed_for(c) { animator.keep_posed(c.animator as *Animator) }
+    // On the ground, or getting up from it, its body is what the others meet
+    // and not a capsule standing where it was struck (#996).
+    if c.capsule != null { physics.character_set_down(c.capsule as *CharacterController, on_ground(c)) }
     if c.up_planning {
         if c.dead {
             c.up_planning = false
@@ -16438,6 +16441,66 @@ lying_near(other: *Character, here: Vec3, going: float, r_mine: float, near: flo
     return count
 }
 
+// The most points a figure that lies by its capsule's length is read at.
+const LENGTH_MOST = 12
+
+// The points figure `other` is steered round at: 1, its capsule, for one that
+// stands; for one lying down of its own (physics.character_set_lying: prone,
+// crawling), its length from end to end, no further apart than its capsule's
+// radius: circles of that radius and a walker's own so far apart leave 2 cm of
+// the line's side uncovered between them.
+length_points(other: *Character) -> int {
+    if other.capsule == null { return 1 }
+    cap = other.capsule as *CharacterController
+    aft, fore = physics.character_lying_ends(cap)
+    r = physics.character_radius(cap)
+    if fore - aft < 0.001 || r <= 0.0 { return 1 }
+    n = ((fore - aft) / r) as int + 2
+    if n > LENGTH_MOST { n = LENGTH_MOST }
+    return n
+}
+
+// `other`'s length as steer's neighbours from `n` on, one group: the count
+// after them, each going on as it goes now. Read as a body lying is
+// (lying_near), crawling too: on its front it goes nowhere out of a walker's
+// way, so the whole turn is the walker's, and round it is a way round an end.
+length_near(other: *Character, here: Vec3, going: float, r_mine: float, near: float[], groups: int[], stills: int[], n: int, group: int) -> int {
+    cap = other.capsule as *CharacterController
+    if !physics.character_solid(cap) { return n }
+    v = physics.character_velocity(cap)
+    speed = core.sqrt_of(v.x * v.x + v.z * v.z)
+    at = behaviour.object_position(other.object as *GameObject)
+    way, _lying = physics.character_lying(cap)
+    aft, fore = physics.character_lying_ends(cap)
+    points = length_points(other)
+    reach = r_mine + physics.character_radius(cap) + AVOID_ROOM
+    closing = (going + speed) * AVOID_HORIZON + reach
+    count = n
+    k = 0
+    while k < points {
+        along = aft + (fore - aft) * (k as float) / ((points - 1) as float)
+        dx = at.x + way.x * along - here.x
+        dz = at.z + way.z * along - here.z
+        if dx * dx + dz * dz < closing * closing {
+            row = count * AVOID_STRIDE
+            groups[count] = group
+            stills[count] = 1
+            near[row] = reach
+            near[row + 1] = dx
+            near[row + 2] = dz
+            j = 0
+            while j < AVOID_SAMPLES {
+                near[row + 3 + j * 2] = dx + v.x * ((j + 1) as float) * AVOID_DT
+                near[row + 4 + j * 2] = dz + v.z * ((j + 1) as float) * AVOID_DT
+                j = j + 1
+            }
+            count = count + 1
+        }
+        k = k + 1
+    }
+    return count
+}
+
 // The velocity a standing figure is asked: none, or, with somebody on the
 // ground under it or close beside another who stands, a step out from there
 // (#1234, #1938). steer turns the way a
@@ -16561,7 +16624,7 @@ room_near(c: *Character, other: *Character, here: Vec3) -> bool {
 room_beside(c: *Character, other: *Character, here: Vec3) -> bool {
     if !c.walked || other == c || other.engine != c.engine || other.capsule == null || on_ground(other) { return false }
     if !physics.character_solid(other.capsule as *CharacterController) || core.v3_len(mover.velocity(other.mover as *Mover)) > ROOM_PACE { return false }
-    at = behaviour.object_position(other.object as *GameObject)
+    at = stood_at(other, here)
     reach = room_apart(c.capsule as *CharacterController, other)
     dx = at.x - here.x
     dz = at.z - here.z
@@ -16572,9 +16635,20 @@ room_apart(mine: *CharacterController, other: *Character) -> float {
     return physics.character_radius(mine) + physics.character_radius(other.capsule as *CharacterController) + ROOM_APART
 }
 
+// Where `other` is beside `here`: its feet, or the nearest place of its length
+// where it lies down of its own (physics.character_set_lying).
+stood_at(other: *Character, here: Vec3) -> Vec3 {
+    at = behaviour.object_position(other.object as *GameObject)
+    way, lying = physics.character_lying(other.capsule as *CharacterController)
+    if !lying { return at }
+    aft, fore = physics.character_lying_ends(other.capsule as *CharacterController)
+    along = core.clampf(way.x * (here.x - at.x) + way.z * (here.z - at.z), aft, fore)
+    return core.vec3(at.x + way.x * along, at.y, at.z + way.z * along)
+}
+
 // `other`, standing, as one of steer's neighbours at `n`: the count after it.
 standing_near(other: *Character, here: Vec3, reach: float, near: float[], groups: int[], stills: int[], n: int) -> int {
-    at = behaviour.object_position(other.object as *GameObject)
+    at = stood_at(other, here)
     row = n * AVOID_STRIDE
     groups[n] = 0
     stills[n] = 1
@@ -16847,13 +16921,14 @@ steer(c: *Character, asked: Vec3, dt: float, over: int) -> Vec3 {
     if people { count = list.size(g_people) }
     // A standing neighbour contributes one path. Only a figure on
     // the ground can contribute the full set of bone samples. Size
-    // the rows before taking pointers into them for the worker pool.
+    // the rows before taking pointers into them for the worker pool. One that
+    // lies by its own capsule's length contributes that many (length_points).
     most = count + bodies * (OBSTACLE_POINTS + 4) + RIM_MOST + 1
     person = 0
     while person < count {
         candidate = list.get_raw(g_people, person) as *Character
-        if candidate != c && candidate.engine == c.engine && on_ground(candidate) {
-            most = most + LYING_MOST - 1
+        if candidate != c && candidate.engine == c.engine {
+            if on_ground(candidate) { most = most + LYING_MOST - 1 } else { most = most + length_points(candidate) - 1 }
         }
         person = person + 1
     }
@@ -16871,6 +16946,8 @@ steer(c: *Character, asked: Vec3, dt: float, over: int) -> Vec3 {
         other = list.get_raw(g_people, i) as *Character
         if other != c && other.engine == c.engine && on_ground(other) {
             n = lying_near(other, here, going, r_mine, near, groups, stills, n, i)
+        } else if other != c && other.engine == c.engine && other.capsule != null && !other.paused && length_points(other) > 1 {
+            n = length_near(other, here, going, r_mine, near, groups, stills, n, i)
         } else if other != c && other.engine == c.engine && other.capsule != null && !other.paused {
             cap = other.capsule as *CharacterController
             there = behaviour.object_position(other.object as *GameObject)

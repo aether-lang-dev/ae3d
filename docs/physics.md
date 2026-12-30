@@ -1423,16 +1423,28 @@ down. The thing's own collider is let through with `character_pass_object`.
 takes one through a door, and walks and turns it at people.
 
 So is the length of a figure that lies:
-`character_set_lying(controller, ahead, behind)` adds a capsule along the
+`character_set_lying(controller, ahead, behind, way)` adds a capsule along the
 ground, as wide as its own and that many metres before and behind the feet, the
-way the object faces. Its ends go with the ground under them, up a slope it
-could walk, and over nothing higher than its step. 0 and 0: it stands.
+way the object faces unless `way`, in the object's own axes, says another. Its
+ends go with the ground under them, up a slope it could walk, and over nothing
+higher than its step. 0 and 0: it stands. The other solid characters meet it
+from end to end, and [`ae3d.character`](motion/character.md)'s steering goes
+round its ends.
 `character_lying_room(controller, ahead, behind, height, step)` asks whether
 there is room for that before it lies down, as `character_room` asks before it
 stands up, and `character_ground_along(controller, offset)` says how high over
 its feet the ground is that far off, for a figure put down there.
 [`ae3d.stance`](motion/character.md) uses all three, and
 `tests/test_prone_room.ae` holds them.
+
+A figure let go to its ragdoll leaves its capsule standing where it was struck.
+`character_set_down(controller, true)` has the other solid characters meet its
+body instead: a line from the head through the pelvis and on along the legs,
+where the bodies are and as they go. As the trunk comes up the line shortens and
+widens to the capsule's radius, so one that gets up takes the room it will stand
+in as it rises. `ae3d.character` says so of its own figures, knocked down, dead
+or getting up. `tests/test_lying_people.ae` walks people at one who lies, round
+one, and through where one was struck.
 
 The mover is Box3D's, driven the way its documentation lays out (`reference/box3d/docs/character.md` in aephysics):
 - cast the capsule along what is left of the move and move as far as the world allows;
