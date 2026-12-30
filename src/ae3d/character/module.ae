@@ -37,6 +37,7 @@ import std.mem
 import std.os
 import std.string
 import ae3d.core
+import ae3d.fdlibm
 import ae3d.engine
 import ae3d.profiler
 import ae3d.behaviour
@@ -68,7 +69,7 @@ exports (
     asks,
     gaits_prepare, gaits_prepare_many, fitted_takes,
     Character, Gaits, gaits, gaits_set, gaits_add_stop, gaits_add_fast, FAST_MOST, gaits_fast_count, gaits_stop_count, gaits_stop_chosen, gaits_stop_path, STOPS_MOST, gaits_free, gaits_ready, gaits_to, gaits_of, gaits_batch, GAITS_OVER, GAIT_FW, GAIT_BW, GAIT_SW, GAIT_FR, GAIT_BR, GAIT_SR, GAIT_START, GAIT_STOP, GAIT_STAND,
-    humanoid, humanoid_from_scene, graphed, graphed_from_scene, graph_of, character_free, rest_unseen, rest_standing, at_rest, joints_once, capsule_off, match_add, matching, use_takes, use_prepare, slot_takes_shared, use, use_on, use_slot, leave, using, pause, resume, paused, seated, use_phase, use_contact, use_enter_state,
+    humanoid, humanoid_from_scene, graphed, graphed_from_scene, graph_of, character_free, rest_unseen, rest_standing, at_rest, step_seconds, STEP_SECONDS, joints_once, capsule_off, match_add, matching, use_takes, use_prepare, slot_takes_shared, use, use_on, use_slot, leave, using, pause, resume, paused, seated, use_phase, use_contact, use_enter_state,
     USE_NONE, USE_GO, USE_TURN, USE_ENTER, USE_LOOP, USE_EXIT, move, look, look_ahead, look_free, aim, aim_off, aims, keep_place,
     act, act_stop, acting, ACT_OUT, swing, get_up_add, get_up_add_take, GetUps, get_ups, get_ups_add, get_ups_use, get_ups_free, get_up, get_up_waiting, room_to_rise, get_up_count, get_up_longest, get_up_state, get_up_cost, GetUpReport, get_up_report, get_up_step_cost, get_up_lift_end, get_up_plan, get_up_pops, get_up_hips, elbow_lifted_out, LIES_UP, LIES_DOWN, LIES_LEFT, LIES_RIGHT, set_avoidance, avoiding, obstacle_add, obstacle_remove, OBSTACLE_POINTS, set_ledges, project_goal, GoalProjection, goal_projection, hit, physical, physanim_of, body_mass, laden_pace, LOAD_SLOW, hurt_pace, hurt, HURT_SLOW, HURT_FASTEST, animator_of, mover_of, feet_of, object_of, idle_state, move_state, standing, error,
     jump_takes, jump, falling, landed, land_speed, set_landing, LAND_NONE, LAND_SOFT, LAND_HARD, LAND_ROLL, LAND_LIMP, SOFT_FALL, HARD_FALL, ROLL_FALL,
@@ -262,6 +263,7 @@ struct Character {
     crouch_depth: float            // a hard landing's compression, metres (crouch_step), and seconds into it
     crouch_t: float
     rest: *Rest                    // what it stood as when a step last left it as it was (rest_holds)
+    pace: float                    // seconds between two of its own steps at most (step_seconds)
 }
 
 var g_error: string = ""
@@ -302,6 +304,12 @@ struct Gaits {
     room: int
     users: int                     // characters made on its takes and not yet freed
     released: bool                 // let go of by the game (gaits_free): freed with its last user
+    // How its actor carries the head standing (pose.set_head_level), read off
+    // the stand (gait_head), and the skeleton it is for: its rest's CRC-32.
+    neck_down: float
+    head_down: float
+    head_known: bool
+    head_rest: long
 }
 
 // The takes a character's gaits come to (make_gait_takes), in order: the
@@ -1037,11 +1045,33 @@ gait_input(g: *Gaits, path: string) -> *GaitSource {
         saved = heap.new(GaitSource)
         saved.take = bvh.take(c, path, 0, 0 - 1) as ptr
         saved.rig = bvh.capture_free_keep_rig(c) as ptr
+        gait_head(g, saved, path)
     }
     saved.path = string.keep(path)
     saved.next = g.inputs
     g.inputs = saved as ptr
     return saved
+}
+
+// The capture's rig told how its actor carries the head (pose.set_head_level):
+// read off the set's stand where it stands calmest, the cut the stand plays,
+// and given to every capture of the same skeleton. The stand is read first,
+// before any gait (gait_inputs, make_gait_takes). A capture of another actor
+// is left as it is.
+gait_head(g: *Gaits, input: *GaitSource, path: string) {
+    r = input.rig as *pose.Rig
+    t = input.take as *Take
+    if r == null || t == null { return }
+    rest = checksum.crc32(0 as long, pose.rest(r), pose.size(r) * 8)
+    if path == gait_path(g, GAIT_STAND) {
+        calm = clips.calmest(t, r, STAND_SECONDS)
+        neck, head, known = retarget.head_pitches(r, t, (calm * clips.rate(t)) as int, ((calm + STAND_SECONDS) * clips.rate(t)) as int)
+        g.neck_down = neck
+        g.head_down = head
+        g.head_known = known
+        g.head_rest = rest
+    }
+    if g.head_known && g.head_rest == rest { pose.set_head_level(r, g.neck_down, g.head_down) }
 }
 
 gait_target(g: *Gaits, r: *pose.Rig, path: string) -> *Take {
@@ -1172,6 +1202,7 @@ make_humanoid(e: *Engine, o: *GameObject, path: string, g: *Gaits, scale: float)
     r = animator.rig(a)
     c = heap.new(Character)
     c.rest = rest_new()
+    c.pace = STEP_SECONDS
     c.object = o as ptr
     c.animator = a as ptr
     c.aim = 0 - 1
@@ -3578,6 +3609,11 @@ get_up_try(c: *Character, m: *Motion, blend: float, looking: bool) -> int {
         return state
     }
     looked_first = ch.looking
+    if core.env_int("AE3D_CT", 0) == 1 {
+        their = near_new(c)
+        println("ci:   chose at ${behaviour.object_position(c.object as *GameObject).x} ${behaviour.object_position(c.object as *GameObject).z}: found ${ch.found} state ${state} into ${into} cost ${ch.best_cost} (nearest ${ch.nearest}) turned ${extra} laid off ${c.up_shift.x} ${c.up_shift.z}, ${ch.turn} turns ${ch.ring} rings; told first ${!looked_first} waited ${c.up_waited}; near: ${their.count} bodies' parts, ${their.riser_n} ways")
+        near_free(their)
+    }
     heap.free(ch)
     c.up_choice = null
     c.up_into = into
@@ -5418,14 +5454,18 @@ gives_way(c: *Character, pl: *Planned) -> bool {
     other = person_of(pl.clear_into)
     if other == null || other == c { return false }
     if other.up_waiting { return !other.up_blocked }
-    if lies_held(other) && way_prior(other, c) { return true }
-    if core.env_int("AE3D_PL", 0) == 2 && other.up_planning && !other.up_gives { return true }
+    if lies_planned(other) && !other.up_gives { return way_prior(other, c) }
     return other.up_gives && !gives_to(other, c)
 }
 
-// Whether `other`, its get-up planned, is held at its start while its way
-// crosses another's (plan_continue's up_yield).
-lies_held(other: *Character) -> bool { return other.up_planning && other.up_yield && core.env_int("AE3D_PL", 0) > 0 }
+// AE3D_PL 1: whether `other`, its get-up planned, is held at its start while
+// its way crosses another's (plan_continue's up_yield); 2 and 3: whether it is
+// planned and has not begun to rise.
+lies_planned(other: *Character) -> bool {
+    mode = core.env_int("AE3D_PL", 0)
+    if mode == 0 || !other.up_planning { return false }
+    return mode > 1 || other.up_yield
+}
 
 // The person whose ragdoll `body` is, or null.
 person_of(body: ptr) -> *Character {
@@ -5460,7 +5500,7 @@ giver_near(c: *Character) -> bool {
     i = 0
     while i < list.size(g_people) {
         other = list.get_raw(g_people, i) as *Character
-        if other != c && other.engine == c.engine && (other.up_gives || lies_held(other)) {
+        if other != c && other.engine == c.engine && (other.up_gives || lies_planned(other)) {
             there = behaviour.object_position(other.object as *GameObject)
             if core.v3_len(flat_of(core.v3_sub(there, here))) < NEAR_REACH * 2.0 { return true }
         }
@@ -13572,10 +13612,10 @@ near_new(c: *Character) -> *Near {
                 apart = core.v3_len(flat_of(core.v3_sub(there, here)))
                 if other.physanim == null {
                     if apart < NEAR_REACH * 2.0 && n.count < NEAR_MOST { near_upright(n, other) }
-                } else if other.up_gives || (published && lies_held(other)) || (other.up_planning && published && way_prior(c, other)) {
+                } else if other.up_gives || (core.env_int("AE3D_PL", 0) == 1 && lies_planned(other)) || (other.up_planning && published && way_prior(c, other)) {
                     // Its bodies, gathered with the rest, stay.
                 } else if other.acting && other.getting_up && !other.up_waiting && other.up_index >= 0 && apart < NEAR_REACH * 2.0 && n.riser_n < RISERS_MOST {
-                    near_riser(n, other)
+                    near_riser(n, other, core.env_int("AE3D_PL", 0) > 1 && lies_planned(other))
                 }
             }
             i = i + 1
@@ -13609,7 +13649,7 @@ near_upright(n: *Near, other: *Character) {
 
 // A figure getting up as its way ahead: its bodies dropped from the
 // capsules, its time into the get-up and its parts' thickness kept.
-near_riser(n: *Near, other: *Character) {
+near_riser(n: *Near, other: *Character, lies_there: bool) {
     body = physanim.ragdoll_of(other.physanim as *Physanim)
     rag = body as ptr
     caps = (n.caps as float[])[0..NEAR_MOST * physics.CAPSULE_STRIDE]
@@ -13617,7 +13657,7 @@ near_riser(n: *Near, other: *Character) {
     kept = 0
     i = 0
     while i < n.count {
-        if owners[i] != rag {
+        if lies_there || owners[i] != rag {
             if kept != i {
                 f = 0
                 while f < physics.CAPSULE_STRIDE {
@@ -14919,7 +14959,7 @@ const USE_TURN_PACE = 1.5708
 // squaring its feet before it is taken as having none to square (#1491). None
 // where both already stand as its stand has them (stands_square).
 const USE_FACED_LOOK = 0.05
-// Seconds past its turn a use waits for a step still in the air to land
+// Seconds past its turn a use waits for a foot still in the air to land
 // before it enters all the same: a step is 0.28 to 0.4 s, so one under way
 // lands well inside it, and feet that step and step again cannot hold a
 // figure out of its slot.
@@ -15681,10 +15721,16 @@ use_step(c: *Character, dt: float) -> bool {
         // And its feet down (#1499): the walk's last step still in the
         // air as it was reached, its use began and the step landed after,
         // the toes 44.6 mm on in the 1.5 s it stood there (test_go_to,
-        // ahead). Up to USE_LAND_WAIT.
+        // ahead). A run's last stride is the gait's own and no step of the
+        // feet's: its body stood on the spot with the other foot 9 cm up,
+        // was taken as there, and the toes went 42 mm as it came down. So
+        // each foot held to the ground, where feet are held at all. Up to
+        // USE_LAND_WAIT.
         landed = true
         if c.feet != null && c.use_t < least + USE_LAND_WAIT {
-            landed = !ikrig.feet_stepping(c.feet as *Feet, 0) && !ikrig.feet_stepping(c.feet as *Feet, 1)
+            on = c.feet as *Feet
+            landed = !ikrig.feet_stepping(on, 0) && !ikrig.feet_stepping(on, 1)
+            if on.lock && landed { landed = ikrig.feet_locked(on, 0) && ikrig.feet_locked(on, 1) }
         }
         if off < need && c.use_t > least && landed && !ikrig.feet_turn_busy(c.feet as *Feet) {
             // Its turn done and its turns on the spot free again. Left on
@@ -15912,12 +15958,50 @@ rest_standing(c: *Character, on: bool) {
 at_rest(c: *Character) -> bool { return c != null && c.rest.out }
 
 // Whether a step could leave it as it was: it stands and does nothing that
-// takes its time. Steps that a pose, a take or a clock decides are never
-// left out: of these its struct says nothing when they end.
-rest_may(c: *Character) -> bool {
-    if c.rest.off || c.use_phase != USE_NONE || c.acting || c.getting_up || c.knocked || c.dead || c.staggering || c.rooming { return false }
+// takes its time (paced). Steps that a pose, a take or a clock decides are
+// never left out: of these its struct says nothing when they end.
+stands(c: *Character) -> bool {
+    return paced(c) && !c.rooming && mover.still(c.mover as *Mover) && animator.favour_done(c.animator as *Animator)
+}
+
+rest_may(c: *Character) -> bool { return !c.rest.off && stands(c) }
+
+// Whether it goes by its mover alone, and does nothing that a pose or a take
+// decides from one step to the next: a use, an act, a jump or a fall, a
+// stagger, a landing's dip, a change of gaits waiting for its footfall.
+paced(c: *Character) -> bool {
+    if c.use_phase != USE_NONE || c.acting || c.getting_up || c.knocked || c.dead || c.staggering { return false }
     if c.air != AIR_NONE || c.crouch_depth > 0.0 || c.gaits_next != null || c.matcher >= 0 { return false }
-    return mover.still(c.mover as *Mover) && animator.favour_done(c.animator as *Animator)
+    return mover.paced(c.mover as *Mover)
+}
+
+// Seconds between two steps of a figure's own, unless it is told otherwise
+// (step_seconds): a 60th, the step its springs, its steering and its feet
+// were made at.
+const STEP_SECONDS = 0.016666666666666666
+
+// The most seconds between two of `c`'s own steps, STEP_SECONDS as made: its
+// mover, its steering and the rest of its step are worked out once in as many
+// of the world's steps as go into them, and it is moved over those in equal
+// shares (#2197). A world of 120 steps a second steps its people 60 times,
+// one of 60 as before; 0 steps them at each of the world's. Only of one who
+// walks, runs or turns: a use, an act, a jump, a stagger step at each of the
+// world's, and so does one that stands until a step changes nothing of it
+// (at_rest), so that what touches it is answered in the step it does.
+step_seconds(c: *Character, seconds: float) {
+    if c != null { c.pace = seconds }
+}
+
+// How many of the world's steps, `dt` seconds each, its own step now is for.
+// The people take turns by their place among them (people_slot), so a world
+// step carries its share of them and not all, and each comes round to the
+// same steps of the world whenever it set off: one that sets off between
+// takes a shorter step to its turn.
+steps_over(c: *Character, dt: float) -> int {
+    if dt <= 0.0 || stands(c) || !paced(c) { return 1 }
+    most = (c.pace / dt + 0.01) as int
+    if most <= 1 { return 1 }
+    return most - (up_step(c) + people_slot(c)) % most
 }
 
 // What is about it (physics.character_about), and of the people near what
@@ -16042,11 +16126,24 @@ character_fixed(state: ptr, e: *Engine, dt: float) {
     o = c.object as *GameObject
     at = behaviour.object_position(o)
     clock = animator.profile_now()
+    if mover.gliding(m) {
+        if paced(c) && mover.glide(m) {
+            clock = animator.profile_add(animator.PROF_MOVER, clock)
+            gaze_step(c, at)
+            animator.profile_add(animator.PROF_CHARACTER, clock)
+            return
+        }
+        mover.glide_end(m)
+    }
     if rest_holds(c) {
         gaze_step(c, at)
         animator.profile_add(animator.PROF_CHARACTER, clock)
         return
     }
+    // From here on `dt` is the seconds this step of its own carries, `over`
+    // of the world's steps.
+    over = steps_over(c, dt)
+    dt = dt * (over as float)
     if c.matcher >= 0 && !c.match_built { match_start(c) }
     gaits_step(c)
     using_now = use_step(c, dt) || act_step(c)
@@ -16077,12 +16174,12 @@ character_fixed(state: ptr, e: *Engine, dt: float) {
         }
         clock = animator.profile_add(animator.PROF_CHARACTER, clock)
         steered = asked
-        if !c.rooming { steered = steer(c, asked) }
+        if !c.rooming { steered = steer(c, asked, dt, over) }
         clock = animator.profile_add(animator.PROF_STEER, clock)
         mover.mean(m, core.v3_len(asked) > mover.MOVING)
         mover.ask(m, steered)
         animator.favour_step(a, dt)
-        mover.step(m, dt)
+        mover.step(m, dt, over)
         // Its feet told whether the capsule is held back (ikrig: a foot left
         // far behind the clip then steps there as far takes, #977).
         if c.feet != null { ikrig.feet_set_held(c.feet as *Feet, mover.held_back(m)) }
@@ -16231,8 +16328,17 @@ const AVOID_MEET = 1.2
 const AVOID_RIGHT = 0.02
 // And what leaving the way it chose last step costs (a whole turn: AVOID_KEEP).
 const AVOID_KEEP = 0.6
-// The share of the way to its new choice a steered velocity goes each step.
+// The share of the way to its new choice a steered velocity goes in a 60th
+// of a second (avoid_share). Taken at each step whatever its length, a
+// walker turned twice as fast in a world of 120 steps a second (#2200).
 const AVOID_EASE = 0.12
+
+// The same for a step of `dt` seconds.
+avoid_share(dt: float) -> float {
+    sixtieths = dt * 60.0
+    if sixtieths == 1.0 { return AVOID_EASE }
+    return 1.0 - fdlibm.exp(sixtieths * fdlibm.log(1.0 - AVOID_EASE))
+}
 // Seconds of its going within which a body lying is met at once: its way
 // taken without easing (steer). Half a second, a person's step and its
 // reaction to what is underfoot.
@@ -16741,7 +16847,7 @@ people_remove(c: *Character) {
 // turns along the edge or stops short of it, as an AI on UE's navmesh keeps
 // to it. Its capsule's keeping to the ground is the last word, stopping it
 // at the edge as a wall does; the steering keeps it from coming to that.
-steer(c: *Character, asked: Vec3) -> Vec3 {
+steer(c: *Character, asked: Vec3, dt: float, over: int) -> Vec3 {
     speed = core.sqrt_of(asked.x * asked.x + asked.z * asked.z)
     if speed < 0.05 || c.capsule == null || c.mover == null { return asked }
     mine = c.capsule as *CharacterController
@@ -16755,8 +16861,8 @@ steer(c: *Character, asked: Vec3) -> Vec3 {
     if !people && bodies == 0 && !ledges { return asked }
     // Between its weighings (steer_due) it keeps the way the last chose,
     // eased toward it as each step eases.
-    if c.steered_known && !steer_due(c, asked) {
-        if !c.steer_stop { c.steered = core.v3_lerp(c.steered, c.steer_goal, AVOID_EASE) }
+    if c.steered_known && !steer_due(c, asked, dt, over) {
+        if !c.steer_stop { c.steered = core.v3_lerp(c.steered, c.steer_goal, avoid_share(dt)) }
         return c.steered
     }
     m = c.mover as *Mover
@@ -16858,7 +16964,7 @@ steer(c: *Character, asked: Vec3) -> Vec3 {
     // The moving neighbours' ways ahead (mover.path_on: doing as each
     // does), each its own row, over the job pool (ahead_block).
     if n > 0 {
-        pass = AheadPass { near: near as ptr, movers: movers as ptr }
+        pass = AheadPass { near: near as ptr, movers: movers as ptr, now: up_step(c) }
         jobs.parallel_for(ahead_block, n, AHEAD_GRAIN, (&pass) as ptr)
     }
     free(movers as ptr)
@@ -16872,7 +16978,7 @@ steer(c: *Character, asked: Vec3) -> Vec3 {
     }
     // Where it goes doing as it does, and where each way would take it.
     base = (calloc(AVOID_SAMPLES * 2, 8) as float[])[0..AVOID_SAMPLES * 2]
-    mover.path_on(m, AVOID_DT, AVOID_SAMPLES, base)
+    mover.path_kept(m, up_step(c), AVOID_DT, AVOID_SAMPLES, base)
     best = asked
     best_cost = 1000000000.0
     stopping = false
@@ -17053,7 +17159,7 @@ steer(c: *Character, asked: Vec3) -> Vec3 {
     free(stills as ptr)
     free(base as ptr)
     free(way as ptr)
-    // Eased toward what it chose, a share AVOID_EASE a step: taken at once,
+    // Eased toward what it chose (avoid_share): taken at once,
     // a fifteen degree turn as a meeting began skated a toe 5.3 mm. A stop
     // short of a ledge is not eased: let go at once, the mover brakes at its
     // stop's own pace and its stop plays by the distance left; eased, the
@@ -17071,22 +17177,25 @@ steer(c: *Character, asked: Vec3) -> Vec3 {
     // are read as taken at once (mover.path), and eased, the walker
     // turned short of the corner it chose and cut into the body, 14 cm
     // (test_walk_round_body walking as it fell, seed 3).
-    if c.steered_known && !body_now { best = core.v3_lerp(c.steered, best, AVOID_EASE) }
+    if c.steered_known && !body_now { best = core.v3_lerp(c.steered, best, avoid_share(dt)) }
     c.steered = best
     c.steered_known = true
     return best
 }
 
-// Whether a walker weighs its ways this step (steer, #1200): each STEER_EVERY
-// steps of its engine's physics, the walkers taking turns by their place
-// among the people, or at once when what it is asked has turned more than
+// Whether a walker weighs its ways this step (steer, #1200), one of `dt`
+// seconds for `over` of the world's: each STEER_SECONDS, the walkers taking
+// turns by their place among the people, or at once when what it is asked has turned more than
 // half the ways' spacing (STEER_REASK) or changed its pace by more than half
 // the gap between the paces weighed. Weighed every step, the plaza's 24
 // walkers' 27 ways each were 3.3 ms of its 7 ms frame.
-steer_due(c: *Character, asked: Vec3) -> bool {
+steer_due(c: *Character, asked: Vec3, dt: float, over: int) -> bool {
     step = up_step(c)
     if step <= 0 { return true }
-    if (step + people_slot(c)) % STEER_EVERY == 0 { return true }
+    every = (STEER_SECONDS * (over as float) / dt + 0.5) as int
+    if every <= over { return true }
+    // Its turn, or the next of those this step is for.
+    if (every - (step + people_slot(c)) % every) % every < over { return true }
     was = c.steer_asked
     s_now = core.sqrt_of(asked.x * asked.x + asked.z * asked.z)
     s_was = core.sqrt_of(was.x * was.x + was.z * was.z)
@@ -17107,22 +17216,25 @@ people_slot(c: *Character) -> int {
     return 0
 }
 
-// A walker weighs its ways every STEER_EVERY steps: 0.1 s on the engine's 60
-// Hz step, under a person's own visual reaction to a moving obstacle (about
-// 0.2 s). Asked a way turned more than half the ways' spacing (their 15
+// A walker weighs its ways every tenth of a second, 6 steps of 60 a second:
+// under a person's own visual reaction to a moving obstacle (about 0.2 s).
+// Counted in steps, a world of 120 a second had every walker weigh them
+// twice as often, at twice the cost (#2200). Asked a way turned more than half the ways' spacing (their 15
 // degrees, cos 7.5 degrees) or a pace changed by more than half the gap
 // between the paces weighed (STEER_SHARES 1 and 0.6), it weighs at once:
 // either could change which way it chooses.
-const STEER_EVERY = 6
+const STEER_SECONDS = 0.1
 const STEER_REASK_COS = 0.9914448613738104
 const STEER_REPACE = 0.2
 
 // A walker's moving neighbours' ways ahead (steer), read over the job pool:
 // row k of `near` (its offset from here already in it) for each k whose
-// mover (`movers`, ptr[]) is not null.
+// mover (`movers`, ptr[]) is not null, in the world's step `now` (up_step):
+// read once for all who steer in it (mover.path_kept).
 struct AheadPass {
     near: ptr
     movers: ptr
+    now: int
 }
 
 // Neighbours a block of the pool reads at the least: a way ahead is some
@@ -17137,7 +17249,7 @@ ahead_block(start: int, end: int, worker: int, context: ptr) {
     k = start
     while k < end {
         if movers[k] != null {
-            mover.path_on(movers[k] as *Mover, AVOID_DT, AVOID_SAMPLES, ahead)
+            mover.path_kept(movers[k] as *Mover, pass.now, AVOID_DT, AVOID_SAMPLES, ahead)
             at = k * AVOID_STRIDE
             dx = near[at + 1]
             dz = near[at + 2]

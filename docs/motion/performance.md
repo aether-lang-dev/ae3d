@@ -64,7 +64,7 @@ A get-up's planning spreads its work over the pool (#1056): each joint's way rou
 A figure's motion at three levels, the same clip data at each:
 
 1. **The graph every step**, for the figures that matter most.
-2. **The graph one step in 2, 4 or 8** (`animator.set_every`), each step drawn between its last two evaluations, for the ones further off. Their spring chains are off and their feet unlocked.
+2. **The graph one step in 2, 4 or 8** (`animator.set_every`), each step drawn between its last two evaluations, for the ones further off. What such a figure leaves out goes by the seconds between its poses and not by its steps: at 20 poses a second or more its spring chains swing, its arms are kept off its body, a limp times its steps and its feet are locked; at fewer they are not. `animlod.screen_every` and the budget give their rates for 60 steps a second, and in a world of another step as many as come to the same poses a second (`screen_every`'s last argument is the step).
 3. **A crowd instance**: a position, a heading and a phase, posed on the GPU from a pose bank baked from the figure's own graph, so a crowd figure is the cheap level of the very motion the full figure plays, not a clip imported a second time.
 
 ### Not posed while nothing shows it
@@ -98,6 +98,16 @@ A step of a figure is worked out from the figure, its mover, its capsule and wha
 The step left out would have changed nothing, so a figure is where it would be **to the last bit**, on every run, saved, restored or driven over the network, with the rest or without. `character.at_rest(c)` says whether it rests; `character.rest_standing(c, false)` has it step always, for a check of the one against the other. Its pose, its feet and its breath are the animator's and go on (`rest_unseen` above leaves those out where nobody looks). A figure in a slot, an act, the air, a fall or a stagger steps as before.
 
 **Measured** (`benchmarks/bench_people_steps.ae`, `-O2`, 2026-12-30, one Windows machine shared with other builds; a world of 120 steps a second drawn at 20 frames): the mover, the steering and the character's own step of 70 people who stand cost 1.30 to 1.50 ms a frame, and 0.38 to 0.41 at rest: 3.3 µs a step each, and 0.9. With every other one of them walking the three cost 4.8 to 5.1 ms, and 4.6: a walker's step is some 21 µs, half of it the steering, so the walkers are the larger part of what is left. `tests/test_rest_standing.ae` holds ten people, each woken in a way of its own, to the same place, facing, velocities and joints as without the rest, to the last bit, at every step.
+
+One change it does not see: ground made another shape in place through aephysics itself (`shape_change_height_field`, `shape_move_mesh_vertices`), which leaves the shape its id, its place and often its bounds. `physics.heightfield`'s own changes make the shape anew and wake who stands on it. A program that calls aephysics so tells those standing there with `character.rest_standing(c, true)`, which has the next step taken.
+
+### A walker's step at its own rate
+
+A figure on its way steps its mover, its steering and its own step once in each 60th of a second at most, however fast the world steps (#2197): `character.STEP_SECONDS`, as made. In a world of 60 steps a second or fewer that is each of the world's steps, as before. In one of 120 it is every other, and the figure is moved over both in equal shares, so what is drawn, what its capsule meets and what its starts and stops play by go on at every step of the world.
+
+`character.step_seconds(c, 1.0 / 30.0)` sets another rate, and 0 has it step at each of the world's. A step carries the whole of the time it stands for, never a shortened one: its springs, its braking and its capsule's move are given those seconds, and its steering eases and weighs its ways by seconds too (a tenth between two weighings), so a figure goes the same way and as far at any rate. The people take turns by their place among them, and a world's step carries its share of them.
+
+Only who goes by its mover alone is stepped so. A use, an act, a jump, the air, a stagger, a get-up, clips followed and motion matching step at each of the world's, since a pose decides them. So does one that stands, until it rests: what touches it is answered in the step it does. `tests/test_own_rate.ae` holds a walk, a turn, a run and a stop at 30, 60 and 120 steps a second to within 1 cm of the same at every step.
 
 ### Joints written once a frame
 
