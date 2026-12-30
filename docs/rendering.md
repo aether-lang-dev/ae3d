@@ -2647,6 +2647,80 @@ AE3D_RAIN=10 ./build/race_track` is one to look through.
 ![The same drops at rest, at 60, 120 and 250 km/h](images/visor-speeds.png)
 ![Dirt on it against a low sun, and a glove across](images/visor-dirt.png)
 
+### Mirrors: a second camera on a model's glass (#2119)
+
+`ae3d.mirror` puts a mirror on a model in one call:
+
+```aether
+import ae3d.mirror
+
+m = mirror.new(e, glass, mirror.MEDIUM)        // a flat one, on the model's flattest side
+door = mirror.new(e, door_glass, mirror.LOW, 1.4)   // one that bulges, 1.4 m round
+mirror.aim(door, eyes, behind)                 // turned as a driver turns it: eyes see behind
+```
+
+It is the mirror of the window's camera, from any place it goes to. The scene is
+drawn a second time, small, from the camera's image behind the glass, with the
+glass as the near plane and its edges as the picture's: nothing behind the glass
+is in it, and no pixel is drawn beside it. The image of an eye `d` metres before
+a glass of radius `R` stands at `d R / (2 d + R)` behind it and is as much nearer
+its middle, which is why a door mirror sees so wide.
+
+| Quality | Most lines | Reach | Levels | Shadows | Drawn |
+|---|---|---|---|---|---|
+| `mirror.LOW` | 128 | 120 m | as if 3 times as far | none | every third frame |
+| `mirror.MEDIUM` | 256 | 300 m | as if twice as far | none | every other frame |
+| `mirror.HIGH` | 512 | 1000 m | as the window's | its own | every frame |
+
+- The lines are the most it has: it is drawn as large as the glass is on the
+  screen, in one of three sizes, each half the last.
+- While the glass is out of the picture, hidden, or turned away, nothing is
+  drawn. One that a wall hides is still drawn.
+- Mirrors drawn every second or third frame take turns, by the order they were
+  made in.
+- `mirror.set_lines`, `set_reach`, `set_detail`, `set_shadows`, `set_every` and
+  `set_hidden_layers` change one part of the cost after the quality.
+- The model's texture coordinates are laid anew over the glass, and it shows the
+  view's light as its own: a material's colour and pictures are not seen. Let
+  the glass be a model of its own, and its housing another.
+- A mirror in a mirror shows its last picture there, laid for the window's
+  camera and not for the mirror's.
+
+`core.camera_set_shift(cam, x, y)` is what draws a picture through a pane from
+one side: the picture moved across its own plane, in halves of its width and
+height, as a view camera's lens is.
+
+![A flat mirror and one that bulges, in a room](images/mirrors.webp)
+
+*`examples/mirrors.ae`.*
+
+![Three mirrors in an open car, seen by its driver](images/mirrors-car.webp)
+
+*`AE3D_CAR=formula AE3D_HELMET=1 ./build/race_track`: a flat one on a stalk and
+one at each side that bulges, aimed for the eyes in the helmet.*
+
+The card's ms for the whole frame of that drive at 1920x1080, on an RTX 4070 Ti,
+the least of five runs taken in turns:
+
+| | None | One | Three |
+|---|---|---|---|
+| `mirror.LOW` | 1.14 | 1.18 | 1.23 |
+| `mirror.MEDIUM` | 1.14 | 1.24 | 1.31 |
+| `mirror.HIGH` | 1.14 | 1.58 | 1.70 |
+
+- They are means over the frames, so one drawn every third frame counts a third.
+- It is a small scene. What a mirror costs follows what its reach has in it, and
+  most of what HIGH adds is its own shadows and levels.
+- The processor's frame was 2.1 ms with none and between 1.9 and 2.1 with them,
+  which is what one run differs from the next by. The mirrors' own part is 0.03
+  ms for the three.
+- With no glass in the picture, `examples/mirrors.ae` looking the other way
+  (`AE3D_AWAY=1`): 0.44 ms on the card and 1.2 on the processor, with two and
+  with none.
+
+`tests/test_mirror.ae` holds where things stand in the glass, flat, bulging and
+turned, and how often and how large it is drawn.
+
 ### Tone mapping
 
 The default ACES fit maps each channel independently. To compare bright
