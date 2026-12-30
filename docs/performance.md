@@ -815,6 +815,19 @@ the number a mesh has (`geometry.mesh_version`, another after any change),
 which every model keeps of what it took. On OpenGL each of the models still
 sends it to buffers of its own.
 
+On Vulkan such models are **one draw** wherever models on a mesh that nobody
+writes would be: in the scene, its depth and every shadow pass (#2031). Their
+vertices' places of last frame go once with the draw and each member's own
+matrix beside them, so each has its own motion vector. Two models that were
+given separate meshes, edited in one frame to the same vertices, share a buffer
+and stay two draws in that frame: they did not come from the same places.
+
+A structure for the rays is brought up to date only in a frame that **traces**
+(#2030). Behind a menu, or with the rays switched off, the vertices are written
+and their structure waits. The first frame that traces again records one update
+that takes in all of it, or a build from nothing where 17 changes or more had
+gathered.
+
 A morph and a skeleton's figure go the old way, whole. `vkmesh.writes()`,
 `vkrays.mesh_refits()` and `vkrays.mesh_builds()` count, `vkhost.placements()`
 counts every buffer and image made, and `tests/test_written_mesh` holds them

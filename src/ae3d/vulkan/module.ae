@@ -2255,11 +2255,11 @@ struct RaySurface {
 
 // The mesh under `source`, drawn as `level` (one of its distance levels, null
 // for the model itself): its structure, and its entries in the tables a hit
-// is read from.
-ray_surface(r: *VKRenderer, m: *Model, level: *Model, source: int, mask: int) -> RaySurface {
+// is read from. `looks` is what the model's materials come to for the probes.
+ray_surface(r: *VKRenderer, m: *Model, level: *Model, source: int, mask: int, looks: ProbeSurface) -> RaySurface {
     record = 0
     if vkrays.probes() {
-        record = probe_record(m, vkmesh.vertex_address(source), vkmesh.index_address(source), vkmesh.STRIDE / 4)
+        record = vkddgi.record(vkmesh.vertex_address(source), vkmesh.index_address(source), vkmesh.STRIDE / 4, looks.albedo, looks.glow)
     }
     // A cut-out surface: not opaque in the structure, and its
     // triangles in the cut-outs' table at its custom index -- the
@@ -2298,7 +2298,11 @@ ray_surface(r: *VKRenderer, m: *Model, level: *Model, source: int, mask: int) ->
 ray_held(r: *VKRenderer, m: *Model, proxy: int, mask: int) {
     source = m.vbo
     if proxy != 0 { source = proxy }
-    own = ray_surface(r, m, null, source, mask)
+    // Summed once for all its levels, whose records hold the same: a walk of
+    // its materials for each was a copse's four (#1647).
+    looks = ProbeSurface { albedo: core.vec3(0.0, 0.0, 0.0), glow: core.vec3(0.0, 0.0, 0.0) }
+    if vkrays.probes() { looks = probe_surface_of(m) }
+    own = ray_surface(r, m, null, source, mask, looks)
     if !m.is_instanced {
         vkrays.add_one(own.address, (&m.model_matrix) as ptr, own.mask, own.record)
         return
@@ -2324,7 +2328,7 @@ ray_held(r: *VKRenderer, m: *Model, proxy: int, mask: int) {
             masks[level] = masks[solid_level]
             records[level] = records[solid_level]
         } else if proxy == 0 && lm != null && vkmesh.blas_address(lm.vbo) != 0 {
-            at = ray_surface(r, m, lm, lm.vbo, mask)
+            at = ray_surface(r, m, lm, lm.vbo, mask, looks)
             addresses[level] = at.address
             masks[level] = at.mask
             records[level] = at.record
@@ -6377,6 +6381,10 @@ refreshed(r: *VKRenderer, m: *Model, before: long) {
     core.instance_upload_add((vkmesh.instance_bytes() - before) as int)
 }
 
+// Whether a model's mesh has colours of its own (#1126), on the device in its
+// second stream.
+vertex_coloured(m: *Model) -> bool { return m.mesh != null && core.mesh_has_colors(m.mesh) && vkmesh.skinned(m.vbo) }
+
 set_scene_uniforms(r: *VKRenderer, m: *Model) {
     instanced = 0
     if m.is_instanced && core.model_instance_count(m) > 0 { instanced = 1 }
@@ -6429,7 +6437,7 @@ set_scene_uniforms(r: *VKRenderer, m: *Model) {
     // Its mesh's own colours (#1126), when its second stream carries some.
     coloured = 0
     // A crowd's copies are drawn without them, at every level.
-    if m.mesh != null && m.pose_bank == null && core.mesh_has_colors(m.mesh) && vkmesh.skinned(m.vbo) { coloured = 1 }
+    if m.pose_bank == null && vertex_coloured(m) { coloured = 1 }
     vkdesc.set_int(vkscene.OFF_USEVERTEXCOLOR, coloured)
     set_sway_uniforms(m)
     set_meadow_uniforms(m)
@@ -8762,8 +8770,9 @@ fn draw_camera(r: *VKRenderer, cam: *Camera, light: *Light) {
 batchable(m: *Model) -> bool {
     if !core.draw_merging() { return false }
     if m == null || !core.model_drawn(m) || m.vbo == 0 { return false }
-    // Where its vertices were last frame is its own.
-    if reshapes(m) { return false }
+    // Where its targets had its vertices last frame is its own. Where the
+    // program had them is its mesh's, and any model's on it (moved_alike).
+    if m.morph != null { return false }
     // The foreground is drawn through its own matrix and depth.
     if m.foreground { return false }
     // An instanced model is its instances, however many: with none it draws
@@ -8803,6 +8812,17 @@ batch_moved(b: *VKBatch) -> bool {
     return true
 }
 
+// Whether the vertices of two models drawn from one buffer were in the same
+// places last frame, which a merged draw is given once for all its members
+// (stage_last_places): neither's moved, or both are on the one mesh that the
+// program wrote (core.model_share_mesh) and were both drawn then, or neither
+// was. Two meshes that were edited to the same bytes share a buffer too, and
+// each came from its own places.
+moved_alike(a: *Model, b: *Model) -> bool {
+    if a.vertices_moved != b.vertices_moved { return false }
+    return !a.vertices_moved || (a.mesh == b.mesh && a.prev_model_valid == b.prev_model_valid)
+}
+
 batch_for(r: *VKRenderer, m: *Model) -> *VKBatch {
     heads = (r.batch_heads as int[])[0..BATCH_BUCKETS]
     key = core.material_key(m.material)
@@ -8811,7 +8831,7 @@ batch_for(r: *VKRenderer, m: *Model) -> *VKBatch {
         b = list.get_raw(r.batches, i - 1) as *VKBatch
         if b.mesh == m.vbo && b.surface == key &&
            core.material_equals_but_glow(b.material as *Material, m.material) &&
-           core.model_sway_equals(b.first as *Model, m) {
+           core.model_sway_equals(b.first as *Model, m) && moved_alike(b.first as *Model, m) {
             if !core.material_glows_alike(b.material as *Material, m.material) { b.glows = true }
             return b
         }
@@ -9169,7 +9189,11 @@ draw_batch(r: *VKRenderer, b: *VKBatch) {
     tinted = 0
     if b.glows { tinted = 0 - 1 }
     vkdesc.set_int(vkscene.OFF_USEINSTANCECOLOR, tinted)
-    vkdesc.set_int(vkscene.OFF_USEVERTEXCOLOR, 0)
+    // Their mesh's own colours: only models on one mesh share a buffer of
+    // them (mesh_rewrite), and merged they were drawn without (#2031).
+    coloured = 0
+    if vertex_coloured(first) { coloured = 1 }
+    vkdesc.set_int(vkscene.OFF_USEVERTEXCOLOR, coloured)
     // Its members sway alike (batch_for), each copy by its own origin.
     set_sway_uniforms(first)
     set_meadow_uniforms(null)
@@ -9214,10 +9238,14 @@ draw_batch(r: *VKRenderer, b: *VKBatch) {
         vkdesc.set_palette(b.now_rows, b.was_rows, b.count)
         vkframe.set_copies_moved(true)
     }
+    // Its mesh written this frame, its vertices' places of last frame, once
+    // for all of them (#2031).
+    if first.vertices_moved { stage_last_places(first) }
     vkframe.set_blend(false)
     vkframe.set_face_culling(core.material_culled(first.material))
     vkframe.draw(b.mesh, texture, b.handle, b.count)
     vkframe.set_face_culling(core.face_culling())
+    if first.vertices_moved { stage_last_places(null) }
     if moves {
         vkframe.set_copies_moved(false)
         vkdesc.set_palette(null, null, 0)
