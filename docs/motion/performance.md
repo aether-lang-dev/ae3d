@@ -99,6 +99,16 @@ The step left out would have changed nothing, so a figure is where it would be *
 
 **Measured** (`benchmarks/bench_people_steps.ae`, `-O2`, 2026-12-30, one Windows machine shared with other builds; a world of 120 steps a second drawn at 20 frames): the mover, the steering and the character's own step of 70 people who stand cost 1.30 to 1.50 ms a frame, and 0.38 to 0.41 at rest: 3.3 µs a step each, and 0.9. With every other one of them walking the three cost 4.8 to 5.1 ms, and 4.6: a walker's step is some 21 µs, half of it the steering, so the walkers are the larger part of what is left. `tests/test_rest_standing.ae` holds ten people, each woken in a way of its own, to the same place, facing, velocities and joints as without the rest, to the last bit, at every step.
 
+One change it does not see: ground made another shape in place through aephysics itself (`shape_change_height_field`, `shape_move_mesh_vertices`), which leaves the shape its id, its place and often its bounds. `physics.heightfield`'s own changes make the shape anew and wake who stands on it. A program that calls aephysics so tells those standing there with `character.rest_standing(c, true)`, which has the next step taken.
+
+### A walker's step at its own rate
+
+A figure on its way steps its mover, its steering and its own step once in each 60th of a second at most, however fast the world steps (#2197): `character.STEP_SECONDS`, as made. In a world of 60 steps a second or fewer that is each of the world's steps, as before. In one of 120 it is every other, and the figure is moved over both in equal shares, so what is drawn, what its capsule meets and what its starts and stops play by go on at every step of the world.
+
+`character.step_seconds(c, 1.0 / 30.0)` sets another rate, and 0 has it step at each of the world's. A step carries the whole of the time it stands for, never a shortened one: its springs, its braking and its capsule's move are given those seconds, and its steering eases and weighs its ways by seconds too (a tenth between two weighings), so a figure goes the same way and as far at any rate. The people take turns by their place among them, and a world's step carries its share of them.
+
+Only who goes by its mover alone is stepped so. A use, an act, a jump, the air, a stagger, a get-up, clips followed and motion matching step at each of the world's, since a pose decides them. So does one that stands, until it rests: what touches it is answered in the step it does. `tests/test_own_rate.ae` holds a walk, a turn, a run and a stop at 30, 60 and 120 steps a second to within 1 cm of the same at every step.
+
 ### Joints written once a frame
 
 <!-- example: examples/docs/lod.ae#once -->
