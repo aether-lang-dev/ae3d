@@ -4572,6 +4572,60 @@ a road leaves the road's (`tests/test_ssr.ae`).
 
 ![Boards behind wet grass and a wet road: both mirrored them, now the road alone](images/wet-porous-reflection.png)
 
+**Water that is not still.** The film is as rough as still water, 0.05, until
+a game says how rough: only it knows how deep a puddle is and what stirs it.
+
+```aether
+core.material_set_wet_roughness(road, 0.3)     // the water over it; 0 is still water's own
+core.model_set_wet_roughness(m, 0.3)           // of every material of a model
+core.water_roughness(0.05, wind)               // still water under a wind, metres a second
+```
+
+A surface goes from the roughness it has dry to the one stated, by how much
+water lies on it (the wetness, less what its porosity takes in), so a stated
+0.35 is 0.35 where all of it is under water. It is one number in the material's
+own part of a draw, which is written every frame as it is: a game may state
+another each frame, and nothing is made or sent again for it. Models that share
+a material state it together, and two that state different ones are two draws.
+
+The rain's rings (#2012) are not in the number: where it rains the shader adds
+their slopes to whatever is stated, those too small for the picture as
+roughness, to the fourth power 0.00075 at 25 mm an hour and in proportion to
+the rate. **State what the water has without its rings**: what the drops churn
+up besides, the wind, a car that has just gone through. A number measured with
+all of the rain in it has the rings twice, which is little on churned water
+(at 50 mm an hour 0.31 is drawn as 0.32 and 0.42 as 0.425) and much on still
+water (0.08 as 0.2). To take them out, state the fourth root of its fourth
+power less 0.00003 for each millimetre an hour.
+
+`core.water_roughness(still, wind)` is the wind's part, nothing without one: the
+slopes' mean square grows by 0.00512 for each metre a second at 12.5 m, as C.
+Cox and W. Munk measured it from the sun's glitter (JOSA 44, 1954, from 1 to
+14 m/s; read in the paper, and the same on the [Ocean Optics Web
+Book](https://www.oceanopticsbook.info/view/surfaces/cox-munk-sea-surface-slope-statistics)'s
+page), and adds to what the water has. Theirs is the open sea, where waves have room to grow. A
+puddle has none, and a road's film a millimetre deep hardly moves, so the
+engine does not put the scene's wind on them by itself: a game gives it as much
+of the wind as the water feels.
+
+What a rough film mirrors by ray (`engine.set_ray_reflections`) has two more
+settings:
+
+- **The roughness limit.** Rays fade out from half of it up to all of it. Under a
+  limit of 0.38, water stated 0.31 rough keeps three tenths of its ray's light and water
+  of 0.42 none: what they then mirror is the sky's and the probes'. A road that
+  is to go on mirroring what stands on it states a limit of its own, twice the
+  roughest its water gets (`core.material_set_reflection_limit(road, 0.84)`).
+- **Whether the reflections are filtered.** Without the filter one ray goes down
+  the middle of the lobe, as sharp at 0.42 as at 0.05: churned water then mirrors
+  a lamp dimmer and no wider. With `engine.set_glossy_reflections(e, true)` the
+  rays go all over the lobe and are filtered, and it is as wide as it is rough.
+
+The screen's reflection (`engine.set_ssr`)
+has a finish of its own, `engine.set_ssr_roughness`.
+`tests/test_wet_roughness.ae` holds water stated 0.35 rough to the picture of a
+dry surface that is.
+
 ### The camera
 
 **It keeps out of the scene** (#470). The camera the engine flies by the
