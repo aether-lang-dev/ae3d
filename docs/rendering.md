@@ -4990,6 +4990,16 @@ draw's own uniforms are asked at every draw. `AE3D_FORMS=n`, or
 software rasteriser has none unless asked. `tests/test_plain_pixels.ae` holds
 the pictures to each other, `benchmarks/bench_lit_pixel.ae` times them.
 
+A pixel a cut, a fade, a section, a wound or a texture's hole leaves out is
+dropped at once only where the other three drawn together with it are too
+(`quad_all`). Where one of them is seen it is computed to its end and dropped
+there (`demote`): the mip a texture is read at, and the frame a normal map is turned
+by, are differences between those four, and a driver may stop a discarded pixel
+where it stands. SPIR-V then leaves such a difference undefined. Mesa's drivers
+stop it, and a cut's edge read the far mip there, up to 78 of 255 off; NVIDIA's
+do not. A shader of a program's own wants the same: `discard()` past the last
+derivative and the last `texture()`, `demote()` before one.
+
 ### The opaque depth prepass (Vulkan)
 
 The opaque surfaces are drawn twice:
