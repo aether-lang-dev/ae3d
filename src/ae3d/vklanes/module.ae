@@ -1,0 +1,247 @@
+// ae3d.vklanes -- several threads recording one frame at once (#2171).
+//
+// A pass of thousands of draws is cut into pieces, one after the other in
+// the pass, and each piece is recorded into a command buffer of its own (a
+// secondary one, which the pass's own buffer then executes in their order).
+// What a draw is recorded through -- the uniform words being filled, the ring
+// they are copied into, what is bound -- is kept once for each *lane*: lane 0
+// is the frame's own, which records everything that is not a piece, and the
+// others are the pieces'. Two threads never record through one lane.
+//
+//     lane()                         // whose state a function below the draws uses
+//     record(body, count, context)   // body(k, context) for each k, over the job pool; 0 on this thread
+//     enter(lane)                    // from here the calling thread records through it
+//
+// Outside `record` there is one lane, 0, and lane() costs a read of a flag. A
+// piece keeps its lane from frame to frame whichever thread takes it, so what
+// a lane has made (descriptor sets, a larger ring) is there for it again.
+//
+// A command pool belongs to one thread at a time, and its buffers with it, so
+// each lane has a pool for each frame slot. A slot's are emptied when its
+// frame begins, the last one done (frame_begun).
+
+import contrib.vulkan.vk
+import ae3d.vkdevice
+import ae3d.jobs
+import aephysics.native
+
+exports (
+    LANES, PIECES_MOST, lane, apart, enter, record, lock, unlock,
+    ready, frame_begun, begin, end, room, stop
+)
+
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+const FRAMES = 4                   // ae3d.vkframe's
+// The frame's own lane and sixteen beside it: a pass's pieces are no more
+// than the threads worth giving one (a piece of a few dozen draws costs its
+// command buffer more than it saves).
+const LANES = 17
+// The command buffers a lane can fill in one frame. The frame's own takes one
+// for every stretch it records itself between the pieces.
+const OWN_BUFFERS = 256
+const LANE_BUFFERS = 24
+// The most pieces `record` is given at once.
+const PIECES_MOST = 32
+
+var g_apart = false                // `record` is running
+var g_lane_of: ptr = null          // int[native.MAX_WORKERS]: the lane each worker records through
+var g_lock = 0                     // atomic: the worker that holds it and one, 0 for none
+var g_lock_depth = 0               // the holder's: how many times it has it
+var g_pools: ptr = null            // VkCommandPool[LANES * FRAMES]
+var g_buffers: ptr = null          // VkCommandBuffer[FRAMES * SLOT_BUFFERS]
+var g_used: ptr = null             // int[LANES * FRAMES]: buffers of the pool begun this frame
+var g_refused = false              // a pool or its buffers would not make: nothing is recorded apart
+
+const SLOT_BUFFERS = OWN_BUFFERS + (LANES - 1) * LANE_BUFFERS
+
+// The lane the calling thread records through.
+lane() -> int {
+    if !g_apart { return 0 }
+    return (g_lane_of as int[])[0..native.MAX_WORKERS][native.worker_index()]
+}
+
+// Whether several threads record now.
+apart() -> bool { return g_apart }
+
+// The calling thread records through `which` from here on, until it is given
+// another. Inside `record` alone, whose body gives it back 0.
+enter(which: int) {
+    if g_lane_of == null { return }
+    (g_lane_of as int[])[0..native.MAX_WORKERS][native.worker_index()] = which
+}
+
+struct Pieces {
+    body: fn(int, ptr) -> void
+    context: ptr
+    count: int
+    next: int                      // atomic: the next one a thread takes, from 1
+    first_done: bool               // the calling thread took 0
+}
+
+// One of them a call: the calling thread's first is 0.
+fn pieces_run(start: int, end: int, worker: int, context: ptr) {
+    p = context as *Pieces
+    if worker == 0 && !p.first_done {
+        p.first_done = true
+        p.body(0, p.context)
+        return
+    }
+    k = native.atomic_add((&p.next) as ptr, 1)
+    if k < p.count { p.body(k, p.context) }
+}
+
+// body(k, context) for each k below `count`, each on one thread, several at a
+// time; back when all are done. 0 is the calling thread's, and the first it
+// does. The body says which lane it records through.
+record(body: fn(int, ptr) -> void, count: int, context: @keep ptr) {
+    if g_lane_of == null { g_lane_of = calloc(native.MAX_WORKERS, 4) }
+    if count <= 0 { return }
+    p = Pieces { body: body, context: context, count: count, next: 1, first_done: false }
+    g_apart = true
+    jobs.parallel_for_fixed(pieces_run, count, 1, (&p) as ptr)
+    // The others were through before this thread began.
+    if !p.first_done { body(0, context) }
+    g_apart = false
+}
+
+// Held around what the lanes share and seldom touch: the pipelines, some of
+// them still being made, a larger ring. The thread that has it may take it
+// again.
+lock() {
+    if !g_apart { return }
+    mine = native.worker_index() + 1
+    if native.atomic_load((&g_lock) as ptr) != mine {
+        while !native.atomic_cas((&g_lock) as ptr, 0, mine) { native.yield_thread() }
+    }
+    g_lock_depth = g_lock_depth + 1
+}
+unlock() {
+    if !g_apart { return }
+    g_lock_depth = g_lock_depth - 1
+    if g_lock_depth == 0 { native.atomic_store((&g_lock) as ptr, 0) }
+}
+
+// --- the command buffers -----------------------------------------------------------------------------------------
+
+fn at(which: int, slot: int) -> int { return slot * LANES + which }
+fn most(which: int) -> int {
+    if which == 0 { return OWN_BUFFERS }
+    return LANE_BUFFERS
+}
+// Lane `which`'s first buffer of slot `slot`, among g_buffers.
+fn first(which: int, slot: int) -> int {
+    from = slot * SLOT_BUFFERS
+    if which == 0 { return from }
+    return from + OWN_BUFFERS + (which - 1) * LANE_BUFFERS
+}
+
+// Whether slot `slot`'s lanes have their command buffers, made now if not.
+// False once any would not make, for good: the frame is recorded as one.
+ready(slot: int) -> bool {
+    if g_refused { return false }
+    if g_pools == null {
+        g_pools = calloc(LANES * FRAMES, 8)
+        g_buffers = calloc(FRAMES * SLOT_BUFFERS, 8)
+        g_used = calloc(LANES * FRAMES, 4)
+    }
+    if g_pools == null || g_buffers == null || g_used == null { return false }
+    if (g_pools as ptr[])[0..LANES * FRAMES][at(LANES - 1, slot)] != null { return true }
+    which = 0
+    while which < LANES {
+        if !lane_made(which, slot) {
+            g_refused = true
+            return false
+        }
+        which = which + 1
+    }
+    return true
+}
+
+fn lane_made(which: int, slot: int) -> bool {
+    d = vkdevice.device()
+    info = calloc(1, sizeof(VkCommandPoolCreateInfo)) as *VkCommandPoolCreateInfo
+    info.sType = vk.STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO
+    info.flags = vk.COMMAND_POOL_CREATE_TRANSIENT_BIT
+    info.queueFamilyIndex = vkdevice.graphics_family()
+    r = vk.vkCreateCommandPool(d, info as ptr, null, g_pools + at(which, slot) * 8)
+    free(info as ptr)
+    if r != vk.SUCCESS {
+        (g_pools as ptr[])[0..LANES * FRAMES][at(which, slot)] = null
+        return false
+    }
+    alloc = calloc(1, sizeof(VkCommandBufferAllocateInfo)) as *VkCommandBufferAllocateInfo
+    alloc.sType = vk.STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO
+    alloc.commandPool = (g_pools as ptr[])[0..LANES * FRAMES][at(which, slot)]
+    alloc.level = vk.COMMAND_BUFFER_LEVEL_SECONDARY
+    alloc.commandBufferCount = most(which)
+    r = vk.vkAllocateCommandBuffers(d, alloc as ptr, g_buffers + first(which, slot) * 8)
+    free(alloc as ptr)
+    return r == vk.SUCCESS
+}
+
+// Slot `slot`'s frame begins, the last one in it done: what its lanes
+// recorded then is let go.
+frame_begun(slot: int) {
+    if g_pools == null { return }
+    used = (g_used as int[])[0..LANES * FRAMES]
+    pools = (g_pools as ptr[])[0..LANES * FRAMES]
+    which = 0
+    while which < LANES {
+        k = at(which, slot)
+        if used[k] > 0 {
+            vk.vkResetCommandPool(vkdevice.device(), pools[k], 0)
+            used[k] = 0
+        }
+        which = which + 1
+    }
+}
+
+// How many more command buffers lane `which` can begin in slot `slot`'s frame.
+room(which: int, slot: int) -> int {
+    if g_used == null { return 0 }
+    return most(which) - (g_used as int[])[0..LANES * FRAMES][at(which, slot)]
+}
+
+// The next command buffer of lane `which` in slot `slot`'s frame, begun for
+// draws inside `pass` (its first subpass) into `framebuffer`. Null when the
+// lane has none left (`room`).
+begin(which: int, slot: int, pass: @keep ptr, framebuffer: @keep ptr) -> ptr {
+    if room(which, slot) <= 0 { return null }
+    used = (g_used as int[])[0..LANES * FRAMES]
+    k = at(which, slot)
+    commands = (g_buffers as ptr[])[0..FRAMES * SLOT_BUFFERS][first(which, slot) + used[k]]
+    used[k] = used[k] + 1
+    within = calloc(1, sizeof(VkCommandBufferInheritanceInfo)) as *VkCommandBufferInheritanceInfo
+    within.sType = vk.STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO
+    within.renderPass = pass
+    within.framebuffer = framebuffer
+    info = calloc(1, sizeof(VkCommandBufferBeginInfo)) as *VkCommandBufferBeginInfo
+    info.sType = vk.STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO
+    info.flags = vk.COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT | vk.COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT
+    info.pInheritanceInfo = within as ptr
+    vk.vkBeginCommandBuffer(commands, info as ptr)
+    free(info as ptr)
+    free(within as ptr)
+    return commands
+}
+
+end(commands: @keep ptr) { vk.vkEndCommandBuffer(commands) }
+
+// Everything made here destroyed, the device idle: at shutdown.
+stop() {
+    g_refused = false
+    if g_pools == null { return }
+    pools = (g_pools as ptr[])[0..LANES * FRAMES]
+    for k in 0..pools.len {
+        // Its buffers go with it.
+        if pools[k] != null { vk.vkDestroyCommandPool(vkdevice.device(), pools[k], null) }
+    }
+    free(g_pools)
+    free(g_buffers)
+    free(g_used)
+    g_pools = null
+    g_buffers = null
+    g_used = null
+}

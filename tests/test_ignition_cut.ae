@@ -1,0 +1,465 @@
+// An ignition cut a vehicle, and the road speed a limiter holds by it (#2191):
+//
+//   - flat out with the limiter at 33.3 m/s a car runs 500 m and never passes
+//     it, its mean speed within 0.5 m/s under it, at 30, 60, 240 and 400
+//     steps a second, a formula car and a heavier one; its throttle reads 1
+//     all the way and its engine cut, not off load;
+//   - over its speed as the limiter is set it slows to it, and off again it
+//     pulls away;
+//   - all its firings cut, a car slows as it does with the throttle shut; with
+//     a share of the friction put down to the shut throttle, by less;
+//   - half cut, it makes half the torque;
+//   - a car whose cut is taken off, or set to none, is the car that never had
+//     one, to the bit, and two runs from one saved state are the same;
+//   - the car's sound counts one LIMITER as the cut comes in and no BACKFIRE,
+//     and its engine is heard to miss: some cycles on load and some off, the
+//     cut's share of them, where a lifted foot is off load throughout.
+
+import aephysics.math
+import aephysics.dynamics
+import aephysics.physics_world
+import aephysics.hull
+import std.audio as mix
+import ae3d.audio as sound
+import ae3d.behaviour
+import ae3d.car
+import ae3d.car (Car)
+import ae3d.core
+import ae3d.engine
+import ae3d.engine (Engine)
+import ae3d.loader
+import ae3d.physics
+import ae3d.tyre
+import ae3d.vehicle
+import ae3d.vehicle (Vehicle, VehicleSpec)
+
+extern exit(code: int)
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+
+const G = 9.81
+const LIMIT = 33.3
+const ROAD = 500.0
+
+var g_checks = 0
+var g_failures = 0
+
+check(name: string, ok: bool) {
+    g_checks = g_checks + 1
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        g_failures = g_failures + 1
+        println("  FAIL ${name}")
+    }
+}
+
+absf(x: float) -> float {
+    if x < 0.0 { return 0.0 - x }
+    return x
+}
+
+struct Rig {
+    world: WorldId
+    body: BodyId
+    spec: *VehicleSpec
+    car: *Vehicle
+    ground: *HullData
+}
+
+// A car on a flat world: ae3d.vehicle's formula car, or its GT with `gt`,
+// holding its driven wheels from spinning, its tyres warm.
+rig_new(gt: bool) -> Rig {
+    s = vehicle.spec_formula()
+    mass = vehicle.formula_mass()
+    m = vehicle.formula_inertia()
+    if gt {
+        vehicle.spec_free(s)
+        s = vehicle.spec_gt()
+        mass = vehicle.gt_mass()
+        m = vehicle.gt_inertia()
+    }
+    s.drive.traction = 0.12
+    wdef = dynamics.default_world_def()
+    wdef.gravity = math.vec3(0.0, 0.0 - G, 0.0)
+    world = dynamics.create_world(&wdef)
+    gdef = dynamics.default_body_def()
+    gdef.position = math.vec3(0.0, 0.0 - 1.0, 0.0)
+    ground = dynamics.create_body(world, &gdef)
+    sdef = dynamics.default_shape_def()
+    ground_hull = hull.make_box_hull(10000.0, 1.0, 10000.0)
+    _g = dynamics.create_hull_shape(ground, &sdef, ground_hull)
+    cdef = dynamics.default_body_def()
+    cdef.kind = dynamics.BODY_DYNAMIC
+    cdef.position = math.vec3(0.0, 0.45, 0.0)
+    cdef.enable_sleep = false
+    body = dynamics.create_body(world, &cdef)
+    inertia = Matrix3 { cx: math.vec3(m.x, 0.0, 0.0), cy: math.vec3(0.0, m.y, 0.0), cz: math.vec3(0.0, 0.0, m.z) }
+    dynamics.body_set_mass_data(body, MassData { mass: mass, center: math.vec3_zero(), inertia: inertia })
+    v = vehicle.vehicle_new(world, body, s)
+    k = 0
+    while k < 4 {
+        tyre.set_temperature(vehicle.wheel_tyre(v, k), vehicle.spec_corner(s, k).tyre.best_temperature)
+        k = k + 1
+    }
+    return Rig { world: world, body: body, spec: s, car: v, ground: ground_hull }
+}
+
+rig_free(r: *Rig) {
+    vehicle.vehicle_free(r.car)
+    vehicle.spec_free(r.spec)
+    dynamics.destroy_world(r.world)
+    hull.destroy_hull(r.ground)
+}
+
+tick(r: *Rig, dt: float) {
+    vehicle.step(r.car, dt)
+    physics_world.step(r.world, dt, 1)
+}
+
+steps(r: *Rig, n: int, dt: float) {
+    i = 0
+    while i < n {
+        tick(r, dt)
+        i = i + 1
+    }
+}
+
+// Flat out in `gear` from rest up to `speed`, or for a minute at most.
+up_to(r: *Rig, gear: int, speed: float, dt: float) {
+    vehicle.set_gear(r.car, gear)
+    vehicle.set_throttle(r.car, 1.0)
+    left = (60.0 / dt) as int
+    while left > 0 && vehicle.speed(r.car) < speed {
+        tick(r, dt)
+        left = left - 1
+    }
+}
+
+// The chassis's place and speeds and the wheels', summed: any difference
+// between two runs shows in it.
+sum_of(r: *Rig) -> float {
+    at = dynamics.body_get_position(r.body)
+    v = dynamics.body_get_linear_velocity(r.body)
+    w = dynamics.body_get_angular_velocity(r.body)
+    sum = at.x + at.y + at.z + v.x + v.y + v.z + w.x + w.y + w.z + vehicle.rpm(r.car)
+    k = 0
+    while k < 4 {
+        sum = sum + vehicle.wheel_spin(r.car, k) + vehicle.wheel_tyre(r.car, k).temperature
+        k = k + 1
+    }
+    return sum
+}
+
+// --- a speed held ------------------------------------------------------------------------------------------------
+
+held(gt: bool, gear: int, hz: int) {
+    dt = 1.0 / (hz as float)
+    name = "a formula car"
+    if gt { name = "a GT" }
+    r = rig_new(gt)
+    vehicle.set_speed_limiter(r.car, LIMIT)
+    most = 0.0
+    n = 0
+    vehicle.set_gear(r.car, gear)
+    vehicle.set_throttle(r.car, 1.0)
+    // From rest until it is there, the most it reaches told from the start.
+    while n < hz * 60 && vehicle.speed(r.car) < LIMIT - 0.5 {
+        tick(&r, dt)
+        if vehicle.speed(r.car) > most { most = vehicle.speed(r.car) }
+        n = n + 1
+    }
+    reached = n < hz * 60
+    from = dynamics.body_get_position(r.body).z
+    seconds = 0.0
+    least = LIMIT
+    pedal = 1.0
+    load = 1.0
+    cut_least = 1.0
+    cut_mean = 0.0
+    went = 0.0
+    n = 0
+    while went < ROAD && n < hz * 60 {
+        tick(&r, dt)
+        now = vehicle.speed(r.car)
+        if now > most { most = now }
+        if now < least { least = now }
+        if r.car.throttle < pedal { pedal = r.car.throttle }
+        if vehicle.heard_load(r.car) < load { load = vehicle.heard_load(r.car) }
+        cut = vehicle.engine_cut(r.car)
+        if n > hz && cut < cut_least { cut_least = cut }
+        cut_mean = cut_mean + cut
+        seconds = seconds + dt
+        went = absf(dynamics.body_get_position(r.body).z - from)
+        n = n + 1
+    }
+    mean = went / seconds
+    println("  ${name} at ${hz} steps a second: ${mean} m/s mean over ${went} m (${least} to ${most}), ${cut_mean / (n as float)} of the firings cut")
+    check("it never passes ${LIMIT} m/s (${most})", reached && most <= LIMIT)
+    check("its mean is within 0.5 m/s under it (${mean})", mean <= LIMIT && mean > LIMIT - 0.5)
+    check("the throttle reads 1 all the way (${pedal}), the engine on load (${load}) and cut (${cut_least} at least)", pedal == 1.0 && load == 1.0 && cut_least > 0.0)
+    rig_free(&r)
+}
+
+set_late_and_off() {
+    println(" set over its speed, and taken off")
+    dt = 1.0 / 240.0
+    r = rig_new(false)
+    up_to(&r, 3, 45.0, dt)
+    fast = vehicle.speed(r.car)
+    vehicle.set_speed_limiter(r.car, LIMIT)
+    check("over its speed everything is cut", vehicle.engine_cut(r.car) == 1.0 && vehicle.speed_limiter(r.car) == LIMIT)
+    n = 0
+    rose = 0.0
+    was = fast
+    while n < 240 * 60 && vehicle.speed(r.car) > LIMIT {
+        tick(&r, dt)
+        now = vehicle.speed(r.car)
+        if now - was > rose { rose = now - was }
+        was = now
+        n = n + 1
+    }
+    println("  from ${fast} m/s down to ${vehicle.speed(r.car)} in ${(n as float) * dt} s, the foot flat")
+    check("it slows to it and gains nothing on the way (${rose})", n < 240 * 60 && rose <= 0.0)
+    vehicle.set_speed_limiter(r.car, 0.0)
+    check("taken off nothing is cut", vehicle.engine_cut(r.car) == 0.0 && vehicle.speed_limiter(r.car) == 0.0)
+    steps(&r, 240, dt)
+    check("and it pulls away (${vehicle.speed(r.car)} m/s a second later)", vehicle.speed(r.car) > LIMIT + 5.0)
+    rig_free(&r)
+}
+
+// --- a cut of the game's -----------------------------------------------------------------------------------------
+
+// What a second at `throttle` with `cut` of the firings missing and `pumping`
+// of the friction the shut throttle's leaves of 40 m/s, in third.
+after_a_second(throttle: float, cut: float, pumping: float) -> float {
+    dt = 1.0 / 240.0
+    r = rig_new(false)
+    r.spec.drive.pumping = pumping
+    up_to(&r, 4, 40.0, dt)
+    vehicle.set_throttle(r.car, throttle)
+    vehicle.set_ignition_cut(r.car, cut)
+    from = vehicle.speed(r.car)
+    steps(&r, 240, dt)
+    gained = vehicle.speed(r.car) - from
+    rig_free(&r)
+    return gained
+}
+
+cut_by_the_game() {
+    println(" a cut of the game's own")
+    shut = after_a_second(0.0, 0.0, 0.0)
+    all = after_a_second(1.0, 1.0, 0.0)
+    half = after_a_second(1.0, 0.5, 0.0)
+    at_half = after_a_second(0.5, 0.0, 0.0)
+    open = after_a_second(1.0, 0.0, 0.0)
+    free_of = after_a_second(1.0, 1.0, 0.5)
+    lifted = after_a_second(0.0, 0.0, 0.5)
+    flat = after_a_second(1.0, 0.0, 0.5)
+    println("  a second from 40 m/s: open ${open} m/s, half the firings cut ${half}, half throttle ${at_half}, all cut ${all}, shut ${shut}; with half the friction the shut throttle's, all cut ${free_of}, shut ${lifted}")
+    check("all its firings cut it slows as with the throttle shut", all < 0.0 && absf(all - shut) < 0.000000001)
+    check("half of them cut it pulls as at half throttle", half < open && absf(half - at_half) < 0.000000001)
+    check("spared the shut throttle's share of the friction it slows by less", free_of < 0.0 && free_of > all + 0.05)
+    check("a shut throttle brakes and an engine that fires pulls as they did", lifted == shut && flat == open)
+    r = rig_new(false)
+    vehicle.set_ignition_cut(r.car, 3.0)
+    over = vehicle.ignition_cut(r.car)
+    vehicle.set_ignition_cut(r.car, 0.0 - 1.0)
+    vehicle.set_speed_limiter(r.car, 0.0 - 5.0)
+    check("a share is held to 0 to 1, a speed to none under none", over == 1.0 && vehicle.ignition_cut(r.car) == 0.0 && vehicle.speed_limiter(r.car) == 0.0)
+    rig_free(&r)
+}
+
+// Ten seconds from rest, up a gear and into a turn, `how`: 0 never given a
+// cut; 1 given none and a limiter of none; 2 cut and let go before it moves.
+drive_out(how: int) -> float {
+    dt = 1.0 / 240.0
+    r = rig_new(false)
+    if how == 1 {
+        vehicle.set_ignition_cut(r.car, 0.0)
+        vehicle.set_speed_limiter(r.car, 0.0)
+    }
+    if how == 2 {
+        vehicle.set_ignition_cut(r.car, 0.7)
+        vehicle.set_speed_limiter(r.car, 20.0)
+        vehicle.set_ignition_cut(r.car, 0.0)
+        vehicle.set_speed_limiter(r.car, 0.0)
+    }
+    vehicle.set_gear(r.car, 2)
+    vehicle.set_throttle(r.car, 0.8)
+    steps(&r, 1000, dt)
+    vehicle.set_gear(r.car, 3)
+    vehicle.set_steer(r.car, 0.1)
+    steps(&r, 1400, dt)
+    sum = sum_of(&r)
+    rig_free(&r)
+    return sum
+}
+
+to_the_bit() {
+    println(" to the bit")
+    never = drive_out(0)
+    check("given none it is the car that never was (${never})", drive_out(1) == never)
+    check("cut and let go of before it moves it is too", drive_out(2) == never)
+
+    dt = 1.0 / 60.0
+    r = rig_new(false)
+    vehicle.set_speed_limiter(r.car, LIMIT)
+    up_to(&r, 3, LIMIT - 1.0, dt)
+    vehicle.set_ignition_cut(r.car, 0.25)
+    steps(&r, 7, dt)
+    saved = calloc(vehicle.STATE_FLOATS, 8)
+    vehicle.save(r.car, saved)
+    at = dynamics.body_get_transform(r.body)
+    moving = dynamics.body_get_linear_velocity(r.body)
+    turning = dynamics.body_get_angular_velocity(r.body)
+    cut = vehicle.engine_cut(r.car)
+    sums = [0.0, 0.0]
+    k = 0
+    while k < 2 {
+        vehicle.set_ignition_cut(r.car, 0.0)
+        vehicle.set_speed_limiter(r.car, 0.0)
+        vehicle.restore(r.car, saved)
+        dynamics.body_set_transform(r.body, at.p, at.q)
+        dynamics.body_set_linear_velocity(r.body, moving)
+        dynamics.body_set_angular_velocity(r.body, turning)
+        if k == 0 {
+            check("a saved state carries the cut and the limiter's speed", vehicle.ignition_cut(r.car) == 0.25 &&
+                  vehicle.speed_limiter(r.car) == LIMIT && vehicle.engine_cut(r.car) == cut)
+        }
+        steps(&r, 600, dt)
+        sums[k] = sum_of(&r)
+        k = k + 1
+    }
+    check("two runs from it are the same (${sums[0]})", sums[0] == sums[1])
+    check("and hold the speed (${vehicle.speed(r.car)})", vehicle.speed(r.car) <= LIMIT && vehicle.speed(r.car) > LIMIT - 0.5)
+    free(saved)
+    rig_free(&r)
+}
+
+// --- what is heard -----------------------------------------------------------------------------------------------
+
+const HEARD = 65536
+const STEP = 0.004166666666666667    // 1 / 240 s
+var g_heard: ptr = null              // float[HEARD]: the load of each chunk made
+var g_heard_n = 0
+
+heard_log(state: ptr, rpm: float, load: float, out: ptr, n: int) {
+    x = (out as f32[])[0..n]
+    i = 0
+    while i < n {
+        x[i] = 0.0 as f32
+        i = i + 1
+    }
+    if g_heard_n < HEARD {
+        (g_heard as float[])[0..HEARD][g_heard_n] = load
+        g_heard_n = g_heard_n + 1
+    }
+}
+
+run_on(e: *Engine, n: int) {
+    i = 0
+    while i < n {
+        engine.update(e, STEP)
+        mix.render(200)
+        i = i + 1
+    }
+}
+
+heard() {
+    println(" what is heard")
+    e = engine.new()
+    engine.set_fixed_step(e, STEP)
+    p = physics.attach(e)
+    physics.physics_set_gravity(p, math.vec3(0.0, 0.0 - G, 0.0))
+    ground = engine.object(e, "Ground", loader.cube(1.0))
+    behaviour.object_set_position(ground, core.vec3(0.0, 0.0 - 1.0, 0.0))
+    physics.box_collider(ground, core.vec3(5000.0, 1.0, 5000.0), physics.material(1.0, 0.0))
+    body = engine.object(e, "Car", loader.cube(1.0))
+    behaviour.object_set_position(body, core.vec3(0.0, 0.45, 0.0))
+    spec = vehicle.spec_formula()
+    spec.drive.traction = 0.12
+    c = car.attach(body, spec, vehicle.formula_mass(), vehicle.formula_inertia())
+    v = car.vehicle_of(c)
+    _a = sound.attach_headless(e, 48000)
+    g_heard = calloc(HEARD, 8)
+    voiced = car.sound_generated(c, 8, heard_log, null, 0.2, 48000)
+    car.sound_levels(c, 1.0, 0.0, 0.0)
+    vehicle.set_gear(v, 3)
+    vehicle.set_throttle(v, 1.0)
+    i = 0
+    while i < 240 * 20 && vehicle.speed(v) < 25.0 {
+        run_on(e, 1)
+        i = i + 1
+    }
+    quiet = car.engine_events(c, car.LIMITER) == 0
+    vehicle.set_speed_limiter(v, LIMIT)
+    run_on(e, 240 * 4)
+    from = g_heard_n
+    cuts = 0.0
+    i = 0
+    while i < 240 * 2 {
+        run_on(e, 1)
+        cuts = cuts + vehicle.engine_cut(v)
+        i = i + 1
+    }
+    cuts = cuts / 480.0
+    chunks = g_heard_n - from
+    loads = 0.0
+    on = 0
+    off = 0
+    turns = 0
+    k = from
+    while k < g_heard_n {
+        load = (g_heard as float[])[0..HEARD][k]
+        loads = loads + load
+        if load > 0.8 { on = on + 1 }
+        if load < 0.2 { off = off + 1 }
+        if k > from && absf(load - (g_heard as float[])[0..HEARD][k - 1]) > 0.3 { turns = turns + 1 }
+        k = k + 1
+    }
+    loads = loads / (chunks as float)
+    println("  held at ${vehicle.speed(v)} m/s, ${vehicle.rpm(v)} rpm, ${cuts} of the firings cut: ${chunks} chunks, ${loads} of full load on average, ${on} on load, ${off} off it, ${turns} turns")
+    check("one LIMITER as it comes in, none before (${car.engine_events(c, car.LIMITER)}), and no BACKFIRE", quiet && car.engine_events(c, car.LIMITER) == 1 && car.engine_events(c, car.BACKFIRE) == 0)
+    check("some cycles are heard on load and some off it", voiced && on > chunks / 50 && off > chunks / 10 && turns > 20)
+    check("as many as are not cut (${loads}, ${1.0 - cuts})", absf(loads - (1.0 - cuts)) < 0.05)
+    check("a voice is told of the cut (${car.chunk_cut(c)}) and that the pedal is down", car.chunk_cut(c) > 0.0 && car.chunk_throttle(c) == 1.0)
+    vehicle.set_speed_limiter(v, 0.0)
+    run_on(e, 240)
+    from = g_heard_n
+    run_on(e, 60)
+    least = 1.0
+    k = from
+    while k < g_heard_n {
+        if (g_heard as float[])[0..HEARD][k] < least { least = (g_heard as float[])[0..HEARD][k] }
+        k = k + 1
+    }
+    check("let go of it is on load throughout (${least})", g_heard_n > from && least > 0.999 && car.chunk_cut(c) == 0.0)
+    vehicle.set_ignition_cut(v, 0.3)
+    run_on(e, 20)
+    check("another cut is another LIMITER", car.engine_events(c, car.LIMITER) == 2)
+    engine.free(e)
+    vehicle.spec_free(spec)
+    free(g_heard)
+}
+
+main() {
+    println("ignition_cut: a car's firings cut, the throttle left open")
+    held(false, 2, 30)
+    held(false, 2, 60)
+    held(false, 3, 60)
+    held(false, 3, 240)
+    held(false, 2, 400)
+    held(true, 3, 60)
+    held(true, 3, 240)
+    set_late_and_off()
+    cut_by_the_game()
+    to_the_bit()
+    heard()
+    if g_failures == 0 {
+        println("ignition_cut: all checks passed (${g_checks})")
+    } else {
+        println("ignition_cut: ${g_failures} of ${g_checks} checks FAILED")
+        exit(1)
+    }
+}
