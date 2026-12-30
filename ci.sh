@@ -10,6 +10,7 @@
 case "$(uname -s) ${AE3D_CI_TIER:-} ${AE3D_CI_SHARD:-}" in
     MINGW*" platform "*|MSYS*" platform "*|UCRT*" platform "*) leg=windows ;;
     Linux*" suites 1/6") leg=cut ;;
+    Linux*" suites 2/6"|Linux*" suites 3/6") exec bash ci_next.sh ;;
     *) echo "nothing to do on this runner"; exit 0 ;;
 esac
 export AE3D_HIDDEN=1 AE3D_AUDIO=0
@@ -47,7 +48,7 @@ if [ "$leg" = cut ]; then
     mkdir -p "$out/before" "$out/with"
     from fix/beside-a-cut-2115 "$root/../cut" || exit 1
     head=$(git rev-parse HEAD)
-    git checkout -q 280cc5e88
+    git checkout -q 60be1de21
     export AE3D_PROBE_PNG="$out/before"
     ran "$out/before" test_plain_pixels
     git checkout -q "$head"
