@@ -53,6 +53,13 @@ to the object's local place under its parent
 (`object_set_world_position`); a group can be moved and its bodies still
 fall where it is.
 
+A world takes memory for contacts as they come, so the first step of a big
+crash pays for it as well. `physics.set_contact_room(n)` before `attach` takes
+it when the world is made, for that world and those of the scenes loaded
+after it. `physics.most_contacts(p)` says how many a world has held at once:
+play the busiest moment, read it, ask for it. `AE3D_PROFILE=1` prints it as
+the world goes. The steps are the same to the bit either way (#2178).
+
 | | |
 |---|---|
 | `rigidbody(o, DYNAMIC \| KINEMATIC \| STATIC)` | the component; a collider on an object without one makes a static body |
@@ -512,6 +519,24 @@ not bodies at all but a model each, stepped with the world.
   downshift's blip is heard on load and as long at any step rate the car
   holds at (#1560). `save` and `restore` take the car's whole
   state as floats, for rewinds and replays.
+- **Ignition cut and speed limiter** (#2191): `vehicle.set_ignition_cut(v,
+  share)` makes a share of the engine's firings miss, 0 (none, the default)
+  to 1 (all), and leaves the throttle where the pedal has it. It is for a
+  law of the game's own: a launch's revs, a flat shift, an engine that
+  misses. `vehicle.set_speed_limiter(v, m_s)` holds a road speed by the
+  same cut, as a pit lane's limiter does with the foot flat; 0 is none. It
+  cuts nothing `LIMITER_BAND` (0.5 m/s) under its speed, everything at it
+  and in proportion between, so a car comes up to it and not past it. It
+  cuts and never brakes: faster than its speed, or downhill, a car is
+  slowed by its drag and its engine alone. `vehicle.engine_cut(v)` is the
+  share that misses now, the greater of the two. With `engine_throttle`
+  open it tells a cut from a lifted foot. A cut engine is braked by its
+  friction (`drive.friction`, `drive.friction_rpm`); `drive.pumping` is the
+  share of that which a shut throttle makes and an open one spares. No
+  source was found for that share, so it is 0: the same friction either
+  way, until a car's spec says otherwise. The cut is in the saved state
+  (`save`, `restore`: `STATE_FLOATS` is 88, it was 85), and a car that never
+  asks for one runs the same to the bit. `tests/test_ignition_cut` holds it.
 - **The tyre in the ride** (`set_tyre_ride(spec, corner, stiffness,
   damping, unsprung)`, #1301): the tyre's vertical stiffness and damping,
   and the corner's unsprung mass (the wheel, upright, brake and half the
@@ -619,7 +644,10 @@ not bodies at all but a model each, stepped with the world.
   touches its peak for one step leaves nothing, and a mark comes in and goes
   out with no edge across the road; `smoke(c, seed)` puffs from each tyre from 1.2 of its peak, full at
   2, weighted by the power its patch turns to heat (full at 50 kW), so a
-  slow slide does not billow. A lock-up is a blue-grey haze seen through:
+  slow slide does not billow. Both ask the ground: `vehicle.set_surface_smoke(v,
+  material, share)` and `vehicle.set_surface_marks(v, material, share)` give
+  a ground's share of a road's, 1 unless told. A gravel bed gives way under a
+  tyre before it burns, so give it 0 (#2175). A lock-up is a blue-grey haze seen through:
   born about the tread's width, grown to about the wheel's size, gone in 0.35
   to 0.7 s. A tyre sliding on builds it over 1.5 s (`SMOKE_BUILD`) to a spin's
   thick cloud, up to 4 m and 2.6 s, less the faster the car goes
@@ -642,7 +670,9 @@ not bodies at all but a model each, stepped with the world.
   a soaked road is `1 - (1 - a)^w` from one of wetness `w` (Beer and Lambert),
   a thin even mist ([before and after](images/spray-damp-road.webp)). `thins` in the look says how much of the missing water
   thins the puffs, 1 all of it; what it leaves makes them fewer, down to 0,
-  which costs less to draw on a damp road and shows them apart. The drops are mostly 0.1 mm and
+  which costs less to draw on a damp road and shows them apart. `carries`, 0.05, is
+  the least share of that water a puff has: at wetness 0.01 there are a fifth as
+  many puffs with 0.05 each. The drops are mostly 0.1 mm and
   under (TRL's spray studies; Weir, Strange and Heffley, FHWA 1978), the
   air's within 0.03 s (Stokes), so the spray is a mist that rises a metre
   or so, hangs in the wake and settles at 0.3 m/s: the car behind drives
@@ -1425,7 +1455,8 @@ A foot, a get-up and a meter all ask what a point stands on. The static world an
   and height field storage alive. Passing `false` releases the snapshot,
   as does freeing the physics world.
 - `ledge_ahead(controller, way, reach, high, deep, least)`: what stands in a character's way that is too high to step onto and no higher than `high`. A `Ledge` has the near edge, the level way over it (square to its side, however it is come at), its height over the ground before it, its depth and far edge where it ends within `deep`, the ground a capsule's radius past that, and the object it is of. The world is read a column every `least` metres along the one line, so a top at least that deep is met wherever it stands, and each edge is then halved to 1 mm. What hangs over the head, or lower but too high to go over, is passed under. `room` is the air over the top, a box the body's width that reaches a capsule's radius before and past it, up to the character's height; `left` and `right` are how far the top goes on to each side, up to `deep` or the body's own half width (#2019). A drop before it, a top too steep to stand on or a ceiling in the way is no ledge; what moves is not seen. Two casts a column on open ground: 80 for 4 m at 0.1 m, so look when asked to, not every step. Which take goes over it is [the animator's to choose](motion/animator.md#which-take-for-the-ledge-ahead).
-- `ground_below_near(p, at, ..., near)`: the same as `ground_below`, with the static shapes about the point gathered once (`static_near_gather`), a ray where no shape's bounds come not cast: a walker's feet read about 53 points a frame, and 70% of the rays were not cast.
+- `ground_below_near(p, at, ..., near)`: the same as `ground_below`, with the static shapes about the point gathered once (`static_near_gather`), a ray where no shape's bounds come not cast, and the others cast on the shapes gathered, not down the world's trees: the same answer to the bit. A mesh or a height field is not asked for what it cannot answer (whether the point is inside it, or, with no triangle there facing down, what is over it).
+- `static_near_about(p, near, lower, upper, spare)` (#2136): `static_near_gather` for a box that goes little way between asks (a figure's), gathered `spare` metres wider and kept while the box lies in it and nothing static has been made, moved or taken away (`static_version`). What moves (a lift, a crate) is not static ground and changes nothing. `near.rays` and `near.casts` count what the reads given it cast: rays through the world, and rays on one gathered shape. `ikrig.feet_ground_cost` gives a figure's.
 - `ground_below_from(p, at, from, ..., near)` (#1083): for a point that came from height `from` (the ground its foot stood on last). A point inside a solid hanging over a gap, come from the solid's underside's height or over it, was pressed in from over it and stands on the solid however deep it is; come from under that height, it is read as `ground_below_near` reads it (nearer the underside, from under it; nearer the top, through its side). Read so whatever it came from, a toe pressed more than halfway into the plaza ramp's 0.1 m slab took the floor under the ramp for its ground and stood 37 to 51 mm inside the ramp.
 - `static_depth(p, point, reach)`: how far a point is inside a solid, the shortest way out.
 
@@ -1525,11 +1556,12 @@ kerbs as mesh colliders, its crates, bins and benches as dynamic bodies
 with the convex hull of their own mesh (built to the vertex budget a hull
 holds: a bevelled crate is 56 corners and more edges than the limit, so
 its hull is the tightest 32-vertex one); a car is built from hulls and
-driven on wheel joints; thirteen bystanders -- the pipeline's zombie
-figure, skin and clothes weighted to a rig of its own for each, worn by
-a ragdoll -- stand on the pavements and in the road or walk the
-pavements on the export's gait cycle, sprung or driven until the car's
-hit events name them, and fall as their ragdolls fall. The street is
+driven on wheel joints; thirteen bystanders, people on the animation
+pipeline (`ae3d.character`, the models of `resources/people`) with their
+bodies in the world, stand on the pavements and in the road or walk the
+pavements and turn back at the end of their stretch. They step round each
+other, step out a nudge from the car (`character.set_met`), go down awake
+from a hit, and get up after three seconds to walk on. The street is
 five blocks into a fog whole by 230 m; `AE3D_CAMX/Y/Z` and
 `AE3D_AIMX/Y/Z` place the camera by number. The chase camera hangs on a
 boom from over the car (`physics.camera_boom`) against the world's

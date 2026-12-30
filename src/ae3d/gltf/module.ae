@@ -50,6 +50,7 @@ import ae3d.geometry
 import ae3d.blob
 import ae3d.morph
 import ae3d.skin
+import ae3d.pose
 import ae3d.anim
 import ae3d.crowd
 import ae3d.picture
@@ -69,6 +70,7 @@ extern calloc(count: int, size: int) -> ptr
 extern malloc(size: long) -> ptr
 extern free(p: ptr)
 extern memcpy(dst: ptr, src: ptr, n: long) -> ptr
+extern memset(p: ptr, value: int, n: long) -> ptr
 
 const COMPONENT_BYTE = 5120
 const COMPONENT_UBYTE = 5121
@@ -244,6 +246,19 @@ struct Reader {
     buffers: ptr        // list of *GltfBuffer, in the file's order
     scene: *GltfScene
     apart: ptr          // int[]: 1 for each material uv_way has warned of
+    units: ptr          // *NodeUnits[nodes] (settle_units), or null: every node as the file has it
+}
+
+// What taking the scale and the tilt above a skeleton into it (settle_units)
+// did to a node: its place is `carry` times the file's, its scale `scale`
+// times, and a length in its own frame `below` times. Its place and its turn
+// are turned by `over`, and a way in its own frame by `under`.
+struct NodeUnits {
+    carry: float
+    scale: float
+    below: float
+    over: Quat
+    under: Quat
 }
 
 warn(r: *Reader, what: string) {
@@ -1394,6 +1409,198 @@ load_nodes(r: *Reader) {
 }
 
 // ---------------------------------------------------------------------------
+// Units.
+// ---------------------------------------------------------------------------
+
+// A skeleton's lengths in metres, whatever unit it was authored in (#2129).
+// A centimetre rig is often exported with its joints at a hundredth of their
+// size under a node scaled by 100, and everything that measures a pose or a
+// clip in its joints' own frames -- a walk's pace, a step's length, a foot
+// at rest -- read a hundredth of it. The even scale of the nodes above the
+// joints is taken off them and into what is under them: the joints' places,
+// the clips that move them (read_sampler), the inverse binds (load_skins),
+// a spring's lengths. A node that holds no joint takes it into its own
+// scale. Every node stands where the file puts it, and every vertex.
+//
+// With W a node's place in the world, T, R and S its own and c the scale
+// taken off above it: W(parent) c T(t) R S = W(parent) T(c t) R S c, an even
+// scale trading places with a turn and with any scale. So its place is c
+// times the file's, and c passes on to what is under it.
+//
+// And upright (#2194): an armature exported with its own up along z stands
+// under a node that tilts it, and what reads a root's way over the ground, or
+// a hip's height, in the rig's own axes read its bounce and its depth. The
+// turn of a node above the joints that tilts them is taken into what is under
+// it in the same way. With Q the turn taken off above: W(parent) Q T(t) R =
+// W(parent) T(Q t) (Q R). A joint keeps Q R and is where it was, turned as it
+// was, so nothing under it changes, nor its inverse bind; a node above the
+// joints passes Q R on where that tilts, and keeps it where it only turns the
+// figure about. One an animation turns keeps its own, and one whose scale is
+// not the same along every axis, which no turn trades places with.
+settle_units(r: *Reader) {
+    skins = array_field(r.root, "skins")
+    nodes = array_field(r.root, "nodes")
+    count = list.size(r.scene.nodes)
+    if array_count(skins) == 0 || count == 0 { return }
+    // 1 a joint, 2 a node with a joint somewhere under it.
+    holds = calloc(count, 4) as int[]
+    parents = calloc(count, 4) as int[]
+    i = 0
+    while i < count {
+        parents[i] = 0 - 1
+        i = i + 1
+    }
+    i = 0
+    while i < count {
+        children = json.object_get_raw(json.array_get_raw(nodes, i), "children")
+        k = 0
+        while k < array_count(children) {
+            child = json.get_int(json.array_get_raw(children, k))
+            if child >= 0 && child < count { parents[child] = i }
+            k = k + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < array_count(skins) {
+        joints = json.object_get_raw(json.array_get_raw(skins, i), "joints")
+        k = 0
+        while k < array_count(joints) {
+            joint = json.get_int(json.array_get_raw(joints, k))
+            if joint >= 0 && joint < count { holds[joint] = 1 }
+            k = k + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    while i < count {
+        if holds[i] == 1 {
+            at = parents[i]
+            while at >= 0 && holds[at] == 0 {
+                holds[at] = 2
+                at = parents[at]
+            }
+        }
+        i = i + 1
+    }
+    any = false
+    i = 0
+    while i < count {
+        if holds[i] == 2 {
+            above = list.get_raw(r.scene.nodes, i) as *Model
+            if even_scale(above) != 1.0 || tilts(above.rotation) { any = true }
+        }
+        i = i + 1
+    }
+    if any {
+        nodes_turned(r, holds, count)
+        r.units = calloc(count, sizeof(NodeUnits))
+        i = 0
+        while i < count {
+            settle_node(r, i, holds, parents, count)
+            i = i + 1
+        }
+    }
+    free(holds as ptr)
+    free(parents as ptr)
+}
+
+// Node `i` settled, what is above it first.
+settle_node(r: *Reader, i: int, holds: int[], parents: int[], count: int) {
+    u = units_at(r, i)
+    if u.scale != 0.0 { return }
+    u.carry = 1.0
+    u.scale = 1.0
+    u.below = 1.0
+    u.over = core.quat(0.0, 0.0, 0.0, 1.0)
+    u.under = u.over
+    if parents[0..count][i] >= 0 {
+        settle_node(r, parents[0..count][i], holds, parents, count)
+        above = units_at(r, parents[0..count][i])
+        u.carry = above.below
+        u.over = above.under
+    }
+    m = list.get_raw(r.scene.nodes, i) as *Model
+    s = m.scale
+    turned = u.over.w != 1.0
+    turn = m.rotation
+    if turned { turn = core.quat_normalize(core.quat_mul(u.over, m.rotation)) }
+    if holds[0..count][i] == 2 && tilts(turn) && (even_scale(m) != 1.0 || unscaled(s)) {
+        u.under = turn
+        turn = core.quat(0.0, 0.0, 0.0, 1.0)
+        turned = true
+    }
+    if turned { core.model_set_rotation(m, turn) }
+    if holds[0..count][i] == 0 {
+        u.scale = u.carry
+        core.model_set_scale(m, s.x * u.carry, s.y * u.carry, s.z * u.carry)
+    } else {
+        u.below = u.carry
+        even = even_scale(m)
+        if holds[0..count][i] >= 2 && even != 1.0 {
+            u.below = u.carry * even
+            u.scale = 1.0 / even
+            core.model_set_scale(m, 1.0, 1.0, 1.0)
+        }
+    }
+    p = m.position
+    if u.over.w != 1.0 { p = core.quat_apply(u.over, p) }
+    core.model_set_position(m, p.x * u.carry, p.y * u.carry, p.z * u.carry)
+}
+
+// The nodes above the joints whose turn an animation gives: marked 3 in
+// `holds`, above the joints as those marked 2 but for keeping their own turn.
+nodes_turned(r: *Reader, holds: int[], count: int) {
+    animations = array_field(r.root, "animations")
+    a = 0
+    while a < array_count(animations) {
+        channels = json.object_get_raw(json.array_get_raw(animations, a), "channels")
+        c = 0
+        while c < array_count(channels) {
+            target = json.object_get_raw(json.array_get_raw(channels, c), "target")
+            node = int_field(target, "node", 0 - 1)
+            path = text_field(target, "path")
+            if path == "rotation" && node >= 0 && node < count && holds[0..count][node] == 2 { holds[0..count][node] = 3 }
+            string.free(path)
+            c = c + 1
+        }
+        a = a + 1
+    }
+}
+
+// Whether turn `q` takes up off the upright, by over a ten-thousandth.
+tilts(q: Quat) -> bool {
+    up = core.quat_apply(q, core.vec3(0.0, 1.0, 0.0))
+    return up.y < 0.0 || core.sqrt_of(up.x * up.x + up.z * up.z) > 0.0001
+}
+
+// Whether `s` is no scale at all, to a part in 100,000.
+unscaled(s: Vec3) -> bool {
+    return core.abs_of(s.x - 1.0) <= 0.00001 && core.abs_of(s.y - 1.0) <= 0.00001 && core.abs_of(s.z - 1.0) <= 0.00001
+}
+
+units_at(r: *Reader, i: int) -> *NodeUnits {
+    return (r.units + i * sizeof(NodeUnits)) as *NodeUnits
+}
+
+// How many times the file's a length in node `i`'s own frame is.
+units_below(r: *Reader, i: int) -> float {
+    if r.units == null || i < 0 || i >= list.size(r.scene.nodes) { return 1.0 }
+    return units_at(r, i).below
+}
+
+// The scale of `m` where it is the same along every axis, to a part in
+// 100,000 (a file's floats have about seven figures); 1 for one that is not,
+// and for a mirror or a nothing, which stay the node's.
+even_scale(m: *Model) -> float {
+    s = m.scale
+    if s.x <= 0.0 { return 1.0 }
+    if core.abs_of(s.y - s.x) > 0.00001 * s.x || core.abs_of(s.z - s.x) > 0.00001 * s.x { return 1.0 }
+    if core.abs_of(s.x - 1.0) <= 0.00001 { return 1.0 }
+    return s.x
+}
+
+// ---------------------------------------------------------------------------
 // Lights.
 // ---------------------------------------------------------------------------
 
@@ -1464,6 +1671,24 @@ light_of(r: *Reader, def: ptr, at: *Model) -> *Light {
 // Skins.
 // ---------------------------------------------------------------------------
 
+// `m` followed by a scale of `k` along every axis.
+grown(m: Mat4, k: float) -> Mat4 {
+    g = m
+    g.m0 = m.m0 * k
+    g.m1 = m.m1 * k
+    g.m2 = m.m2 * k
+    g.m4 = m.m4 * k
+    g.m5 = m.m5 * k
+    g.m6 = m.m6 * k
+    g.m8 = m.m8 * k
+    g.m9 = m.m9 * k
+    g.m10 = m.m10 * k
+    g.m12 = m.m12 * k
+    g.m13 = m.m13 * k
+    g.m14 = m.m14 * k
+    return g
+}
+
 // Every skin as a skeleton over the joint nodes, in the skin's order (which
 // is the order the vertices' joint indices count in), with the inverse bind
 // matrices the file gives, and every primitive of a node that names the skin
@@ -1508,6 +1733,9 @@ load_skins(r: *Reader) {
                     inverse.m13 = accessor_get(ibm, j, 13)
                     inverse.m14 = accessor_get(ibm, j, 14)
                     inverse.m15 = accessor_get(ibm, j, 15)
+                    // The joint's frame in metres (settle_units).
+                    k = units_below(r, node_index)
+                    if k != 1.0 { inverse = grown(inverse, k) }
                     skin.skeleton_set_inverse_bind(s, index, inverse)
                 }
             }
@@ -1547,10 +1775,12 @@ load_skins(r: *Reader) {
 // Animations.
 // ---------------------------------------------------------------------------
 
-// A sampler's keys onto a channel: STEP and LINEAR as they are, CUBICSPLINE
+// A sampler's keys onto a channel, its values `by` times the file's
+// (settle_units; 1 for a turn), a place and a turn turned by `over` as well:
+// STEP and LINEAR as they are, CUBICSPLINE
 // with the in-tangent, the value and the out-tangent the output holds for
 // each key, in that order.
-read_sampler(r: *Reader, sampler: ptr, target: int) -> *AnimChannel {
+read_sampler(r: *Reader, sampler: ptr, target: int, by: float, over: Quat) -> *AnimChannel {
     input = accessor_open(r, int_field(sampler, "input", 0 - 1))
     if input == null { return null }
     output = accessor_open(r, int_field(sampler, "output", 0 - 1))
@@ -1571,17 +1801,14 @@ read_sampler(r: *Reader, sampler: ptr, target: int) -> *AnimChannel {
         if interpolation == anim.CUBIC {
             base = k * 3
             if base + 2 < output.count {
-                anim.channel_add_cubic_key(c, t,
-                    accessor_get(output, base + 1, 0), accessor_get(output, base + 1, 1),
-                    accessor_get(output, base + 1, 2), value_w(output, base + 1, width),
-                    accessor_get(output, base, 0), accessor_get(output, base, 1),
-                    accessor_get(output, base, 2), value_w(output, base, width),
-                    accessor_get(output, base + 2, 0), accessor_get(output, base + 2, 1),
-                    accessor_get(output, base + 2, 2), value_w(output, base + 2, width))
+                at = key_value(output, base + 1, width, by, over)
+                into = key_value(output, base, width, by, over)
+                out = key_value(output, base + 2, width, by, over)
+                anim.channel_add_cubic_key(c, t, at.x, at.y, at.z, at.w, into.x, into.y, into.z, into.w, out.x, out.y, out.z, out.w)
             }
         } else if k < output.count {
-            anim.channel_add_key(c, t, accessor_get(output, k, 0), accessor_get(output, k, 1),
-                                 accessor_get(output, k, 2), value_w(output, k, width))
+            at = key_value(output, k, width, by, over)
+            anim.channel_add_key(c, t, at.x, at.y, at.z, at.w)
         }
         k = k + 1
     }
@@ -1669,6 +1896,17 @@ value_w(a: *Accessor, i: int, width: int) -> float {
     return accessor_get(a, i, 3)
 }
 
+// Value `i` of an animation's output, `by` times the file's and turned by
+// `over`: three numbers a place, four a turn (or its tangent, which a turn
+// goes into as it does into the turn).
+key_value(a: *Accessor, i: int, width: int, by: float, over: Quat) -> Quat {
+    v = core.quat(accessor_get(a, i, 0) * by, accessor_get(a, i, 1) * by, accessor_get(a, i, 2) * by, value_w(a, i, width))
+    if over.w == 1.0 { return v }
+    if width >= 4 { return core.quat_mul(over, v) }
+    p = core.quat_apply(over, core.vec3(v.x, v.y, v.z))
+    return core.quat(p.x, p.y, p.z, 0.0)
+}
+
 load_animations(r: *Reader) {
     animations = array_field(r.root, "animations")
     count = array_count(animations)
@@ -1704,7 +1942,13 @@ load_animations(r: *Reader) {
                 if kind == anim.WEIGHTS {
                     track = read_weights(r, json.array_get_raw(samplers, sampler_index), node_index)
                 } else {
-                    track = read_sampler(r, json.array_get_raw(samplers, sampler_index), kind)
+                    by = 1.0
+                    over = core.quat(0.0, 0.0, 0.0, 1.0)
+                    if r.units != null {
+                        if kind == anim.TRANSLATION { by = units_at(r, node_index).carry }
+                        if kind == anim.SCALE { by = units_at(r, node_index).scale } else { over = units_at(r, node_index).over }
+                    }
+                    track = read_sampler(r, json.array_get_raw(samplers, sampler_index), kind, by, over)
                 }
                 if track != null {
                     node = list.get_raw(r.scene.nodes, node_index) as *Model
@@ -1721,22 +1965,138 @@ load_animations(r: *Reader) {
 
 // The clip of `animation` driving `node`, made on first use.
 clip_for(r: *Reader, animation: string, node: *Model) -> *Clip {
+    existing = clip_of(r, animation, node)
+    if existing != null { return existing }
     full = string.concat(animation, string.concat(":", node.name))
-    i = 0
-    count = list.size(r.scene.clips)
-    while i < count {
-        existing = list.get_raw(r.scene.clips, i) as *Clip
-        if list.get_raw(r.scene.clip_nodes, i) == node as ptr && anim.clip_name(existing) == full {
-            string.free(full)
-            return existing
-        }
-        i = i + 1
-    }
     clip = anim.clip_new(full)
     string.free(full)
     list.add_raw(r.scene.clips, clip as ptr)
     list.add_raw(r.scene.clip_nodes, node as ptr)
     return clip
+}
+
+// The clip of `animation` driving `node`, or null.
+clip_of(r: *Reader, animation: string, node: *Model) -> *Clip {
+    full = string.concat(animation, string.concat(":", node.name))
+    found = null as *Clip
+    i = 0
+    while i < list.size(r.scene.clips) && found == null {
+        existing = list.get_raw(r.scene.clips, i) as *Clip
+        if list.get_raw(r.scene.clip_nodes, i) == node as ptr && anim.clip_name(existing) == full { found = existing }
+        i = i + 1
+    }
+    string.free(full)
+    return found
+}
+
+// ---------------------------------------------------------------------------
+// Legs.
+// ---------------------------------------------------------------------------
+
+// A leg hang_legs has hung under its hips, and how the two stood under the
+// parent they shared.
+struct Hung {
+    thigh: ptr
+    hips: ptr
+    thigh_rest: Local
+    hips_rest: Local
+}
+
+// A figure's legs under its hips (#2205). Some exporters' rigs hang the
+// thighs beside the hips, from the root on the ground, their feet having been
+// put by an animator's own handles. Everything that moves a pelvis takes the
+// legs to go with it, as a person's do: a take made for the figure, a step's
+// lowering, a body's fall. There the hips went and the legs stayed, reaching
+// after their feet. Hung under the hips each stands where it stood, and so
+// does every vertex; its clips are said again to suit (hang_clips). A figure
+// whose legs hang there already is left as it is, and one whose hips are not
+// over its trunk, or are scaled more along one axis than another, too.
+//
+// The legs hung, for hang_clips; null for none.
+hang_legs(r: *Reader) -> ptr {
+    legs = null as ptr
+    i = 0
+    while i < list.size(r.scene.skeletons) {
+        rig = pose.of_skeleton(list.get_raw(r.scene.skeletons, i) as *Skeleton)
+        hips = 0 - 1
+        spine = 0 - 1
+        if rig != null {
+            hips = pose.human(rig, pose.PELVIS)
+            spine = pose.human(rig, pose.SPINE_01)
+        }
+        if hips >= 0 && spine >= 0 && pose.subtree_contains(rig, hips, spine) {
+            over = pose.joint(rig, hips)
+            side = 0
+            while side < 2 {
+                slot = pose.THIGH_L
+                if side == 1 { slot = pose.THIGH_R }
+                thigh = pose.human(rig, slot)
+                if thigh >= 0 && (even_scale(over) != 1.0 || unscaled(over.scale)) {
+                    m = pose.joint(rig, thigh)
+                    if m != over && m.parent != null && m.parent == over.parent {
+                        if legs == null { legs = list.new() }
+                        list.add_raw(legs, hang_leg(m, over) as ptr)
+                    }
+                }
+                side = side + 1
+            }
+        }
+        if rig != null { pose.rig_free(rig) }
+        i = i + 1
+    }
+    return legs
+}
+
+hang_leg(m: *Model, over: *Model) -> *Hung {
+    h = heap.new(Hung)
+    h.thigh = m as ptr
+    h.hips = over as ptr
+    h.thigh_rest = Local { at: m.position, turn: m.rotation, scale: m.scale }
+    h.hips_rest = Local { at: over.position, turn: over.rotation, scale: over.scale }
+    l = anim.local_under(h.thigh_rest, h.hips_rest)
+    core.model_set_parent(m, over)
+    core.model_set_position(m, l.at.x, l.at.y, l.at.z)
+    core.model_set_rotation(m, l.turn)
+    core.model_set_scale(m, l.scale.x, l.scale.y, l.scale.z)
+    return h
+}
+
+// Every animation that moves a hung leg or its hips, its leg's clip said
+// under the hips (anim.clip_hang): one that moved the hips alone left the leg
+// where it was, and now holds it there.
+hang_clips(r: *Reader, legs: ptr) {
+    if legs == null { return }
+    a = 0
+    while a < list.size(r.scene.animation_names) {
+        name = text_of(list.get_raw(r.scene.animation_names, a))
+        // Two animations of one name are one clip a node (clip_for).
+        again = false
+        b = 0
+        while b < a {
+            if text_of(list.get_raw(r.scene.animation_names, b)) == name { again = true }
+            b = b + 1
+        }
+        i = 0
+        while i < list.size(legs) && !again {
+            h = list.get_raw(legs, i) as *Hung
+            over = clip_of(r, name, h.hips as *Model)
+            if over != null || clip_of(r, name, h.thigh as *Model) != null {
+                anim.clip_hang(clip_for(r, name, h.thigh as *Model), over, h.thigh_rest, h.hips_rest)
+            }
+            i = i + 1
+        }
+        a = a + 1
+    }
+}
+
+hung_free(legs: ptr) {
+    if legs == null { return }
+    i = 0
+    while i < list.size(legs) {
+        heap.free(list.get_raw(legs, i) as *Hung)
+        i = i + 1
+    }
+    list.free(legs)
 }
 
 // ---------------------------------------------------------------------------
@@ -1844,11 +2204,14 @@ parse(path: string, file_bytes: @keep ptr, size: long, crc: long) -> *GltfScene 
     r.scene = scene
     r.apart = calloc(array_count(array_field(root, "materials")) + 1, 8)
     name_unread(r)
+    r.units = null
     load_buffers(r, glb_bin, glb_bin_size)
     decode_images(r)
     load_nodes(r)
+    settle_units(r)
     load_lights(r)
     load_skins(r)
+    legs = hang_legs(r)
     // The animations: another scene's from the same bytes where there is
     // one, read from the file otherwise and offered to the scenes after.
     held = anims_find(size, crc)
@@ -1856,9 +2219,12 @@ parse(path: string, file_bytes: @keep ptr, size: long, crc: long) -> *GltfScene 
         anims_take(scene, held)
     } else {
         load_animations(r)
+        hang_clips(r, legs)
         anims_offer(scene, size, crc)
     }
+    hung_free(legs)
     load_springs(r)
+    settle_springs(r)
 
     // The buffers are read into the meshes and clips; nothing keeps them.
     i = 0
@@ -1870,6 +2236,7 @@ parse(path: string, file_bytes: @keep ptr, size: long, crc: long) -> *GltfScene 
     }
     list.free(r.buffers)
     free(r.apart)
+    free(r.units)
     heap.free(r)
     json.free(root)
     blob.free_bytes(file_bytes)
@@ -2248,8 +2615,13 @@ share_primitive(src: *Model) -> *Model {
 instance_lights(from: *GltfScene, s: *GltfScene) {
     i = 0
     while i < list.size(from.lights) {
+        its = list.get_raw(from.lights, i) as *Light
         l = heap.new(Light)
-        memcpy(l as ptr, list.get_raw(from.lights, i), sizeof(Light) as long)
+        memcpy(l as ptr, its as ptr, sizeof(Light) as long)
+        // The name again, by a store, which takes a reference: light_free gives
+        // one back for each light (#2209).
+        memset((l as ptr) + offsetof(Light, name), 0, sizeof(string) as long)
+        l.name = its.name
         l.serial = core.light_serial()
         list.add_raw(s.lights, l as ptr)
         i = i + 1
@@ -2472,6 +2844,56 @@ load_springs(r: *Reader) {
         list.add_raw(r.scene.springs, sg as ptr)
         g = g + 1
     }
+}
+
+// The springs' lengths in their nodes' frames, as settle_units left those.
+settle_springs(r: *Reader) {
+    if r.units == null { return }
+    i = 0
+    while i < list.size(r.scene.spring_colliders) {
+        vc = list.get_raw(r.scene.spring_colliders, i) as *VrmCollider
+        k = units_of(r, vc.node)
+        vc.offset = core.v3_mul(way_under(r, vc.node, vc.offset), k)
+        vc.tail = core.v3_mul(way_under(r, vc.node, vc.tail), k)
+        vc.radius = vc.radius * k
+        i = i + 1
+    }
+    i = 0
+    while i < list.size(r.scene.springs) {
+        sg = list.get_raw(r.scene.springs, i) as *VrmSpring
+        j = 0
+        while j < list.size(sg.joints) {
+            jt = list.get_raw(sg.joints, j) as *VrmSpringJoint
+            jt.hit_radius = jt.hit_radius * units_of(r, jt.node)
+            j = j + 1
+        }
+        i = i + 1
+    }
+}
+
+// The way `v` in the file's frame of the node whose model is `node`, in the
+// frame settle_units left it.
+way_under(r: *Reader, node: ptr, v: Vec3) -> Vec3 {
+    i = 0
+    while i < list.size(r.scene.nodes) {
+        if list.get_raw(r.scene.nodes, i) == node {
+            q = units_at(r, i).under
+            if q.w == 1.0 { return v }
+            return core.quat_apply(q, v)
+        }
+        i = i + 1
+    }
+    return v
+}
+
+// units_below of the node whose model is `node`.
+units_of(r: *Reader, node: ptr) -> float {
+    i = 0
+    while i < list.size(r.scene.nodes) {
+        if list.get_raw(r.scene.nodes, i) == node { return units_below(r, i) }
+        i = i + 1
+    }
+    return 1.0
 }
 
 load_springs_vrm1(r: *Reader, ext: ptr) {

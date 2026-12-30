@@ -140,7 +140,12 @@ grass.grass_field_free(e, f)
   by default. The sun on a blade's far side comes out on the near one, 0.67 of
   what it would reflect, as measured in grass (Sellers, 1985), so a field looked
   at toward the sun glows where it was black;
-  `grass_field_set_translucency(f, share)` sets another, 0 for none.
+  `grass_field_set_translucency(f, share)` sets another, 0 for none. Toward a
+  sun 40 degrees up the darkest tenth of a lawn's blades stands at 92 of 255 in
+  green against a median of 115, where without it it was 48 against 75; from the
+  sun's side, 128 against 151, the lawn stays as it was:
+
+  ![A lawn looked at toward the sun, without and with the light through its blades](images/grass-toward-sun.webp)
 - **Levels of detail.** Cells of 2 m, 4 m and 8 m, each of 128 blades: four
   times fewer a square metre at each step out, each four times wider, so the
   clumps far off cover the ground the blades near do. A cell is drawn at the
@@ -153,6 +158,9 @@ grass.grass_field_free(e, f)
   the ground seen from above, and the coarsest level is what a builder's
   camera sees of the whole field. Past `fade_start` the blades shorten into the
   ground, gone by `fade_end` (240 m and 300 m, `grass_field_set_fade`).
+  Both are for a lens of 45 degrees up and down, or a wider one. A longer lens
+  puts them as many times as far as it magnifies, so the grass ends where a
+  blade is as small in the picture, not across the middle of it.
 - **The budget.** `grass_field_set_budget(f, blades)`, 64,000 by default:
   past it the levels are coarsened, never within 12 m of the camera, and with
   every cell at the coarsest that level is thinned at random until the
@@ -188,7 +196,8 @@ the eye and a few numbers, and nothing of a blade comes back. OpenGL 4.1 has
 no compute and keeps the cells.
 
 - **Placement.** A workgroup a 4 m tile of the square round the eye the fade
-  reaches; a tile out of the view is dropped whole. A tile's blades are
+  reaches, in the strips of it the view crosses; a tile out of the view is
+  dropped whole. A tile's blades are
   `grass_field_set_blades_per_metre` (48 by default) a square metre at
   their densest, each from its hash and the map under it: its root and
   ground, the density's share and the clearings as the cells had them.

@@ -93,6 +93,12 @@ BEGIN {
         # Benchmark smoke builds use an optimised consumer and optimised
         # standalone fallback. The ABI exclusions above still apply.
         if (path ~ /^benchmarks\//) optimise = 2
+        # An example or a tool marked optimised builds a world as it starts:
+        # its own code is optimised, over an engine that always is there.
+        if (path ~ /^(examples|tools)\//) {
+            if (route == "optimised") route = "library"
+            if (optimise) optimise = 2
+        }
         print path, route, optimise
     }
     exit
