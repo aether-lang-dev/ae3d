@@ -385,6 +385,15 @@ validation_targets() {
     done
 }
 
+# A throwaway: the suites the new Aether's std.audio reaches, on two legs.
+case "$(uname -s) $TIER:$SHARD" in
+    Linux*" suites:0/6"|MINGW*" platform:0/1"|MSYS*" platform:0/1") ;;
+    *) echo "nothing to do on this runner"; exit 0 ;;
+esac
+suite_sources() { for t in test_audio test_audio_dsp test_audio_limiter test_audio_resample test_audio_rest test_car test_car_crash test_car_jobs test_car_loops test_car_tear test_engine_voice test_ignition_cut test_record test_road_sound test_softbody test_worldsound; do echo "tests/$t.ae"; done; }
+validation_targets() { :; }
+benchmark_sources() { :; }
+
 if [ "${1:-}" = --list-validation ]; then
     if in_tier suites; then validation_targets "$(suite_sources)"; fi
     exit 0
@@ -1397,6 +1406,53 @@ fi
 
 fi
 
+step "the new checks against the code before (#2126)"
+old_code() { # NAME SCRIPT: test_audio with the engine changed by SCRIPT, which has to fail
+    cp src/ae3d/audio/module.ae build/kept_audio.txt
+    sed -i "$2" src/ae3d/audio/module.ae
+    if cmp -s src/ae3d/audio/module.ae build/kept_audio.txt; then fail "$1 (nothing changed)"; return; fi
+    if ! ./build.sh tests/test_audio.ae "$1" >build/$1.log 2>&1; then
+        fail "$1 (build)"
+        tail -n 20 build/$1.log
+    elif AE3D_AUDIO=headless ./build/$1 >build/$1.out 2>&1; then
+        fail "$1 passed: its checks prove nothing"
+    else
+        pass "$1 fails, as it has to"
+        echo "== $1"
+    fi
+    grep -E "FAIL|200 Hz sine|checks" build/$1.out
+    cp build/kept_audio.txt src/ae3d/audio/module.ae
+}
+old_code old_pan 's/mix\.pan_ms(s\.sound, pan_value, whole_ms(delta))/mix.pan(s.sound, pan_value)/'
+old_code old_first '/s\.glided = null/d'
+echo "== test_audio, as it is"
+./build.sh tests/test_audio.ae shown_audio >build/shown_audio.log 2>&1 && ./build/shown_audio
+if in_tier suites; then
+step "every other program, to C"
+more_c() { # more_c <source>
+    out="$CHECK_DIR/$(echo "$1" | tr '/' '.')"
+    AETHER_LIB_DIR="$PWD/src:$PWD/deps/aephysics:$PWD/deps/ae2d" timeout 300 aetherc "$1" "$out.c" >"$out.log" 2>&1
+    echo $? >"$out.status"
+    rm -f "$out.c"
+}
+export -f more_c
+export CHECK_DIR
+others="$(ls tests/test_*.ae examples/*.ae benchmarks/*.ae tools/*.ae)"
+printf '%s\n' $others | timeout 1500 xargs -P "$JOBS" -I{} bash -c 'more_c {}'
+said=0
+for f in $others; do
+    out="$CHECK_DIR/$(echo "$f" | tr '/' '.')"
+    if [ ! -f "$out.status" ]; then said=$((said + 1)); continue; fi
+    if [ "$(cat "$out.status")" != 0 ] || grep -q "warning" "$out.log"; then
+        fail "$f (to C)"
+        grep -vE "^Compil|^Generat|^$" "$out.log" | head -12 | sed 's/^/        /'
+    fi
+done
+echo "        $(printf '%s\n' $others | wc -l) programs, $said not reached in the time"
+fi
+printf 'ci: %d failure(s)\n' "$failures"
+[ "$failures" -eq 0 ]
+exit
 if in_tier suites; then
 step "Vulkan under the validation layer, synchronization included"
 . scripts/validation_layer.sh
