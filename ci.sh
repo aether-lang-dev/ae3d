@@ -235,7 +235,7 @@ GPU_SUITES="test_gpu_fxaa test_scene2d test_frame_limits test_frame_cap test_sha
     test_ray_occlusion test_ray_occlusion_moving test_ray_shadows test_ray_reflections test_mirror_pictures test_readback_buffers test_start
     test_render test_render_scale test_scene_hold test_scene_look test_shading_isolation
     test_shading_knobs test_shadow_batches test_shadow_cascades test_sky_light
-    test_shadows test_skinned_render test_specular_occlusion test_diffuse_transmission test_porosity test_probes_still test_ssr test_taa test_texture_swap
+    test_shadows test_skinned_render test_specular_occlusion test_diffuse_transmission test_porosity test_wet_roughness test_probes_still test_ssr test_taa test_texture_swap
     test_trace test_velocity test_vk_fence_wait test_vk_mesh test_written_mesh test_vk_msl test_weather test_shelter_drawn test_splashes
     test_emissive test_alpha_mask test_wind test_grass test_cloud_shadows test_hidden_size test_hud_hold test_agent_console test_agent_script test_agent_until test_agent_world test_instance_cull test_instance_lod test_far_impostor test_hlod test_stream_drive test_texture_release test_vk_prepass test_contact_history test_vk_rings test_vk_stages test_instance_still test_pose_bank_sets test_posed_levels test_host_framebuffer test_glpass test_vkpass test_neural_drawn test_mtlpass test_vk_host_target test_vk_native_window test_pipeline_cache test_start_uploads test_impostor_copse test_pushers"
 suite_sources() {   # the suites this tier, and this shard of it, builds and runs
