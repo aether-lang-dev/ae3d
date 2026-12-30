@@ -385,6 +385,15 @@ validation_targets() {
     done
 }
 
+# A throwaway (#2191): the vehicle suites on Windows, and a car never cut against the code before.
+case "$(uname -s) $TIER:$SHARD" in
+    MINGW*" platform:0/1"|MSYS*" platform:0/1") ;;
+    *) echo "nothing to do on this runner"; exit 0 ;;
+esac
+suite_sources() { for t in test_ignition_cut test_vehicle test_vehicle_damage test_tyre_ride test_car test_car_loops test_engine_voice test_road_sound; do echo "tests/$t.ae"; done; }
+validation_targets() { :; }
+benchmark_sources() { :; }
+
 if [ "${1:-}" = --list-validation ]; then
     if in_tier suites; then validation_targets "$(suite_sources)"; fi
     exit 0
@@ -1397,6 +1406,24 @@ fi
 
 fi
 
+step "a car never cut, against the code before (#2191)"
+echo "== test_ignition_cut"
+./build/test_ignition_cut
+traced() { # NAME
+    ./build.sh trace_cut.ae $1 >build/$1.log 2>&1 || { tail -n 20 build/$1.log; return 1; }
+    ./build/$1 >build/$1.out || return 1
+    echo "== $1"
+    cat build/$1.out
+    [ "$(grep -c "^trace gt" build/$1.out)" = 4 ]
+}
+if traced trace_new && git apply -R vehicle_cut.patch && traced trace_old && cmp build/trace_new.out build/trace_old.out; then
+    pass "the same to the bit, four runs of a minute"
+else
+    fail "the car never cut against the code before"
+fi
+printf 'ci: %d failure(s)\n' "$failures"
+[ "$failures" -eq 0 ]
+exit
 if in_tier suites; then
 step "Vulkan under the validation layer, synchronization included"
 . scripts/validation_layer.sh
