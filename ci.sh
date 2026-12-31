@@ -278,18 +278,19 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                 # legs took 23 to 42 min, and with nine suites more would
                 # have taken 26 to 45. Placed so, 33 to 35. The rest are
                 # seconds each and take their turns.
-                # Rebalanced after 52812067133: the second and fifth
-                # runners reached 54 minutes. The added draws leave the
-                # first, third and sixth with several minutes to spare.
+                # Run 52878581960 left 106 s on the third leg for the
+                # recording benchmark and the tests after it. Grass (171 s)
+                # goes to the fourth, pose bank sets (149 s) to the sixth.
+                # Both had over eight minutes left in 52874566346.
                 case "$name" in
                     test_far_impostor|test_backend_parity|test_gpu_signal|test_ssr|test_hlod) mine=0 ;;
                     test_gi|test_glossy_reflections) mine=1 ;;
-                    test_mesh_simplify|test_particles_drawn|test_grass|test_lamp_shadows) mine=2 ;;
-                    test_pose_bank_sets|test_impostor_copse) mine=2 ;;
+                    test_mesh_simplify|test_particles_drawn|test_lamp_shadows|test_impostor_copse) mine=2 ;;
+                    test_grass) mine=3 ;;
                     test_ray_occlusion_moving|test_stream_drive|test_vk_prepass|test_batching) mine=3 ;;
                     test_knockdowns|test_lit_hooks_drawn) mine=4 ;;
                     test_vk_stages|test_weather) mine=5 ;;
-                    test_posed_levels|test_balance|test_exposure) mine=5 ;;
+                    test_posed_levels|test_balance|test_exposure|test_pose_bank_sets) mine=5 ;;
                     test_cpucanvas_drawn|test_surface_flow|test_camera_slide) mine=5 ;;
                     *) mine=-1 ;;
                 esac
