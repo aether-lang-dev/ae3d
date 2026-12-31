@@ -2242,21 +2242,14 @@ elif command -v leaks >/dev/null 2>&1 && in_tier leaks; then
             printf '%s\n' "$output" | tail -n 20 | sed 's/^/        /'
             continue
         fi
-        lost="$(printf '%s' "$output" | awk -v bin="$name" '
-            /^STACK OF /   { inblock = (index($0, "ROOT LEAK") > 0); ours = 0; next }
-            inblock && $1 ~ /^[0-9]+$/ && $1 + 0 <= 4 && index($0, bin) { ours = 1 }
-            inblock && /^====/ { if (ours) n++; inblock = 0 }
-            END { print n + 0 }
-        ')"
-        cycles="$(printf '%s' "$output" | grep -c 'ROOT CYCLE')"
-        if [ "$lost" -eq 0 ]; then
-            if [ "$cycles" -gt 0 ]; then
-                pass "$name (no lost allocations; $cycles system retain cycle(s) from the GPU context)"
+        if [ "$leak_roots" -eq 0 ]; then
+            if [ "$leak_cycles" -gt 0 ]; then
+                pass "$name (no lost allocations; $leak_cycles system retain cycle(s) from the GPU context)"
             else
                 pass "$name"
             fi
         else
-            fail "$name ($report, $lost from this code)"
+            fail "$name ($report, $leak_roots from this code)"
             # Each lost root's whole stack, down to the allocation: three lines
             # after its heading stopped short of the frames that name what
             # allocated it, and twelve showed one root of a suite's 37 (#774).

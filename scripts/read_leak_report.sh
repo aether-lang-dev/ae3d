@@ -18,6 +18,24 @@ read_leak_report() {
             output="$(<"$file")"
             ;;
     esac
-    report="$(printf '%s' "$output" | grep -Eo '[0-9]+ leaks? for [0-9]+ total leaked bytes' | tail -1)"
+    # Each Mac suite needs the last complete summary, the number of
+    # project roots and the number of cycle lines. Read all three in
+    # the same pass, keeping the four-frame attribution rule in ci.sh.
+    local verdict
+    verdict="$(printf '%s' "$output" | awk -v bin="$name" '
+        index($0, " total leaked bytes") {
+            line = $0
+            while (match(line, /[0-9]+ leaks? for [0-9]+ total leaked bytes/)) {
+                report = substr(line, RSTART, RLENGTH)
+                line = substr(line, RSTART + RLENGTH)
+            }
+        }
+        /ROOT CYCLE/   { cycles++ }
+        /^STACK OF /   { inblock = (index($0, "ROOT LEAK") > 0); ours = 0; next }
+        inblock && $1 ~ /^[0-9]+$/ && $1 + 0 <= 4 && index($0, bin) { ours = 1 }
+        inblock && /^====/ { if (ours) n++; inblock = 0 }
+        END { if (report != "") print n + 0, cycles + 0, report }
+    ')" || return 1
+    IFS=' ' read -r leak_roots leak_cycles report <<< "$verdict"
     [ -n "$report" ]
 }
