@@ -713,6 +713,12 @@ trace_heap() {   # trace_heap <status> <binary>
 # log: test_backend_parity's "two lights" failed two runs in three on
 # llvmpipe with nothing to say by how much (#1101).
 suite_notes() {   # suite_notes <output>
+    # Most suites have no lines to keep. Avoid starting a pipeline
+    # for each of those, including the reports read back under leaks.
+    case "$1" in
+        "ci: "*|*$'\nci: '*) ;;
+        *) return 0 ;;
+    esac
     printf '%s\n' "$1" | grep -E '^ci: ' | sed 's/^ci: /        | /'
 }
 

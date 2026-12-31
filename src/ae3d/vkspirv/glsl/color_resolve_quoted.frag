@@ -40,9 +40,10 @@ void main() {
     float mirrored = 0.0;
     int s = 0;
     while (s < samples) {
-        vec4 c = texelFetch(colour, ivec2(gl_FragCoord.xy), s);
+        vec4 raw = texelFetch(colour, ivec2(gl_FragCoord.xy), s);
+        vec4 c = vec4(max(raw.rgb, vec3(0.0)), raw.w);
         float light = dot(c.rgb, vec3(0.2126, 0.7152, 0.0722));
-        float w = 1.0 / (1.0 + dot(c.rgb * exposure, vec3(0.2126, 0.7152, 0.0722)));
+        float w = 1.0 / (1.0 + light * exposure);
         sum = sum + c * w;
         weights = weights + w;
         if (film != 0) {

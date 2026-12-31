@@ -58,9 +58,10 @@ fragment ae_color_resolve_frag_out ae_color_resolve_fragment(
     float mirrored = 0.0;
     int s = 0;
     while (s < samples) {
-        float4 c = colour.read(uint2(int2(ae_frag_coord.xy)), uint(s));
+        float4 raw = colour.read(uint2(int2(ae_frag_coord.xy)), uint(s));
+        float4 c = float4(max(raw.rgb, float3(0.0)), raw.w);
         float light = dot(c.rgb, float3(0.2126, 0.7152, 0.0722));
-        float w = 1.0 / (1.0 + dot(c.rgb * exposure, float3(0.2126, 0.7152, 0.0722)));
+        float w = 1.0 / (1.0 + light * exposure);
         sum = sum + c * w;
         weights = weights + w;
         if (film != 0) {
