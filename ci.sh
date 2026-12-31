@@ -257,6 +257,15 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
     platform=" $(echo $PLATFORM_SUITES) "
     gpu=" $(echo $GPU_SUITES) "
     once=" $(echo $ONCE_SUITES) "
+    # Every macOS suite path starts with the same eleven bytes. Compute
+    # that part of each stable shard hash once per listing.
+    local prefix=tests/test_ seed=2166136261
+    if [ "$TIER" = leaks ]; then
+        for ((i=0; i<${#prefix}; i++)); do
+            printf -v byte '%d' "'${prefix:i:1}"
+            seed=$(( ((seed ^ byte) * 16777619) & 0xffffffff ))
+        done
+    fi
     for suite in tests/test_*.ae; do
         name=${suite##*/}
         name=${name%.ae}
@@ -328,8 +337,8 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                         # cache. Hash the path, independent of its contents.
                         # FNV-1a, 32 bits. Bash 3.2 builtins avoid spawning
                         # a process per path on every shard.
-                        checksum=2166136261
-                        for ((i=0; i<${#suite}; i++)); do
+                        checksum=$seed
+                        for ((i=${#prefix}; i<${#suite}; i++)); do
                             printf -v byte '%d' "'${suite:i:1}"
                             checksum=$(( ((checksum ^ byte) * 16777619) & 0xffffffff ))
                         done
@@ -2143,6 +2152,10 @@ if [ -n "${CI:-}" ]; then
     export AE3D_BENCH_RECORD_FRAMES="${AE3D_BENCH_RECORD_FRAMES:-2}"
     export AE3D_BENCH_RECORD_DIVISOR="${AE3D_BENCH_RECORD_DIVISOR:-6}"
     export AE3D_BENCH_BLOCKS="${AE3D_BENCH_BLOCKS:-1}"
+    # Every texture path, both storage modes and three passes, on a
+    # smaller fixture. Local benchmarks still use 200 1024px textures.
+    export AE3D_BENCH_MODELS="${AE3D_BENCH_MODELS:-12}"
+    export AE3D_BENCH_SIZE="${AE3D_BENCH_SIZE:-256}"
 fi
 if [ -n "${smoke_library:-}" ] && [ -n "${smoke_targets:-}" ]; then
     export AE3D_CI_LIB_DIR="$smoke_library"
