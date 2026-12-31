@@ -636,9 +636,12 @@ car.sound_outlet_generated(c, exhaust_made, right_bank, level, right_pipe)
   a chunk at a time from the last step's place to this one's, for each
   pipe's delay and level), `car.chunk_seconds(c)` (the car's sound clock),
   `car.chunk_gear(c)`, `car.chunk_throttle(c)` (the pedal), and
-  `car.chunk_user(c, i)`: the game's own values, `car.VOICE_USER` (4) of
+  `car.chunk_user(c, i)`: the game's own values, `car.VOICE_USER` (6) of
   them, set with `car.set_voice_user(c, i, v)` between steps and taken at
-  the next step, as the revs are.
+  the next step, as the revs are. Set any initial values before
+  `car.sound_generated`, which can already request the first chunks.
+  A game can use three values for a local pickup, one for the camera
+  and two for clutch and firing state. Unset values read as zero.
 - Each chunk is asked at its own revs and load, moved a chunk at a time
   from the last step's to this one's, so nothing steps in stairs at a
   frame's rate. The load is 0 off load to 1 full, with the drive cut (a
