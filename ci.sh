@@ -282,9 +282,11 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                 # recording benchmark and the tests after it. Grass (171 s)
                 # goes to the fourth, pose bank sets (149 s) to the sixth.
                 # Both had over eight minutes left in 52874566346.
+                # In 52887263953 the first went ten seconds over with
+                # test_hlod (198 s). The second had 1,217 s left.
                 case "$name" in
-                    test_far_impostor|test_backend_parity|test_gpu_signal|test_ssr|test_hlod) mine=0 ;;
-                    test_gi|test_glossy_reflections) mine=1 ;;
+                    test_far_impostor|test_backend_parity|test_gpu_signal|test_ssr) mine=0 ;;
+                    test_gi|test_glossy_reflections|test_hlod) mine=1 ;;
                     test_mesh_simplify|test_particles_drawn|test_lamp_shadows|test_impostor_copse) mine=2 ;;
                     test_grass) mine=3 ;;
                     test_ray_occlusion_moving|test_stream_drive|test_vk_prepass|test_batching) mine=3 ;;

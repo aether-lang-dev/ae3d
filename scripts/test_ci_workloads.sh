@@ -189,7 +189,9 @@ check_split() {
             # with the least to do. Two of the three longest on one leg would
             # be 12 minutes there.
             suites:0/6) grep -Fxq tests/test_backend_parity.ae "$tmp/part" ;;
-            suites:1/6) grep -Fxq tests/test_gi.ae "$tmp/part" ;;
+            suites:1/6)
+                grep -Fxq tests/test_gi.ae "$tmp/part"
+                grep -Fxq tests/test_hlod.ae "$tmp/part" ;;
             suites:4/6) grep -Fxq tests/test_knockdowns.ae "$tmp/part" ;;
             suites:5/6)
                 grep -Fxq tests/test_surface_flow.ae "$tmp/part"
