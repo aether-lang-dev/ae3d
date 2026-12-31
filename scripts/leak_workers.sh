@@ -103,7 +103,11 @@ held_to_a_clock() {   # held_to_a_clock <source>
     case "$1" in
         */test_horde_scale.ae|*/test_engine_voice.ae|*_cost.ae|*_time.ae) return 0 ;;
     esac
-    grep -qE 'platform[.]time[(]|monotonic[(]|os[.]time[(]|clock_ns[(]|tests[.]lib[.]pace' "$1"
+    # Each source is already local. Bash can match the same expression
+    # without starting a grep for every candidate in the macOS leak pass.
+    local body clock='platform[.]time[(]|monotonic[(]|os[.]time[(]|clock_ns[(]|tests[.]lib[.]pace'
+    body=$(<"$1") || return 1
+    [[ $body =~ $clock ]]
 }
 
 # A suite held to a clock is run by itself, and once the scans are over
