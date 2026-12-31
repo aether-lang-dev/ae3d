@@ -583,7 +583,8 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     leak_dir="$tmp/once"
     BUILD_DIR="$tmp/once"
     mkdir -p "$leak_dir"
-    touches_gl() { grep -q API_GL "$1"; }
+    sed -n '/^touches_gl() {/,/^}/p' ci.sh > "$tmp/report.sh"
+    . "$tmp/report.sh"
     pass() { echo "pass $1" >>"$tmp/once/said"; }
     suite_notes() { :; }
     run_suite() { echo "alone $1" >>"$tmp/once/said"; output=""; }
@@ -612,6 +613,12 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     printf 'platformXtime(0) testsYlibYpace' >"$tmp/once/test_similar.ae"
     one_run "$tmp/once/test_similar.ae"
     if one_run "$tmp/once/test_gl.ae"; then exit 1; fi
+    for line in 'import ae3d.gl' 'import ae3d.offscreen (draw)' 'import ae3d.gl as gl'; do
+        printf '%s\n%s' '// a header' "$line" >"$tmp/once/test_gl.ae"
+        if one_run "$tmp/once/test_gl.ae"; then exit 1; fi
+    done
+    printf '%s\n' 'import ae3d.gltf' 'import ae3d.offscreen_extra' '// import ae3d.gl' >"$tmp/once/test_similar.ae"
+    one_run "$tmp/once/test_similar.ae"
     if one_run tests/test_determinism.ae; then exit 1; fi
     if one_run tests/test_net_anim.ae; then exit 1; fi
     if one_run tests/test_stream.ae; then exit 1; fi
