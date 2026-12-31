@@ -1,0 +1,374 @@
+// A start's textures laid out many at once over the job pool (#2169,
+// ae3d.texturelay): the same textures as one model after another takes up by
+// itself. A race's took 4.2 s of every start on one thread.
+//
+// Headless, on Vulkan; skipped where no driver starts. MODELS quads of twelve
+// kinds (a colour, a cutout, a normal map, a light of its own, a surface out of
+// three files, a file that is a colour and a data map both, and one whose maps
+// are not of one size) drawn twice, their textures taken up by the models and
+// laid ahead of them:
+//   - the albedo and normals are the same to the bit, with textures in blocks and
+//     without;
+//   - every texture that can be is laid, each once, over the pool;
+//   - the models find them: not one more is made, nor a file read again;
+//   - a picture a model still takes up by itself is there for it, and the
+//     others are let go of as they are laid;
+//   - and all of them go when the models do.
+// The time each took is printed, and not checked.
+
+import std.fs
+import std.list
+import std.mem
+import std.strarr
+import std.string
+import ae3d.core
+import ae3d.jobs
+import ae3d.loader
+import ae3d.platform
+import ae3d.picture
+import ae3d.texturelay
+import ae3d.png
+import ae3d.vkhost
+import ae3d.vktexture
+import ae3d.vulkan
+
+const MODELS = 24
+const SIZE = 512
+const WIDTH = 480
+const HEIGHT = 320
+
+// The compiled vkhost signatures reference VkMemoryRequirements.
+@c_include("vulkan/vulkan.h")
+extern calloc(count: int, size: int) -> ptr
+extern free(p: ptr)
+extern memcmp(a: ptr, b: ptr, n: long) -> int
+extern exit(code: int)
+
+var g_checks = 0
+var g_failures = 0
+var g_spare = false             // the pictures of the surface of two sizes, not laid, are kept
+var g_spent = false             // those laid are let go of
+
+check(name: string, ok: bool) {
+    g_checks = g_checks + 1
+    if ok {
+        println("  ok   ${name}")
+    } else {
+        g_failures = g_failures + 1
+        println("  FAIL ${name}")
+    }
+}
+
+file(kind: string, k: int) -> string { return "build/texture_lay_${kind}_${k}.png" }
+
+// A picture whose every channel changes along it, holes in its alpha where
+// `holes`, nearly level where it is a normal map.
+write_image(kind: string, k: int, size: int) {
+    rgba = calloc(size * size, 4)
+    for y in 0..size {
+        for x in 0..size {
+            i = (y * size + x) * 4
+            r = (x * 3 + k * 5) % 256
+            g = (y * 2 + k * 11) % 256
+            b = (x + y + k * 37) % 256
+            a = 255
+            if kind == "bumps" {
+                r = 118 + (x / 8 % 2) * 20
+                g = 118 + (y / 8 % 2) * 20
+                b = 250
+            }
+            // Not the roughness's, which is a picture of the same surface.
+            if kind == "shut" { r = (x + y * 3 + 128) % 256 }
+            if kind == "holes" && (x / 32 + y / 32) % 2 == 0 { a = 0 }
+            mem.set_byte(rgba, i, r)
+            mem.set_byte(rgba, i + 1, g)
+            mem.set_byte(rgba, i + 2, b)
+            mem.set_byte(rgba, i + 3, a)
+        }
+    }
+    png.write(file(kind, k), rgba, size, size)
+    free(rgba)
+}
+
+// What model `k` wears.
+dress(material: *Material, k: int) {
+    kind = k % 12
+    of = k / 12
+    core.material_set_texture_path(material, file("colour", k % 8))
+    if kind == 1 || kind == 7 { core.material_set_texture_path(material, file("holes", of)) }
+    if kind == 2 || kind == 8 { core.material_set_normal_path(material, file("bumps", of)) }
+    if kind == 3 {
+        core.material_set_emissive(material, 1.0, 1.0, 1.0, 0.6)
+        core.material_set_emissive_path(material, file("colour", 6))
+    }
+    if kind == 4 || kind == 9 {
+        core.material_set_roughness_path(material, file("rough", of))
+        core.material_set_occlusion_path(material, file("shut", of), 1.0)
+        core.material_set_height_path(material, file("high", of))
+    }
+    // The colour of another as data.
+    if kind == 5 { core.material_set_roughness_path(material, file("colour", 1)) }
+    // Of two sizes, which the model brings to one by itself.
+    if kind == 6 {
+        core.material_set_roughness_path(material, file("rough", 0))
+        core.material_set_occlusion_path(material, file("small", 0), 1.0)
+    }
+}
+
+// Uniform lighting can hide a swapped occlusion source. Check the
+// exact channels from the references held for the worker.
+channels() {
+    rough = picture.solid(1, 1, 20, 21, 22, 23)
+    shut = picture.solid(1, 1, 31, 32, 33, 34)
+    high = picture.solid(1, 1, 41, 42, 43, 44)
+    l = texturelay.surface_lay("packed", "rough", rough, "shut", shut, "high", high)
+    packed = texturelay.surface_texels(l.rough, l.occlusion, l.high, l.width, l.height)
+    px = (packed as uint8[])[0..4]
+    check("occlusion R, roughness G, metal B and height A use their own channels", px[0] == 31 && px[1] == 21 && px[2] == 22 && px[3] == 41)
+    free(packed)
+    texturelay.dispose(l)
+    picture.dispose(rough)
+    picture.dispose(shut)
+    picture.dispose(high)
+}
+
+// Compare the host bytes before a driver sees them. This includes every CPU
+// mip level, the cutout mask and each texture's metadata, in both block modes.
+same_staging(a: *vktexture.Ahead, b: *vktexture.Ahead) -> bool {
+    if a == null || b == null || a.bytes != b.bytes || a.levels != b.levels { return false }
+    if a.format != b.format || a.whole != b.whole || a.blocks != b.blocks || a.bumps != b.bumps { return false }
+    if a.mean.x != b.mean.x || a.mean.y != b.mean.y || a.mean.z != b.mean.z || a.picture_size != b.picture_size { return false }
+    if a.cover_width != b.cover_width || a.cover_height != b.cover_height { return false }
+    if a.cover_width > 0 {
+        bytes = vktexture.cover_floats(a.cover_width, a.cover_height) * 4
+        if memcmp(a.cover, b.cover, bytes as long) != 0 { return false }
+    }
+    return memcmp((a.staging as *vkhost.HostBuffer).mapped, (b.staging as *vkhost.HostBuffer).mapped, a.bytes as long) == 0
+}
+
+staging(name: string) {
+    colour = picture.load(file("colour", 0))
+    holes = picture.load(file("holes", 0))
+    bumps = picture.load(file("bumps", 0))
+    rough = picture.load(file("rough", 0))
+    shut = picture.load(file("shut", 0))
+    high = picture.load(file("high", 0))
+    lays = list.new()
+    list.add_raw(lays, texturelay.picture_lay("colour", true, 0.0, false, colour) as ptr)
+    list.add_raw(lays, texturelay.picture_lay("holes", true, 0.5, false, holes) as ptr)
+    list.add_raw(lays, texturelay.picture_lay("bumps", false, 0.0, true, bumps) as ptr)
+    list.add_raw(lays, texturelay.surface_lay("packed", "rough", rough, "shut", shut, "high", high) as ptr)
+    texturelay.fill(lays, 0, list.size(lays))
+    n = SIZE * SIZE * 4
+    packed = calloc(n, 1)
+    mem.copy(packed, picture.pixels(rough), n)
+    rgba = (packed as uint8[])[0..n]
+    red = (picture.pixels(shut) as uint8[])[0..n]
+    alpha = (picture.pixels(high) as uint8[])[0..n]
+    for i in 0..SIZE * SIZE {
+        rgba[4 * i] = red[4 * i]
+        rgba[4 * i + 3] = alpha[4 * i]
+    }
+    for k in 0..4 {
+        l = list.get_raw(lays, k) as *texturelay.Lay
+        serial = null as *vktexture.Ahead
+        if k == 2 { serial = vktexture.ahead_bumps(SIZE, SIZE) }
+        else { serial = vktexture.ahead_new(SIZE, SIZE, k < 2, l.cutout) }
+        if k == 0 { vktexture.ahead_fill(serial, picture.pixels(colour)) }
+        if k == 1 { vktexture.ahead_fill(serial, picture.pixels(holes)) }
+        if k == 2 { vktexture.ahead_fill(serial, picture.pixels(bumps)) }
+        if k == 3 { vktexture.ahead_fill(serial, packed) }
+        check("${name}: identical staged bytes for ${l.key}", same_staging(serial, l.ahead as *vktexture.Ahead))
+        vktexture.ahead_free(serial)
+        texturelay.dispose(l)
+    }
+    free(packed)
+    list.free(lays)
+    picture.dispose(colour)
+    picture.dispose(holes)
+    picture.dispose(bumps)
+    picture.dispose(rough)
+    picture.dispose(shut)
+    picture.dispose(high)
+}
+
+fn stop_after_one(_context: ptr, _made: int, _total: int) -> bool { return false }
+
+cancelled(r: *VKRenderer) {
+    models = list.new()
+    material = core.material_new("cancelled")
+    core.material_set_texture_path(material, "texturelay:first")
+    core.material_set_normal_path(material, "texturelay:second")
+    core.offer_preloaded_image("texturelay:first", picture.solid(4, 4, 0, 0, 0, 255))
+    core.offer_preloaded_image("texturelay:second", picture.solid(4, 4, 128, 128, 255, 255))
+    model = loader.quad(0.9, 0.9)
+    model.material = material
+    core.model_own_material(model, material)
+    list.add_raw(models, model as ptr)
+    base = vulkan.renderer_texture_count(r)
+    vulkan.renderer_lay_during(r, models, 64, stop_after_one, null)
+    check("a closed window stops after one batch", vulkan.renderer_texture_count(r) == base + 1)
+    check("only the submitted image was consumed", core.preloaded_image("texturelay:first") == null && core.preloaded_image("texturelay:second") != null)
+    vulkan.renderer_let_go_laid(r)
+    check("closing leaves no renderer references", vulkan.renderer_texture_count(r) == base)
+    core.drop_preloaded_image("texturelay:second")
+    core.release_preloaded_images()
+    core.model_free(model)
+    list.free(models)
+}
+
+var g_turns = 0
+var g_last = 0
+var g_total = 0
+
+between(_context: ptr, made: int, total: int) -> bool {
+    if made <= g_last || made > total || (g_total != 0 && total != g_total) { g_failures = g_failures + 1 }
+    g_last = made
+    g_total = total
+    g_turns = g_turns + 1
+    return true
+}
+
+// The picture of the models, their textures laid ahead of them or not: how
+// many of those there were, how many textures the renderer held and how many it
+// was left with, and the seconds taking them up took.
+picture_of(pass: *Backend, r: *VKRenderer, ahead: bool, out: ptr) -> (int, int, int, float) {
+    models = list.new()
+    for k in 0..MODELS {
+        material = core.material_new("texture_lay ${k}")
+        dress(material, k)
+        quad = loader.quad(0.9, 0.9)
+        quad.material = material
+        core.model_own_material(quad, material)
+        if k % 12 == 1 || k % 12 == 7 { core.model_set_cutout(quad, 0.5) }
+        core.model_set_position(quad, ((k % 6) as float) - 2.5, ((k / 6) as float) - 1.5, 0.0)
+        list.add_raw(models, quad as ptr)
+    }
+    paths = strarr.new()
+    core.material_image_paths(models, paths)
+    core.preload_images(paths)
+    strarr.free(paths)
+    laid_from = vulkan.renderer_textures_laid(r)
+    from = platform.time()
+    if ahead {
+        g_last = 0
+        g_total = 0
+        g_turns = 0
+        vulkan.renderer_lay_during(r, models, 4 * SIZE * SIZE * 4, between, null)
+        check("window served after complete batches", g_turns > 1 && g_last == g_total)
+        g_spare = core.preloaded_image(file("rough", 0)) != null && core.preloaded_image(file("small", 0)) != null
+        g_spent = core.preloaded_image(file("colour", 0)) == null && core.preloaded_image(file("shut", 0)) == null
+    }
+    made = vulkan.renderer_texture_count(r)
+    for k in 0..MODELS { core.backend_add_model(pass, list.get_raw(models, k) as *Model) }
+    core.release_preloaded_images()
+    vulkan.renderer_let_go_laid(r)
+    vkhost.flush()
+    took = platform.time() - from
+    laid = vulkan.renderer_textures_laid(r) - laid_from
+    held = vulkan.renderer_texture_count(r)
+    println("  ${held} textures of ${MODELS} models, ${laid} laid ahead: ${took * 1000.0} ms; ${made} of them before the models")
+    cam = core.camera_new(WIDTH, HEIGHT)
+    core.camera_set_position(cam, core.vec3(0.0, 0.0, 4.6))
+    core.camera_look_at(cam, core.vec3(0.0, 0.0, 0.0))
+    light = core.light_sun(core.vec3(0.3, 0.7, 0.8))
+    // Compare both material channels directly. The lit postprocessed
+    // frame varies by a code value even on repeated draws of one scene.
+    for channel in 1..3 {
+        vulkan.renderer_set_capture_channel(r, channel)
+        for k in 0..3 { core.backend_render(pass, cam, light) }
+        mem.copy(out + (channel - 1) * WIDTH * HEIGHT * 4, core.backend_frame_pixels(pass), WIDTH * HEIGHT * 4)
+    }
+    vulkan.renderer_set_capture_channel(r, 0)
+    for k in 0..MODELS {
+        core.backend_remove_model(pass, list.get_raw(models, k) as *Model)
+        core.model_free(list.get_raw(models, k) as *Model)
+    }
+    list.free(models)
+    core.camera_free(cam)
+    core.light_free(light)
+    return laid, held, vulkan.renderer_texture_count(r), took
+}
+
+both(pass: *Backend, r: *VKRenderer, name: string) {
+    one = calloc(2 * WIDTH * HEIGHT, 4)
+    two = calloc(2 * WIDTH * HEIGHT, 4)
+    staging(name)
+    base = vulkan.renderer_texture_count(r)
+    blocks_from = jobs.blocks()
+    laid_alone, held_alone, _left0, _took0 = picture_of(pass, r, false, one)
+    decoding = jobs.blocks() - blocks_from
+    blocks_from = jobs.blocks()
+    laid, held, left, _took1 = picture_of(pass, r, true, two)
+    ran = jobs.blocks() - blocks_from - decoding
+    size = WIDTH * HEIGHT * 4
+    for channel in 0..2 {
+        image = one + channel * size
+        drawn = 0
+        a = (image as uint8[])[0..size]
+        // The even grid leaves a gap at its centre. Measure against
+        // the actual clear colour there. A lit red threshold discards
+        // dark albedo and perfectly visible green and blue surfaces.
+        gap = ((HEIGHT / 2) * WIDTH + WIDTH / 2) * 4
+        for i in 0..WIDTH * HEIGHT {
+            p = i * 4
+            if a[p] != a[gap] || a[p + 1] != a[gap + 1] || a[p + 2] != a[gap + 2] { drawn = drawn + 1 }
+        }
+        check("${name}: channel ${channel + 1} draws ${drawn} pixels of the models", drawn > 20000)
+        check("${name}: identical capture channel ${channel + 1}", memcmp(image, two + channel * size, size as long) == 0)
+    }
+    // All of them but the surface of two sizes.
+    check("${name}: ${laid} of ${held - base} textures laid ahead, ${laid_alone} without", laid_alone == 0 && laid == held - base - 1)
+    check("${name}: the models found them, ${held} textures where they made ${held_alone}", held == held_alone)
+    check("${name}: the pictures of the surface not laid are kept for its model, the others let go of", g_spare && g_spent)
+    check("${name}: laid over the pool (${ran} blocks of work more than the files' reading)", ran > 1)
+    check("${name}: and let go with the models (${left - base} left)", left == base)
+    free(one)
+    free(two)
+}
+
+main() {
+    println("texture_lay: a start's textures laid out many at once (#2169)")
+    channels()
+    if g_failures > 0 { exit(1) }
+    if !vulkan.available() {
+        println("texture_lay: SKIP no Vulkan driver")
+        return
+    }
+    for k in 0..8 { write_image("colour", k, SIZE) }
+    for k in 0..2 {
+        write_image("holes", k, SIZE)
+        write_image("bumps", k, SIZE)
+        write_image("rough", k, SIZE)
+        write_image("shut", k, SIZE)
+        write_image("high", k, SIZE)
+    }
+    write_image("small", 0, SIZE / 2)
+    vr = vulkan.renderer_new()
+    pass = vulkan.backend(vr)
+    if !core.backend_init(&pass, null, WIDTH, HEIGHT) {
+        println("texture_lay: SKIP the Vulkan renderer would not start here")
+        vulkan.renderer_free(vr)
+        return
+    }
+    jobs.start(4)
+    core.backend_set_clear_color(&pass, 0.0, 0.0, 0.0)
+    vulkan.set_texture_blocks(false)
+    cancelled(vr)
+    both(&pass, vr, "whole")
+    vulkan.set_texture_blocks(true)
+    both(&pass, vr, "in blocks")
+    core.backend_cleanup(&pass)
+    vulkan.renderer_free(vr)
+    jobs.stop()
+    kinds = ["colour", "holes", "bumps", "rough", "shut", "high", "small"]
+    for i in 0..7 {
+        for k in 0..8 { if fs.exists(file(kinds[i], k)) == 1 { fs.delete(file(kinds[i], k)) } }
+    }
+    if g_failures == 0 {
+        println("texture_lay: all checks passed (${g_checks})")
+    } else {
+        println("texture_lay: ${g_failures} of ${g_checks} checks FAILED")
+        exit(1)
+    }
+}
