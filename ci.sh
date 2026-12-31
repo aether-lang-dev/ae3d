@@ -2198,11 +2198,7 @@ elif command -v leaks >/dev/null 2>&1 && in_tier leaks; then
     # Keep the execution set and the reporting order independent of time.
     # One whose only run is this one has no time yet: the few marked
     # `// ci: optimised` are the long ones, a minute as good a guess as any.
-    for name in $owed_verdicts; do
-        if grep -qE '^// ci: ((engine|consumer)-)?optimised' "tests/$name.ae"; then
-            suite_times="${suite_times:-}"$'\n'"60 $name"
-        fi
-    done
+    seed_leak_times $owed_verdicts
     if ordered="$(printf '%s\n' "${suite_times:-}" | bash scripts/order_leaks.sh $leak_targets)" &&
        [ -n "$ordered" ]; then
         leak_targets="$ordered"

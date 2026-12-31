@@ -156,6 +156,19 @@ scan_once() {   # scan_once <name>
     owed_verdicts="$owed_verdicts $1"
 }
 
+# The first timing of these suites is the leak scan itself. Find the
+# costly ones in one pass over the pending sources, in argument order.
+seed_leak_times() {   # seed_leak_times [name...]
+    [ "$#" -gt 0 ] || return 0
+    local name
+    local -a sources
+    for name in "$@"; do sources+=("tests/$name.ae"); done
+    for name in $(grep -lE '^// ci: ((engine|consumer)-)?optimised' "${sources[@]}"); do
+        name=${name#tests/}
+        suite_times="${suite_times:-}"$'\n'"60 ${name%.ae}"
+    done
+}
+
 judge_one_run() {   # judge_one_run <name>
     local printed=""
     if [ -f "$leak_dir/$1.out" ]; then printed="$(<"$leak_dir/$1.out")"; fi
