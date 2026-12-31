@@ -1266,6 +1266,8 @@ generated_heard(unit: float) -> (int, float) {
 var g_right_thread = false          // generated_pool's last run made every chunk on the thread it should
 
 struct Take {
+    published: int                   // atomic, new controls written after sound_generated
+    mismatch: bool
     car: ptr
     phase: float
     work: int
@@ -1277,6 +1279,9 @@ struct Take {
     gear: int
     throttle: float
     user: float
+    coupling: float
+    firing: float
+    first_firing: float
     seconds: float
 }
 
@@ -1307,10 +1312,25 @@ gen_take(state: ptr, rpm: float, load: float, out: ptr, n: int) {
         t.step_job = c.take_seconds_to
         t.step_jobs = t.step_jobs + 1
     }
+    // On a worker, exercise the ordering in which the next set of
+    // controls is already published by the time the first chunk reads.
+    // Inline generation must never wait for its own caller.
+    if t.calls == 1 && native.worker_index() != 0 {
+        while native.atomic_load((&t.published) as ptr) == 0 { native.yield_thread() }
+    }
     t.heard = car.chunk_listener(c)
     t.gear = car.chunk_gear(c)
     t.throttle = car.chunk_throttle(c)
     t.user = car.chunk_user(c, 0)
+    t.coupling = car.chunk_user(c, 4)
+    t.firing = car.chunk_user(c, 5)
+    if t.calls == 1 { t.first_firing = t.firing }
+    if c.take_seconds_to == 0.0 {
+        if t.user != 0.0 || t.coupling != 0.0 || t.firing != t.first_firing { t.mismatch = true }
+    } else {
+        if car.chunk_user(c, 1) != 11.0 || car.chunk_user(c, 2) != 13.0 || car.chunk_user(c, 3) != 17.0 { t.mismatch = true }
+        if t.firing != 0.75 + 0.25 * t.coupling { t.mismatch = true }
+    }
     t.seconds = car.chunk_seconds(c)
 }
 
@@ -1348,6 +1368,7 @@ generated_pool(threads: int, cars: int, work: int) -> (float, float, bool, bool,
     all = calloc(cars, 8) as ptr[]
     takes = calloc(cars, 8) as ptr[]
     car.set_voice_budget(cars)
+    initial = true
     k = 0
     while k < cars {
         body = engine.object(e, "Car", null)
@@ -1361,10 +1382,24 @@ generated_pool(threads: int, cars: int, work: int) -> (float, float, bool, bool,
         // The sound's first job is its cushion, made as it is attached with
         // the car's sound clock still at 0: no job seen yet is below that.
         t.step_job = 0.0 - 1.0
+        // Both orders of publication occur in real cars. The first
+        // callback must see defaults or the prefilled control, even
+        // when it only starts after the next writes.
+        car.set_voice_user(c, 0 - 1, 1.0)
+        car.set_voice_user(c, car.VOICE_USER, 1.0)
+        if c.voice_user != null { initial = false }
+        if k > 0 { car.set_voice_user(c, 5, 0.25) }
         car.sound_generated(c, 8, gen_take, t as ptr, GEN_PEAK / sqrt(2.0), 48000)
+        car.set_voice_user(c, 0, 7.0)
+        car.set_voice_user(c, 1, 11.0)
+        car.set_voice_user(c, 2, 13.0)
+        car.set_voice_user(c, 3, 17.0)
+        car.set_voice_user(c, 4, 1.0)
+        car.set_voice_user(c, 5, 1.0)
+        native.atomic_store((&t.published) as ptr, 1)
         car.sound_levels(c, 1.0, 0.0, 0.0)
         vehicle.set_throttle(car.vehicle_of(c), 0.5)
-        car.set_voice_user(c, 0, 7.0)
+        if k == 0 && (c.take_user != null || car.chunk_user(c, 5) != 0.0) { initial = false }
         all[k] = c as ptr
         takes[k] = t as ptr
         k = k + 1
@@ -1374,12 +1409,18 @@ generated_pool(threads: int, cars: int, work: int) -> (float, float, bool, bool,
     spent = calloc(120, 8) as float[]
     sum = 0.0
     heard_right = true
-    user_right = true
+    user_right = initial
     rest_right = true
     frame = 0
     while frame < 120 {
         if frame == 60 { car.set_voice_user(first, 0, 9.0) }
-        calls = take.calls
+        // The values published after the previous step are the inputs to
+        // this one. The first four slots may already describe the pickup.
+        coupling = car.voice_user(first, 4)
+        firing = car.voice_user(first, 5)
+        // The first callback can still be writing its counter.
+        calls = 0
+        if frame > 0 { calls = take.calls }
         started = platform.time()
         engine.update(e, 1.0 / 60.0)
         spent[frame] = platform.time() - started
@@ -1398,9 +1439,18 @@ generated_pool(threads: int, cars: int, work: int) -> (float, float, bool, bool,
             wanted = 7.0
             if frame >= 60 { wanted = 9.0 }
             if take.user != wanted { user_right = false }
+            if take.coupling != coupling || take.firing != firing { user_right = false }
             if take.gear != vehicle.gear(car.vehicle_of(first)) || fabs(take.throttle - 0.5) > 0.000001 { rest_right = false }
             if fabs(take.seconds - ((frame + 1) as float) / 60.0) > 0.0001 { rest_right = false }
         }
+        // The worker may have finished before these writes. Re-read its
+        // snapshot after both to model a late consumer without timing a
+        // thread or mutating shared values from a worker.
+        car.set_voice_user(first, 4, 1.0 - coupling)
+        car.set_voice_user(first, 5, 1.75 - firing)
+        car.set_voice_user(first, car.VOICE_USER, 3.0)
+        if car.chunk_user(first, 4) != coupling || car.chunk_user(first, 5) != firing { user_right = false }
+        if car.voice_user(first, car.VOICE_USER) != 0.0 || car.chunk_user(first, car.VOICE_USER) != 0.0 { user_right = false }
         frame = frame + 1
     }
     if take.calls < 100 { heard_right = false }
@@ -1423,6 +1473,7 @@ generated_pool(threads: int, cars: int, work: int) -> (float, float, bool, bool,
     while k < cars {
         car.car_free(all[k] as *Car)
         t = takes[k] as *Take
+        if t.mismatch || t.calls == 0 || t.first_firing != (if k == 0 { 0.0 } else { 0.25 }) { user_right = false }
         made = made + t.calls
         on_step = on_step + t.calls - t.off_step
         step_jobs = step_jobs + t.step_jobs
@@ -1472,7 +1523,7 @@ generated_on_pool() {
     check("with a pool every chunk is made off the step's thread but those it came to wait for before a worker had begun them, and with none on it (#1569)", on_step && off_step)
     check("made on a pool, the mix's samples sum to exactly what they do made on the step's thread (#1569)", sum_alone == sum_pooled && sum_alone > 0.0)
     check("each chunk made with the listener in its chassis's frame as its step left it (#1569)", heard_a && heard_p)
-    check("and the game's own value as the step took it, a value set between steps heard from the next (#1569)", user_a && user_p)
+    check("and the game's controls as the step took them from the first fill, including slots 4 and 5 (#1569, #2248)", user_a && user_p)
     check("and the gear, the pedal and the car's sound clock as the step took them (#1569)", rest_a && rest_p)
 }
 

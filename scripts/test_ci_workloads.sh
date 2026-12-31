@@ -189,7 +189,9 @@ check_split() {
             # with the least to do. Two of the three longest on one leg would
             # be 12 minutes there.
             suites:0/6) grep -Fxq tests/test_backend_parity.ae "$tmp/part" ;;
-            suites:1/6) grep -Fxq tests/test_gi.ae "$tmp/part" ;;
+            suites:1/6)
+                grep -Fxq tests/test_gi.ae "$tmp/part"
+                grep -Fxq tests/test_hlod.ae "$tmp/part" ;;
             suites:4/6) grep -Fxq tests/test_knockdowns.ae "$tmp/part" ;;
             suites:5/6)
                 grep -Fxq tests/test_surface_flow.ae "$tmp/part"
@@ -450,6 +452,23 @@ ordered="$(printf '%s\n' '90 test_z' '5 test_a' '60 test_z' '1000 absent' '100 t
     bash scripts/order_leaks.sh test_a test_b bench_untimed test_z)"
 test "$ordered" = "$(printf '%s\n' test_z test_b test_a bench_untimed)"
 test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n' test_a test_b)"
+
+# Only pending, explicitly optimised suites need estimated timings.
+(
+    . scripts/leak_workers.sh
+    cd "$tmp"
+    printf '%s\n' '// ci: engine-optimised' '// ci: optimised' > tests/test_early.ae
+    printf '%s\n' '// ci: consumer-optimised' > tests/test_late.ae
+    suite_times="4 test_done"
+    seed_leak_times
+    test "$suite_times" = '4 test_done'
+    seed_leak_times test_late test_early
+    test "$suite_times" = $'4 test_done\n60 test_late\n60 test_early'
+    : > tests/test_early.ae
+    : > tests/test_late.ae
+    seed_leak_times test_early
+    test "$suite_times" = $'4 test_done\n60 test_late\n60 test_early'
+)
 
 # The later build must run while an earlier one is unfinished. One build never
 # publishes its status. A timing suite must wait for the pool to drain.
