@@ -508,7 +508,12 @@ not bodies at all but a model each, stepped with the world.
   new gear's revs, so braking at the threshold stays within 1% of steady
   braking in that gear and the rears hold below their peak slip. Without
   it, the game blips through `set_throttle` and slips the clutch through
-  `set_clutch`, heel and toe. `engine_throttle` is the throttle the engine
+  `set_clutch`, heel and toe. Set `drive.manual_shift_throttle` when the
+  driver controls the throttle during a change. The sound then follows
+  the engine's actual throttle while drive to the wheels is interrupted.
+  The default is zero load during the interruption except for an automatic
+  blip. This setting affects only the sound, leaving torque, rev matching
+  and clutch operation unchanged. `engine_throttle` is the throttle the engine
   is on, not the pedal: through traction control, open through a blip
   (`blipping`), held at idle, shut at the limiter. An ECU's blip ends once
   the revs arrive (54 to 62 ms for the reference car); a spec's `blip_time`
