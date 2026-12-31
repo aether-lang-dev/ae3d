@@ -1341,10 +1341,9 @@ static float2 ae3d_shaders_lit_smoke_over(float3 p, float radius, constant Smoke
         if (within <= 0.0) {
             continue;
         }
-        float beyond = radius > 0.0 ? max(1.5 - radius / side, 0.0) : 0.0;
         float share = left * min(within / 6.0, 1.0);
         float whole = radius > 0.0 ? ae3d_shaders_lit_smoke_cell(level_, float3(cell.x, cell.y, 0.0), smoke_light) : 0.0;
-        depth = depth + share * float2(ae3d_shaders_lit_smoke_cell(level_, float3(cell.x, cell.y, cell.z + beyond), smoke_light), whole);
+        depth = depth + share * float2(ae3d_shaders_lit_smoke_cell(level_, cell, smoke_light), whole);
         left = left - share;
         if (left <= 0.0) {
             break;
@@ -1375,10 +1374,11 @@ static float ae3d_shaders_lit_smoke_lit(float4 ball, SmokePuff puff, float3 sun,
     if (ball.w <= 0.0) {
         return exp(-ae3d_shaders_lit_smoke_over(FragPos, 0.0, smoke, smoke_light).x);
     }
-    float2 edges = ae3d_shaders_lit_smoke_edges(puff, sun);
-    float2 others = ae3d_shaders_lit_smoke_over(ball.xyz + puff.seen + sun * edges.x, ball.w, smoke, smoke_light);
-    float depth = puff.dense * edges.x + others.x;
-    return ae3d_shaders_lit_smoke_sent(depth, max(others.y, depth + puff.dense * edges.y), dot(puff.view, sun));
+    float2 own = ae3d_shaders_lit_smoke_edges(puff, sun) * puff.dense;
+    float2 column = ae3d_shaders_lit_smoke_over(ball.xyz + puff.seen, ball.w, smoke, smoke_light);
+    float whole = max(column.y, own.x + own.y);
+    float depth = max(own.x, min(column.x, whole - own.y));
+    return ae3d_shaders_lit_smoke_sent(depth, whole, dot(puff.view, sun));
 }
 
 static float3 ae3d_shaders_lit_kelvin_to_rgb(float kelvin_in) {
