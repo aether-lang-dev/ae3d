@@ -71,7 +71,11 @@ reporting=0
 gl_reported=0
 reported_as() { [ "$reporting" = 1 ] && printf ' (OpenGL, not gating)'; return 0; }
 touches_gl() {   # touches_gl <source>: whether a suite draws through OpenGL at all
-    grep -qE '^import ae3d\.(gl|offscreen)\b|API_GL' "$1"
+    # On macOS every potential single-run leak scan also checks this.
+    # Keep the line boundary and exclude names like ae3d.gltf.
+    local body imports=$'(^|\n)import ae3d[.](gl|offscreen)([^[:alnum:]_]|$)'
+    body=$(<"$1") || return 1
+    [[ $body == *API_GL* || $body =~ $imports ]]
 }
 # The backends a suite's reported OpenGL run takes: OpenGL alone, but both
 # for the suite that holds the two to each other.
