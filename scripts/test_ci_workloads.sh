@@ -800,9 +800,14 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     set +e   # as ci.sh runs: a suite that fails is what this reads
     mkdir -p "$tmp/both/build"
     BUILD_DIR="$tmp/both"
-    sed -n '/^gl_alone() {/,/^}/p; /^run_suite() {/,/^}/p' ci.sh > "$BUILD_DIR/runner.sh"
+    sed -n '/^gl_alone() {/,/^}/p; /^run_suite() {/,/^}/p; /^suite_notes() {/,/^}/p' ci.sh > "$BUILD_DIR/runner.sh"
     cd "$BUILD_DIR"
     . ./runner.sh
+    # A note may be first or follow other output. Only a prefix at
+    # the start of a line is kept.
+    [ -z "$(suite_notes $'quiet\n  ci: indented\nno ci: prefix')" ] || exit 1
+    [ "$(suite_notes $'ci: one\nnoise\nci: two')" = $'        | one\n        | two' ] || exit 1
+    [ "$(suite_notes $'noise\nci: last')" = '        | last' ] || exit 1
     RUN_LIMIT=60
     FRAMES=1
     bounded() { shift; "$@"; }
