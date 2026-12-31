@@ -228,7 +228,7 @@ GPU_SUITES="test_cluster_prepass test_direct_light test_mesh_swap test_ray_recor
     test_second_scene test_smoke_light test_spray_sky test_view_rays
     test_glossy_reflections test_grass_leaf
     test_gpu_fxaa test_scene2d test_pageshapes test_aevg test_frame_limits test_frame_cap test_shadow_resolution test_display_modes test_taa_detail test_upscale_time test_pick test_pick_crowd test_view test_views_together test_one_gather test_denoiser test_upscale_absent test_engine_view test_agent_pick test_agent test_agent_attached test_agent_components test_agent_explain test_anisotropy test_blocks test_cutout_far test_batch test_tile_breakup test_ground_bounce test_heat_haze test_hot_air test_lens test_water_sky test_water_light test_surface_maps test_vertex_colour test_ground_layers test_topcoat test_streaks test_decals test_clearcoat test_grain test_reflection_probes test_blender_lights test_fade_section test_outline test_screen_stage test_volumetric_fog test_colour_grade test_clouds test_parallax test_motion_blur
-    test_agent_net test_agent_record test_backend_parity test_batching test_canvas
+    test_agent_checkpoint test_agent_net test_agent_record test_backend_parity test_batching test_canvas
     test_blackhole test_camera_collision test_caustics test_character test_cluster_cut
     test_creatures test_wakes test_ribbons test_heightfield_drawn test_time test_viewmodel test_sky_palette test_quality test_fog_height test_instance_uploads test_crowd_ecs test_crowd_render test_crowd_render_scale
     test_culling test_damage test_dent test_depth_clear test_depth_precision test_depth_proxy test_device_crowd
@@ -278,18 +278,19 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                 # legs took 23 to 42 min, and with nine suites more would
                 # have taken 26 to 45. Placed so, 33 to 35. The rest are
                 # seconds each and take their turns.
-                # Rebalanced after 52812067133: the second and fifth
-                # runners reached 54 minutes. The added draws leave the
-                # first, third and sixth with several minutes to spare.
+                # Run 52878581960 left 106 s on the third leg for the
+                # recording benchmark and the tests after it. Grass (171 s)
+                # goes to the fourth, pose bank sets (149 s) to the sixth.
+                # Both had over eight minutes left in 52874566346.
                 case "$name" in
                     test_far_impostor|test_backend_parity|test_gpu_signal|test_ssr|test_hlod) mine=0 ;;
                     test_gi|test_glossy_reflections) mine=1 ;;
-                    test_mesh_simplify|test_particles_drawn|test_grass|test_lamp_shadows) mine=2 ;;
-                    test_pose_bank_sets|test_impostor_copse) mine=2 ;;
+                    test_mesh_simplify|test_particles_drawn|test_lamp_shadows|test_impostor_copse) mine=2 ;;
+                    test_grass) mine=3 ;;
                     test_ray_occlusion_moving|test_stream_drive|test_vk_prepass|test_batching) mine=3 ;;
                     test_knockdowns|test_lit_hooks_drawn) mine=4 ;;
                     test_vk_stages|test_weather) mine=5 ;;
-                    test_posed_levels|test_balance|test_exposure) mine=5 ;;
+                    test_posed_levels|test_balance|test_exposure|test_pose_bank_sets) mine=5 ;;
                     test_cpucanvas_drawn|test_surface_flow|test_camera_slide) mine=5 ;;
                     *) mine=-1 ;;
                 esac
@@ -2127,7 +2128,12 @@ step "benchmarks"
 if [ -n "${CI:-}" ]; then
     export AE3D_BENCH_FRAMES="${AE3D_BENCH_FRAMES:-10}"
     export AE3D_BENCH_CROWD="${AE3D_BENCH_CROWD:-4096}"
-    export AE3D_BENCH_RECORD_WARM="${AE3D_BENCH_RECORD_WARM:-2}"
+    # Even at 320 by 180, 24 frames of the full street exceeded 300 s on
+    # llvmpipe. Exercise the first frame and two moving frames both ways.
+    # test_passes_apart checks every frame with and without the prepass.
+    export AE3D_BENCH_RECORD_WARM="${AE3D_BENCH_RECORD_WARM:-1}"
+    export AE3D_BENCH_RECORD_FRAMES="${AE3D_BENCH_RECORD_FRAMES:-2}"
+    export AE3D_BENCH_RECORD_DIVISOR="${AE3D_BENCH_RECORD_DIVISOR:-6}"
     export AE3D_BENCH_BLOCKS="${AE3D_BENCH_BLOCKS:-1}"
 fi
 if [ -n "${smoke_library:-}" ] && [ -n "${smoke_targets:-}" ]; then

@@ -48,7 +48,8 @@ Over ae3d_shaders_cloudlay_laid_over(sampler2D cloud, sampler2D motion, sampler2
         }
     }
     vec4 mean = sum / max(total, 0.000000000001);
-    return Over(vec4(mean.rgb, 1.0 - mean.w), ae3d_shaders_skydome_of_most(moved, moved.x < 500.0 ? 1.0 - mean.w : 0.0));
+    vec4 motion_out = ae3d_shaders_skydome_of_most(moved, moved.x < 500.0 ? 1.0 - mean.w : 0.0);
+    return Over(vec4(mean.rgb, 1.0 - mean.w), motion_out * motion_out.w);
 }
 
 layout(location = 0) in vec2 uv;

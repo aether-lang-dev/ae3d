@@ -1206,9 +1206,9 @@ static float ae3d_shaders_lit_smoke_cell(int level_, float3 cell, const device f
     return mix(mix(pair.x, pair.y, part.x), mix(pair.z, pair.w, part.x), part.z);
 }
 
-static float2 ae3d_shaders_lit_smoke_over(float3 p, float radius, constant SmokeLight& smoke, const device float4* smoke_light) {
+static float3 ae3d_shaders_lit_smoke_over(float3 p, float radius, float edge, constant SmokeLight& smoke, const device float4* smoke_light) {
     float3 place = float3(dot(p, smoke.across.xyz), dot(p, smoke.up.xyz), dot(p, smoke.toward.xyz));
-    float2 depth = float2(0.0);
+    float3 depth = float3(0.0);
     float left = 1.0;
     for (int level_ = 0; level_ < 3; level_ += 1) {
         float side = smoke.low[level_].w;
@@ -1217,10 +1217,11 @@ static float2 ae3d_shaders_lit_smoke_over(float3 p, float radius, constant Smoke
         if (within <= 0.0) {
             continue;
         }
-        float beyond = radius > 0.0 ? max(1.5 - radius / side, 0.0) : 0.0;
         float share = left * min(within / 6.0, 1.0);
         float whole = radius > 0.0 ? ae3d_shaders_lit_smoke_cell(level_, float3(cell.x, cell.y, 0.0), smoke_light) : 0.0;
-        depth = depth + share * float2(ae3d_shaders_lit_smoke_cell(level_, float3(cell.x, cell.y, cell.z + beyond), smoke_light), whole);
+        float beyond = edge / side + max(1.5 - radius / side, 0.0);
+        float front = radius > 0.0 ? ae3d_shaders_lit_smoke_cell(level_, float3(cell.x, cell.y, cell.z + beyond), smoke_light) : 0.0;
+        depth = depth + share * float3(ae3d_shaders_lit_smoke_cell(level_, cell, smoke_light), whole, front);
         left = left - share;
         if (left <= 0.0) {
             break;
@@ -1249,12 +1250,15 @@ static float ae3d_shaders_lit_smoke_sent(float depth, float whole, float along) 
 
 static float ae3d_shaders_lit_smoke_lit(float4 ball, SmokePuff puff, float3 sun, float3 FragPos, constant SmokeLight& smoke, const device float4* smoke_light) {
     if (ball.w <= 0.0) {
-        return exp(-ae3d_shaders_lit_smoke_over(FragPos, 0.0, smoke, smoke_light).x);
+        return exp(-ae3d_shaders_lit_smoke_over(FragPos, 0.0, 0.0, smoke, smoke_light).x);
     }
     float2 edges = ae3d_shaders_lit_smoke_edges(puff, sun);
-    float2 others = ae3d_shaders_lit_smoke_over(ball.xyz + puff.seen + sun * edges.x, ball.w, smoke, smoke_light);
-    float depth = puff.dense * edges.x + others.x;
-    return ae3d_shaders_lit_smoke_sent(depth, max(others.y, depth + puff.dense * edges.y), dot(puff.view, sun));
+    float2 own = edges * puff.dense;
+    float3 column = ae3d_shaders_lit_smoke_over(ball.xyz + puff.seen, ball.w, edges.x, smoke, smoke_light);
+    float front = own.x + column.z;
+    float whole = max(column.y, front + own.y);
+    float depth = max(front, min(column.x, whole - own.y));
+    return ae3d_shaders_lit_smoke_sent(depth, whole, dot(puff.view, sun));
 }
 
 static float3 ae3d_shaders_lit_kelvin_to_rgb(float kelvin_in) {
@@ -2943,7 +2947,7 @@ fragment ae_lit_frag_out ae_lit_fragment(
         }
         float blade_sunlit = ae3d_shaders_lit_cloud_shadow(FragPos, float2(world.cloud_drift.z, world.cloud_drift.w), world);
         if (smoke.across.w > 0.5 && world.light_count > 0 && world.lights[0].kind == 1) {
-            blade_sunlit = blade_sunlit * exp(-0.7 * ae3d_shaders_lit_smoke_over(FragPos, 0.0, smoke, smoke_light).x);
+            blade_sunlit = blade_sunlit * exp(-0.7 * ae3d_shaders_lit_smoke_over(FragPos, 0.0, 0.0, smoke, smoke_light).x);
         }
         float3 blade_lo = float3(0.0);
         for (int blade_gi = 0; blade_gi < 16; blade_gi += 1) {
@@ -3365,7 +3369,7 @@ fragment ae_lit_frag_out ae_lit_fragment(
     }
     float sunlit = world.cloud_shadow.x > 0.0 ? ae3d_shaders_lit_ground_cloud_shadow(FragPos, float2(world.cloud_drift.x, world.cloud_drift.y), world) : ae3d_shaders_lit_cloud_shadow(FragPos, float2(world.cloud_drift.z, world.cloud_drift.w), world);
     if (smoke.across.w > 0.5 && world.light_count > 0 && world.lights[0].kind == 1) {
-        sunlit = sunlit * exp(-0.7 * ae3d_shaders_lit_smoke_over(FragPos, 0.0, smoke, smoke_light).x);
+        sunlit = sunlit * exp(-0.7 * ae3d_shaders_lit_smoke_over(FragPos, 0.0, 0.0, smoke, smoke_light).x);
     }
     if (px_on && material.parallax_steps.z > 0.5 && world.light_count > 0 && world.lights[0].kind == 1) {
         shaded = shaded * ae3d_shaders_lit_parallax_shadow(px_layered, px_w, px, uv_dx, uv_dy, normalize(Normal), normalize(world.lights[0].direction), pos_dx, pos_dy, surface_map, ae_smp_surface_map, layer_maps, ae_smp_layer_maps, material);
