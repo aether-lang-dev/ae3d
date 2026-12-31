@@ -154,7 +154,7 @@ scan_once() {   # scan_once <name>
 
 judge_one_run() {   # judge_one_run <name>
     local printed=""
-    if [ -f "$leak_dir/$1.out" ]; then printed="$(cat "$leak_dir/$1.out")"; fi
+    if [ -f "$leak_dir/$1.out" ]; then printed="$(<"$leak_dir/$1.out")"; fi
     if [[ "$printed" == *"all checks passed"* && "$printed" == *" total leaked bytes"* ]]; then
         one_run_passed=$((one_run_passed + 1))
         pass "$1"
