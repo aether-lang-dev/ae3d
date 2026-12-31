@@ -57,7 +57,8 @@ static Over ae3d_shaders_cloudlay_laid_over(texture2d<float> cloud, sampler ae_s
         }
     }
     float4 mean = sum / max(total, 0.000000000001);
-    return Over{float4(mean.rgb, 1.0 - mean.w), ae3d_shaders_skydome_of_most(moved, moved.x < 500.0 ? 1.0 - mean.w : 0.0)};
+    float4 motion_out = ae3d_shaders_skydome_of_most(moved, moved.x < 500.0 ? 1.0 - mean.w : 0.0);
+    return Over{float4(mean.rgb, 1.0 - mean.w), motion_out * motion_out.w};
 }
 
 fragment ae_cloud_lay_frag_out ae_cloud_lay_fragment(
