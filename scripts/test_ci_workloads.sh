@@ -772,9 +772,20 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     printf '%s\n' "$clean" >"$tmp/clean.out"
     read_leak_report clean
     test "$report" = "$clean"
+    test "$leak_roots $leak_cycles" = "0 0"
     printf '%s\n' "$lost" >"$tmp/finding.out"
     read_leak_report finding
     test "$report" = "$lost"
+    # The last complete summary wins. Only frames 0 through 4 on a
+    # complete ROOT LEAK count, once per stack. Count cycles separately.
+    printf '%s\n' "Process 1: $clean. Process 2: $lost." \
+        'STACK OF ROOT LEAK' '4 finding' '1 finding' '====' \
+        'STACK OF ROOT LEAK' '0 framework' '5 finding' '====' \
+        'STACK OF ROOT CYCLE' '1 finding' '====' \
+        'STACK OF ROOT LEAK' '3 finding' >"$tmp/finding.out"
+    read_leak_report finding
+    test "$report" = "$lost"
+    test "$leak_roots $leak_cycles" = "1 1"
     printf '%s\n' 'STACK OF ROOT LEAK' >"$tmp/partial.out"
     if read_leak_report partial; then exit 1; fi
     test "$calls" = 0
