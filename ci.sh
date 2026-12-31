@@ -2121,9 +2121,11 @@ step "benchmarks"
 if [ -n "${CI:-}" ]; then
     export AE3D_BENCH_FRAMES="${AE3D_BENCH_FRAMES:-10}"
     export AE3D_BENCH_CROWD="${AE3D_BENCH_CROWD:-4096}"
-    export AE3D_BENCH_RECORD_WARM="${AE3D_BENCH_RECORD_WARM:-2}"
-    # Recording the full street twice at 1080p took over 300 s on llvmpipe.
-    # Keep all draws and frames, at the examples' 320 by 180 for this run.
+    # Even at 320 by 180, 24 frames of the full street exceeded 300 s on
+    # llvmpipe. Exercise the first frame and two moving frames both ways.
+    # test_passes_apart checks every frame with and without the prepass.
+    export AE3D_BENCH_RECORD_WARM="${AE3D_BENCH_RECORD_WARM:-1}"
+    export AE3D_BENCH_RECORD_FRAMES="${AE3D_BENCH_RECORD_FRAMES:-2}"
     export AE3D_BENCH_RECORD_DIVISOR="${AE3D_BENCH_RECORD_DIVISOR:-6}"
     export AE3D_BENCH_BLOCKS="${AE3D_BENCH_BLOCKS:-1}"
 fi
