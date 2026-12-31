@@ -580,6 +580,14 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     echo '    api = platform.API_GL' >"$tmp/once/test_gl.ae"
     one_run "$tmp/once/test_good.ae"
     if one_run "$tmp/once/test_clock.ae"; then exit 1; fi
+    # The clock may occur only on a later line, including a final line
+    # with no newline. A lookalike identifier must stay eligible.
+    for token in 'monotonic(' 'os.time(' 'clock_ns(' 'tests.lib.pace'; do
+        printf 'import other\n    %s' "$token" >"$tmp/once/test_clock_late.ae"
+        if one_run "$tmp/once/test_clock_late.ae"; then exit 1; fi
+    done
+    printf 'platformXtime(0) testsYlibYpace' >"$tmp/once/test_similar.ae"
+    one_run "$tmp/once/test_similar.ae"
     if one_run "$tmp/once/test_gl.ae"; then exit 1; fi
     if one_run tests/test_determinism.ae; then exit 1; fi
     if one_run tests/test_net_anim.ae; then exit 1; fi

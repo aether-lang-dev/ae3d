@@ -1397,11 +1397,13 @@ run_built_suite() {
         skip "$name" "no display"
         return
     fi
-    if wait_for_quiet "$suite"; then return; fi
+    # Most leak candidates need only the scan. Check once before
+    # considering a separate, timed run for the rest.
     if one_run "$suite"; then
         scan_once "$name"
         return
     fi
+    if wait_for_quiet "$suite"; then return; fi
     [ -n "$quiet" ] || start_early_leak "$name"
     if [ "$CI_GL" = report ] && touches_gl "$suite"; then
         run_suite "$name" vulkan
