@@ -26,7 +26,15 @@ if [ "${1:-}" = "--natives" ]; then
 fi
 
 SOURCE="${1:?usage: build.sh <source.ae> [output-name]}"
-NAME="$(basename "${2:-$(basename "$SOURCE" .ae)}")"
+# Derive the name in the shell to save two basename calls per default
+# build, including every suite in the macOS leak shards.
+if [[ -n "${2:-}" || "$SOURCE" == *\\* ]]; then
+    # MSYS basename also understands native Windows separators.
+    NAME="$(basename "${2:-$(basename "$SOURCE" .ae)}")"
+else
+    NAME="${SOURCE##*/}"
+    NAME="${NAME%.ae}"
+fi
 OUT="build/$NAME"
 GEN="build/$NAME.c"
 OBJ_DIR="build/obj"
