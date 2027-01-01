@@ -18,6 +18,21 @@ read_leak_report() {
             output="$(<"$file")"
             ;;
     esac
+    # One summary and no reported roots or cycles is the usual clean run.
+    # There is no stack to attribute then. Match exactly what awk would
+    # return, saving a process per such suite on macOS (including Bash 3.2).
+    case "$output" in
+        *"ROOT LEAK"*|*"ROOT CYCLE"*|*" total leaked bytes"*" total leaked bytes"*) ;;
+        *)
+            local summary='[0-9]+ leaks? for [0-9]+ total leaked bytes'
+            if [[ $output =~ $summary ]]; then
+                report=${BASH_REMATCH[0]}
+                leak_roots=0
+                leak_cycles=0
+                return 0
+            fi
+            ;;
+    esac
     # Each Mac suite needs the last complete summary, the number of
     # project roots and the number of cycle lines. Read all three in
     # the same pass, keeping the four-frame attribution rule in ci.sh.
