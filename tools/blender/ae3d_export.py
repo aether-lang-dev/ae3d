@@ -718,11 +718,12 @@ def triangulate(mesh, warnings, object_name):
     alone.
 
     A quad splits along its shorter diagonal, which is also the better-shaped
-    of the two. Larger polygons fan from their first loop, correct while the
-    polygon is convex; one that is not says so rather than exporting a fold
-    nobody would see until it was rendered.
+    of the two. Convex n-gons fan from their first loop. For a concave
+    outline that fan can fold back over the face, so use Blender's loop
+    triangles there, keeping each corner's UV and split normal.
     """
     out = []
+    concave = {}
     for polygon in mesh.polygons:
         loops = list(polygon.loop_indices)
         count = len(loops)
@@ -741,12 +742,21 @@ def triangulate(mesh, warnings, object_name):
                 out.append((loops[1], loops[3], loops[0]))
             continue
         if not is_convex(mesh, loops, polygon.normal):
-            warnings.append(
-                "%s: a %d-sided face is not convex and was fanned; triangulate it "
-                "in Blender for an exact result" % (object_name, count)
-            )
+            # Reserve this face's place. A mesh can have thousands of
+            # quads and just one concave cap: tessellate once and retain
+            # only its n - 2 triangles, keyed by the source polygon.
+            concave[polygon.index] = len(out)
+            out.extend([None] * (count - 2))
+            continue
         for index in range(1, count - 1):
             out.append((loops[0], loops[index], loops[index + 1]))
+    if concave:
+        mesh.calc_loop_triangles()
+        for triangle in mesh.loop_triangles:
+            face = triangle.polygon_index
+            if face in concave:
+                out[concave[face]] = tuple(triangle.loops)
+                concave[face] += 1
     return out
 
 
