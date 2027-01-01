@@ -43,7 +43,14 @@ failures=0
 skipped=0
 
 step() { printf '\n== %s\n' "$1"; }
-pass() { printf '   ok    %s%s\n' "$1" "$(reported_as)"; }
+# The macOS leak pass prints another result for every binary. Keep the
+# optional label in this shell instead of forking once per result.
+report_result() {
+    local suffix=''
+    if [ "$reporting" = 1 ]; then suffix=' (OpenGL, not gating)'; fi
+    printf '%s%s\n' "$1" "$suffix"
+}
+pass() { report_result "   ok    $1"; }
 fail() {
     if [ "$reporting" = 1 ]; then
         printf '   gl    %s (OpenGL, not gating)\n' "$1"
@@ -53,7 +60,7 @@ fail() {
     printf '   FAIL  %s\n' "$1"
     failures=$((failures + 1))
 }
-skip() { printf '   skip  %s (%s)%s\n' "$1" "$2" "$(reported_as)"; skipped=$((skipped + 1)); }
+skip() { report_result "   skip  $1 ($2)"; skipped=$((skipped + 1)); }
 
 # OpenGL gates nothing (#1129): ae3d is Vulkan only for now, DirectX and
 # Metal next, and OpenGL gets no work. With AE3D_CI_GL=report (the default)
@@ -69,7 +76,6 @@ case "$CI_GL" in
 esac
 reporting=0
 gl_reported=0
-reported_as() { [ "$reporting" = 1 ] && printf ' (OpenGL, not gating)'; return 0; }
 touches_gl() {   # touches_gl <source>: whether a suite draws through OpenGL at all
     # On macOS every potential single-run leak scan also checks this.
     # Keep the line boundary and exclude names like ae3d.gltf.
