@@ -628,6 +628,17 @@ built_ok() {   # built_ok <name>
     [[ -f "$status" && -r "$status" && "$(<"$status")" == 0 ]]
 }
 
+# Most successful builds write only a few lines. Keep the warning gate
+# in this shell, avoiding one grep per suite on the macOS leak shards.
+build_diagnostics() {   # build_diagnostics <log>
+    local line
+    [[ -f "$1" && -r "$1" ]] || return 0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        case "$line" in *warning*|error*) return 0 ;; esac
+    done <"$1" || return 0
+    return 1
+}
+
 died_on() {   # died_on <status>
     if [ "$1" -gt 128 ] && [ "$1" -lt 160 ]; then
         printf ' (died on signal %d)' "$(($1 - 128))"
@@ -1415,7 +1426,7 @@ run_built_suite() {
         sed 's/^/        /' "$BUILD_DIR/$name.log" | head -20
         return
     fi
-    if grep -qE "warning|^error" "$BUILD_DIR/$name.log"; then
+    if build_diagnostics "$BUILD_DIR/$name.log"; then
         fail "$name (build warnings or errors)"
         grep -E "warning|^error|In function|inlined from" "$BUILD_DIR/$name.log" | sed 's/^/        /' | head -30
         return
@@ -1595,7 +1606,7 @@ for example in $examples; do
         sed 's/^/        /' "$BUILD_DIR/$name.log" | head -20
         continue
     fi
-    if grep -qE "warning|^error" "$BUILD_DIR/$name.log"; then
+    if build_diagnostics "$BUILD_DIR/$name.log"; then
         fail "$name (build warnings or errors)"
         grep -E "warning|^error|In function|inlined from" "$BUILD_DIR/$name.log" | sed 's/^/        /' | head -30
         continue
@@ -2180,7 +2191,7 @@ for bench in $benchmarks; do
         sed 's/^/        /' "$BUILD_DIR/$name.log" | head -20
         continue
     fi
-    if grep -qE "warning|^error" "$BUILD_DIR/$name.log"; then
+    if build_diagnostics "$BUILD_DIR/$name.log"; then
         fail "$name (build warnings or errors)"
         continue
     fi
