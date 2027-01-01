@@ -8,6 +8,7 @@ import sys
 import tempfile
 
 import bpy
+from mathutils import Vector
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ae3d_export as exporter
@@ -87,8 +88,41 @@ def check_obj(obj):
     assert seen == set(range(len(mesh.loops)))
 
 
+def check_occlusion(obj):
+    # Put another mesh first to exercise the global vertex offset. A
+    # twisted quad keeps the bake's historical first-corner split.
+    mesh = bpy.data.meshes.new("Twisted")
+    mesh.from_pydata([(-3, 0, 0), (-1, 0, 0), (-1, 2, 1), (-3, 2, 0)], [], [(0, 1, 2, 3)])
+    quad = bpy.data.objects.new("Twisted", mesh)
+    bpy.context.scene.collection.objects.link(quad)
+
+    # Only the higher U is translucent. Its transmission must occupy
+    # exactly the same slots as its BVH triangles.
+    pane = bpy.data.materials.new("Pane")
+    if pane.node_tree is None:
+        pane.use_nodes = True
+    if hasattr(pane, "surface_render_method"):
+        pane.surface_render_method = "BLENDED"
+    else:
+        pane.blend_method = "BLEND"
+    shader = next(n for n in pane.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
+    shader.inputs["Alpha"].default_value = 0.25
+    obj.data.materials.append(bpy.data.materials.new("Solid"))
+    obj.data.materials.append(pane)
+    obj.data.polygons[3].material_index = 1
+
+    tree = exporter.scene_bvh(bpy.context.evaluated_depsgraph_get(), [quad, obj])
+    up = Vector((0, 0, 1))
+    assert exporter.sky_passed(tree, Vector((1.5, 1.9, -0.5)), up) == 1.0
+    assert exporter.sky_passed(tree, Vector((2.5, 2.3, -0.5)), up) == 0.0
+    assert exporter.sky_passed(tree, Vector((2.5, 2.3, 0.5)), up) == 0.75
+    hit = tree.tree.ray_cast(Vector((-2, 1, -0.25)), up, 1.0)
+    assert hit[0] is not None and abs(hit[0].z - 0.5) < 1e-6
+
+
 if __name__ == "__main__":
     obj = fixture()
     check_triangles(obj.data)
     check_obj(obj)
+    check_occlusion(obj)
     print("Blender triangulation checks passed")

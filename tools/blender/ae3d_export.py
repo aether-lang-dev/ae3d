@@ -708,6 +708,31 @@ def canonical_winding(corners):
     return tuple(corners[(first + i) % 3] for i in range(3))
 
 
+def reserve_concave(mesh, face, triangles, offsets):
+    """Keep a concave n-gon's place in either the OBJ or the occlusion tree."""
+    if face.loop_total <= 4 or is_convex(mesh, face.loop_indices, face.normal):
+        return False
+    offsets[face.index] = len(triangles)
+    triangles.extend([None] * (face.loop_total - 2))
+    return True
+
+
+def concave_triangles(mesh, offsets):
+    """Fill the reserved slots with the same tessellation in both passes.
+
+    A mesh can have thousands of quads and just one concave cap. Tessellate
+    once per evaluated mesh and retain only that cap's triangles.
+    """
+    if not offsets:
+        return
+    mesh.calc_loop_triangles()
+    for triangle in mesh.loop_triangles:
+        face = triangle.polygon_index
+        if face in offsets:
+            yield offsets[face], triangle
+            offsets[face] += 1
+
+
 def triangulate(mesh, warnings, object_name):
     """Loop-index triangles, chosen the same way on every run.
 
@@ -741,22 +766,12 @@ def triangulate(mesh, warnings, object_name):
                 out.append((loops[1], loops[2], loops[3]))
                 out.append((loops[1], loops[3], loops[0]))
             continue
-        if not is_convex(mesh, loops, polygon.normal):
-            # Reserve this face's place. A mesh can have thousands of
-            # quads and just one concave cap: tessellate once and retain
-            # only its n - 2 triangles, keyed by the source polygon.
-            concave[polygon.index] = len(out)
-            out.extend([None] * (count - 2))
+        if reserve_concave(mesh, polygon, out, concave):
             continue
         for index in range(1, count - 1):
             out.append((loops[0], loops[index], loops[index + 1]))
-    if concave:
-        mesh.calc_loop_triangles()
-        for triangle in mesh.loop_triangles:
-            face = triangle.polygon_index
-            if face in concave:
-                out[concave[face]] = tuple(triangle.loops)
-                concave[face] += 1
+    for slot, triangle in concave_triangles(mesh, concave):
+        out[slot] = tuple(triangle.loops)
     return out
 
 
@@ -1480,15 +1495,21 @@ def scene_bvh(depsgraph, objects):
             base = len(vertices)
             vertices.extend(matrix @ v.co for v in mesh.vertices)
             slots = obj.material_slots
+            concave = {}
             for face in mesh.polygons:
                 material = slots[face.material_index].material if face.material_index < len(slots) else None
                 key = material.name if material else ""
                 if key not in seen:
                     seen[key] = passed_by(material)
+                if reserve_concave(mesh, face, polygons, concave):
+                    passes.extend([seen[key]] * (face.loop_total - 2))
+                    continue
                 loop = [base + i for i in face.vertices]
                 for corner in range(1, len(loop) - 1):
                     polygons.append((loop[0], loop[corner], loop[corner + 1]))
                     passes.append(seen[key])
+            for slot, triangle in concave_triangles(mesh, concave):
+                polygons[slot] = tuple(base + v for v in triangle.vertices)
         finally:
             evaluated.to_mesh_clear()
     if not polygons:
