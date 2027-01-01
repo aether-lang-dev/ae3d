@@ -1054,8 +1054,7 @@ rmdir "$tmp/both"
     . "$tmp/memory/sound.sh"
     TIER=suites
     RUN_LIMIT=60
-    system=Linux
-    uname() { echo "$system"; }
+    ci_host_os=Linux
     bounded() { shift; "$@"; }
     have_valgrind() { return 0; }
     printf '%s\n' '#!/usr/bin/env bash' 'if [ -n "${AE3D_EDGES_ONLY:-}" ]; then echo "==1== Invalid read of size 4"; exit 99; fi' 'exit 0' > "$tmp/memory/bin/valgrind"
@@ -1066,7 +1065,7 @@ rmdir "$tmp/both"
     memory_sound test_knockdowns >/dev/null
     test -z "$(memory_sound test_items)"
     if (bounded() { return 127; }; memory_sound test_knockdowns >/dev/null); then exit 1; fi
-    system=Darwin
+    ci_host_os=Darwin
     test -z "$(memory_sound test_feet_edges)"
     rm -f "$tmp/memory/bin/valgrind" "$tmp/memory/sound.sh"
     rmdir "$tmp/memory/bin" "$tmp/memory"
