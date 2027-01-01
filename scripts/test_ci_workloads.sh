@@ -48,6 +48,21 @@ cleanup() {
     rmdir "$tmp/.github/workflows" "$tmp/.github" "$tmp/tests" "$tmp"
 }
 trap cleanup EXIT
+# Success and skip keep the optional OpenGL label on the same result line.
+(
+    sed -n '/^report_result() {/,/^}/p; /^pass() {/p; /^skip() {/p' ci.sh > "$tmp/report.sh"
+    . "$tmp/report.sh"
+    skipped=0
+    for reporting in 1 0; do
+        suffix=''
+        if [ "$reporting" = 1 ]; then suffix=' (OpenGL, not gating)'; fi
+        pass 'value 25%' >"$tmp/lib-result"
+        [ "$(<"$tmp/lib-result")" = "   ok    value 25%$suffix" ]
+        skip example 'driver unavailable' >"$tmp/lib-result"
+        [ "$(<"$tmp/lib-result")" = "   skip  example (driver unavailable)$suffix" ]
+    done
+    [ "$skipped" = 2 ]
+)
 # A callback can emit just a VUID. Also catch performance and SDK warnings.
 (
     export VK_LAYER_PATH="$tmp"
