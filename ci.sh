@@ -295,16 +295,18 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                 # recording benchmark and the tests after it. Grass (171 s)
                 # goes to the fourth, pose bank sets (149 s) to the sixth.
                 # Both had over eight minutes left in 52874566346.
-                # In 52887263953 the first went ten seconds over with
-                # test_hlod (198 s). The second had 1,217 s left.
+                # In 53103412048 the second timed out with GI (259 s,
+                # plus validation), glossy reflections (153 s) and HLOD
+                # (192 s). Move HLOD to the sixth, which took 1,771 s
+                # there and at most 2,338 s over five recent runs.
                 case "$name" in
                     test_far_impostor|test_backend_parity|test_gpu_signal|test_ssr) mine=0 ;;
-                    test_gi|test_glossy_reflections|test_hlod) mine=1 ;;
+                    test_gi|test_glossy_reflections) mine=1 ;;
                     test_mesh_simplify|test_particles_drawn|test_lamp_shadows|test_impostor_copse) mine=2 ;;
                     test_grass) mine=3 ;;
                     test_ray_occlusion_moving|test_stream_drive|test_vk_prepass|test_batching) mine=3 ;;
                     test_knockdowns|test_lit_hooks_drawn) mine=4 ;;
-                    test_vk_stages|test_weather) mine=5 ;;
+                    test_vk_stages|test_weather|test_hlod) mine=5 ;;
                     test_posed_levels|test_balance|test_exposure|test_pose_bank_sets) mine=5 ;;
                     test_cpucanvas_drawn|test_surface_flow|test_camera_slide) mine=5 ;;
                     *) mine=-1 ;;
@@ -1356,13 +1358,13 @@ run_suite() {   # run_suite <name> <backends>
         fail "$1$(died_on "$suite_status")"
         suite_failure "$output"
         [ "$reporting" = 1 ] || { trace_heap "$suite_status" ./build/"$1"; trace_crash "$suite_status" ./build/"$1"; }
-    elif printf '%s' "$output" | grep -q "all checks passed"; then
+    elif [[ "$output" == *"all checks passed"* ]]; then
         if [ -n "$trail" ] && [ -s "$trail.part" ] &&
            [[ "$output" != *"could not write the trail"* ]]; then
             mv "$trail.part" "$trail" || echo "        trail unavailable for $1, will regenerate"
         fi
         if memory_sound "$1"; then pass "$1"; else fail "$1 (touches memory it does not own)"; fi
-    elif printf '%s' "$output" | grep -q "SKIP" && ! printf '%s' "$output" | grep -q "FAIL"; then
+    elif [[ "$output" == *SKIP* && "$output" != *FAIL* ]]; then
         # A suite that cannot run where it finds itself, for want of a display,
         # a GPU or a driver, is not a suite that failed.
         skip "$1" "$(printf '%s' "$output" | grep -m1 "SKIP" | sed 's/.*SKIP *//')"

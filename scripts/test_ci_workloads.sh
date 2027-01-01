@@ -195,9 +195,10 @@ check_split() {
             suites:0/6) grep -Fxq tests/test_backend_parity.ae "$tmp/part" ;;
             suites:1/6)
                 grep -Fxq tests/test_gi.ae "$tmp/part"
-                grep -Fxq tests/test_hlod.ae "$tmp/part" ;;
+                grep -Fxq tests/test_glossy_reflections.ae "$tmp/part" ;;
             suites:4/6) grep -Fxq tests/test_knockdowns.ae "$tmp/part" ;;
             suites:5/6)
+                grep -Fxq tests/test_hlod.ae "$tmp/part"
                 grep -Fxq tests/test_surface_flow.ae "$tmp/part"
                 grep -Fxq tests/test_balance.ae "$tmp/part"
                 grep -Fxq tests/test_cpucanvas_drawn.ae "$tmp/part" ;;
@@ -952,6 +953,21 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     judged '  FAIL gl: the frames agree\n' 1
     judged '  FAIL gl: the frames agree\n  FAIL the lamp reaches the vulkan frame\n' 0
     judged 'native crash, signal 11\n' 0
+    # Test the zero-status path too, including the last unterminated line.
+    reporting=0
+    bounded() { printf '%s' "$sample"; }
+    memory_sound() { return 0; }
+    pass() { said=pass; }
+    skip() { said=skip; }
+    for sample in $'noise\nsuite: all checks passed' $'suite: SKIP unavailable' $'FAIL\nSKIP' '' ; do
+        said=none
+        run_suite test_both both
+        case "$sample" in
+            *passed) test "$said" = pass || exit 1 ;;
+            *unavailable) test "$said" = skip || exit 1 ;;
+            *) test "$said" = 0 || exit 1 ;;
+        esac
+    done
     rm -f runner.sh runs build/test_both
     rmdir build
 )
