@@ -814,6 +814,15 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     printf '%s\n' "$lost" >"$tmp/finding.out"
     read_leak_report finding
     test "$report" = "$lost"
+    # A second summary alone still requires the final verdict, even
+    # when there are no root stacks to attribute.
+    printf '%s\n' "Process 1: $lost." "Process 2: $clean." >"$tmp/finding.out"
+    read_leak_report finding
+    test "$report" = "$clean"
+    test "$leak_roots $leak_cycles" = "0 0"
+    printf '%s\n' 'no valid summary here: total leaked bytes' >"$tmp/finding.out"
+    if read_leak_report finding; then exit 1; fi
+    test "$calls" = 0
     # The last complete summary wins. Only frames 0 through 4 on a
     # complete ROOT LEAK count, once per stack. Count cycles separately.
     printf '%s\n' "Process 1: $clean. Process 2: $lost." \
