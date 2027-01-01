@@ -455,6 +455,13 @@ struct HookShadow {
     vec4 data;
 };
 
+struct HookWater {
+    float depth;
+    vec2 uv;
+    float alpha;
+    vec4 data;
+};
+
 layout(location = 0) in vec2 fragTexCoord;
 layout(location = 1) in vec3 Normal;
 layout(location = 2) in vec3 FragPos;
@@ -2000,13 +2007,17 @@ vec3 ae3d_shaders_lit_rain_rings(vec2 p, vec2 dx, vec2 dy) {
     return vec3(slope.x, slope.y, 0.000376 * world.rain_rate / 25.0 * (1.0 - shown));
 }
 
-float ae3d_shaders_lit_pool_share(float k, float omega) {
-    float e = exp(2.0 * min(k * material.water_depth, 10.0));
+float ae3d_shaders_lit_water_depth_hook(HookWater w) {
+    return w.depth;
+}
+
+float ae3d_shaders_lit_pool_share(float k, float omega, float depth) {
+    float e = exp(2.0 * min(k * depth, 10.0));
     float slowed = omega * sqrt((e - 1.0) / (e + 1.0));
     return 1.0 / (1.0 + 2.0 * e * sqrt(125000.0 * slowed) / (k * (e * e - 1.0)));
 }
 
-vec3 ae3d_shaders_lit_pool_waves(vec2 p, vec2 dx, vec2 dy) {
+vec3 ae3d_shaders_lit_pool_waves(vec2 p, vec2 dx, vec2 dy, float depth) {
     vec2 slope = vec2(0.0);
     float left = 0.0;
     float part = 0.00235 * pow(max(world.rain_rate, 0.0), 0.53);
@@ -2029,7 +2040,7 @@ vec3 ae3d_shaders_lit_pool_waves(vec2 p, vec2 dx, vec2 dy) {
             c = -0.7374;
             s = 0.6755;
         }
-        float here = part * ae3d_shaders_lit_pool_share(k, omega);
+        float here = part * ae3d_shaders_lit_pool_share(k, omega, depth);
         float much = 0.08 * k * k;
         float wide = much * along_x;
         float deep = much * along_y;
@@ -2041,7 +2052,7 @@ vec3 ae3d_shaders_lit_pool_waves(vec2 p, vec2 dx, vec2 dy) {
             vec2 low = floor(at);
             vec2 in_cell = (at - low) * 1.5707963;
             float high = 2.0 * sqrt(here);
-            float e = exp(2.0 * min(k * material.water_depth, 10.0));
+            float e = exp(2.0 * min(k * depth, 10.0));
             float slowed = omega * sqrt((e - 1.0) / (e + 1.0));
             for (int q = 0; q < 4; q += 1) {
                 float right = float((q & 1));
@@ -3075,8 +3086,9 @@ void main() {
         adjusted = max(mix(soaked, ae3d_shaders_lit_film_rough(normal_variance), film), 0.08);
         if (world.rain_rate > 0.0 && film > 0.05 && ae3d_shaders_lit_in_the_open()) {
             vec3 rings = ae3d_shaders_lit_rain_rings(FragPos.xz, rain_dx, rain_dy) * film;
-            if (material.water_depth > 0.0) {
-                rings = rings + ae3d_shaders_lit_pool_waves(FragPos.xz, rain_dx, rain_dy) * film;
+            float standing = ae3d_shaders_lit_water_depth_hook(HookWater(material.water_depth, uv, own_alpha, own.data));
+            if (standing > 0.0) {
+                rings = rings + ae3d_shaders_lit_pool_waves(FragPos.xz, rain_dx, rain_dy, standing) * film;
             }
             norm = normalize(norm - vec3(rings.x, 0.0, rings.y));
             ndotv = clamp(dot(norm, view_dir), 0.001, 1.0);
