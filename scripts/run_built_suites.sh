@@ -89,7 +89,7 @@ done
 for source in $run_order; do run_built_suite "$source"; done
 if [ -n "$build_pid" ]; then
     wait "$build_pid" || fail "suite build pool"
-    if [ -s "$BUILD_DIR/pool-time" ]; then build_costs "$(cat "$BUILD_DIR/pool-time")"; fi
+    if [ -s "$BUILD_DIR/pool-time" ]; then build_costs "$(<"$BUILD_DIR/pool-time")"; fi
 fi
 engine_library_said
 unset SUITE_CFLAGS AE3D_CI_LIB_DIR

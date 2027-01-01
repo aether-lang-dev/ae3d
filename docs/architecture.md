@@ -78,6 +78,21 @@ returns.
 `AE3D_START_TIMES=1` prints where a start's time went, and each other scene's. `tests/test_start.ae`,
 `tests/test_loading.ae`.
 
+To keep a transition on screen until the first ordinary frame reaches the
+window, remember `engine.presented_frames(e)` and wait for it to increase.
+This per-engine `long` counts main-window presentations accepted by the
+backend, including a hidden desktop window. Vulkan increments it before
+`late_update` on success or `SUBOPTIMAL`. A rejected image such as
+`OUT_OF_DATE` leaves it unchanged. OpenGL increments it after a swap
+without a GLFW error, after late updates and before the next update.
+The counter makes no guarantee about physical display scanout.
+
+Loading screens, secondary views, extra picking draws and hand-stepped
+updates produce no increment. An engine used only offscreen or through
+`engine.update` or `engine.simulate` stays at zero. Use a separate
+readiness condition when the owner presents its own frames. A held
+simulation can still present new frames.
+
 ## Another scene
 
 `engine.load(e, build, context)` lets go of the scene that is there and makes

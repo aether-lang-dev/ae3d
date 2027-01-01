@@ -579,7 +579,9 @@ build_together() {   # build_together <source> [<source>...]
 # line, so a run's log says where its minutes went rather than only how many
 # there were: the sum of each phase over every target, and the slowest three.
 build_costs() {
-    cat "$BUILD_DIR"/*.log 2>/dev/null | awk -v wall="$1" -v jobs="$JOBS" '
+    local logs=("$BUILD_DIR"/*.log)
+    [ -f "${logs[0]:-}" ] || return 0
+    awk -v wall="$1" -v jobs="$JOBS" '
         /^aetherc: from the cache$/ { cached++ }
         /^built: .* against libae3d \([0-9]+ s\)$/ {
             # The seconds token includes the opening parenthesis, so
@@ -610,10 +612,10 @@ build_costs() {
             if (n) printf "        built %d in %d s, %d at a time: aetherc %d s (%d from its cache), cc %d s, link %d s in all\n", n, wall, jobs, a, cached, c, l
             for (route in routes) printf "        source %-19s %3d programs %5d s in all\n", route, routes[route], route_seconds[route]
             if (lib) printf "        and %d against libae3d, %d s in all\n", lib, libsecs
-        }' 2>"$BUILD_DIR/costs"
+        }' "${logs[@]}" 2>"$BUILD_DIR/costs"
     if [ -s "$BUILD_DIR/costs" ]; then
         printf '        slowest:'
-        sort -rn "$BUILD_DIR/costs" | head -3 | awk '{ printf " %s %d s", $2, $1 }'
+        sort -rn "$BUILD_DIR/costs" | awk 'NR <= 3 { printf " %s %d s", $2, $1 }'
         printf '\n'
     fi
 }
