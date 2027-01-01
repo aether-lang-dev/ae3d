@@ -281,6 +281,23 @@ awk '{print $1}' "$tmp/whole" | diff -u "$tmp/parts" -
     rm -f "$tmp/first.status"
 )
 
+# A warning anywhere or an error at the start of any line fails the
+# build, including a final line without a newline.
+(
+    sed -n '/^build_diagnostics() {/,/^}/p' ci.sh >"$tmp/report.sh"
+    . "$tmp/report.sh"
+    build_diagnostics "$tmp/absent.log"
+    for value in "" "built: target" $'built: error_table\nno error' "  error"; do
+        printf '%s' "$value" >"$tmp/absent.log"
+        if build_diagnostics "$tmp/absent.log"; then exit 1; fi
+    done
+    for value in "warning" "file.c: warning: unused" $'building\nerror[E123]' $'ok\nwarning\npassed'; do
+        printf '%s' "$value" >"$tmp/absent.log"
+        build_diagnostics "$tmp/absent.log"
+    done
+    rm -f "$tmp/absent.log"
+)
+
 # Read each build log as a file, even when the preceding one lacks
 # a final newline. Check source and library timings and the sorted list.
 (
