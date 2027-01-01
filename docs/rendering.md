@@ -3995,7 +3995,24 @@ behind it as in front (#1554). `set_trail(em, true)` spreads a step's births
 along the way the emitter went in it, so smoke off a car at 60 m/s is a trail,
 not a bead a metre (CPU emitters only). It holds however the emitter is moved:
 placed once a frame, from where its object is drawn, the frame's fixed steps
-share its way out between them. `set_area(em, radius)` births
+share its way out between them.
+
+For continuous spray, `particles.set_trail_strip(em, true)` enables a CPU
+trail that times each birth using the rate and its fractional remainder.
+At 200 particles/s and 53.6 m/s the centres start 0.268 m apart, even when
+successive steps have different lengths. `set_area` supplies the radius
+across the path. A stationary source, a burst or a step moving at least
+10 m uses the usual disc at the current position. New particles age, move
+and spin only for the portion of the step after birth. This mode integrates
+gravity and linear drag toward the sampled wind over that interval. Gust
+samples and collisions still follow simulation steps. A full pool drops
+births until a slot becomes available.
+
+`set_trail_strip(em, false)` restores ordinary trail timing.
+`set_trail(em, false)` disables both. The strip call returns false for
+kernel emitters.
+
+`set_area(em, radius)` births
 particles over a disc (a fire across its logs), `set_stretch(em, seconds)`
 draws them along their flight as it shows on screen (sparks), `set_glow(em,
 brightness)` makes them glow, and `set_light(em, kelvin, power, range,

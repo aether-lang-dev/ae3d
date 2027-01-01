@@ -56,7 +56,7 @@ exports (
     set_position, set_direction, set_rate, set_speed, set_lifetime, set_gravity, set_drag,
     set_size, set_color, set_ground, set_seed, on_land,
     set_blend, set_opacity, opacity, set_birth_opacity, set_texture, add_color_key, clear_color_keys, set_spin, set_glow, set_fire, set_heat, set_smoke,
-    set_stretch, set_area, set_trail, set_soft, set_light, emitter_light, set_haze, set_books, KEYS,
+    set_stretch, set_area, set_trail, set_trail_strip, set_soft, set_light, emitter_light, set_haze, set_books, KEYS,
     FLAMES, SMOKE, PUFF,
     alive, landed, rays, looks, writes, spawned, particle_position, particle_velocity, emitter_model,
     gpu, device, position, direction, rate, life, speed, gravity, drag, size, colour, seed, spin, stretch, blend, glow, soft,
@@ -73,6 +73,7 @@ extern sin(x: float) -> float
 extern cos(x: float) -> float
 extern atan2(y: float, x: float) -> float
 extern log(x: float) -> float
+extern exp(x: float) -> float
 extern pow(x: float, y: float) -> float
 // The kernels' frame hook, by its C name, for its address.
 extern ae3d_particles_begin(context: ptr, commands: ptr)
@@ -178,6 +179,7 @@ struct Emitter {
     // The kernels' path (gpu(true), docs/gpu-particles.md): a *KernelPart,
     // null until any of its settings is.
     kernel: ptr
+    trail_strip: bool             // continuous CPU births, spread across a moving track
 }
 
 // The most colour keys an emitter holds.
@@ -320,7 +322,17 @@ set_position(em: *Emitter, at: Vec3) {
 // is born where it is now.
 set_trail(em: *Emitter, on: bool) {
     em.trail = on
+    em.trail_strip = false
     em.trail_known = false
+}
+
+// A moving strip deposits each particle where its rate crosses the next
+// whole birth. Its width comes from set_area. Off returns to a plain trail.
+set_trail_strip(em: *Emitter, on: bool) -> bool {
+    if em == null || kernel_on(em) { return false }
+    if on && !em.trail { set_trail(em, true) }
+    em.trail_strip = on
+    return true
 }
 
 const TRAIL_MOST = 10.0
@@ -450,6 +462,7 @@ reset_cpu(em: *Emitter, seed: long) -> bool {
     if em == null || kernel_on(em) { return false }
     em.count = 0
     em.owed = 0.0
+    if em.trail_strip { em.trail_known = false }
     em.clock = 0.0
     em.landed_count = 0
     set_seed(em, seed)
@@ -489,6 +502,71 @@ fn gust_at(x: float, z: float, gusts: float) -> float {
     return 1.0 - gusts + gusts * 2.0 * cloud_noise2(at, 6144.0, 91.0)
 }
 
+// Roundoff in a crossing count (births) or a lifetime boundary (seconds).
+const STRIP_EPSILON = 0.000000000001
+
+// The unspent rate after each crossing is the number of births between
+// that instant and the end of the step, including the fractional one.
+fn strip_births(em: *Emitter, way: Vec3, step: float, spread: bool) {
+    if em.rate <= 0.0 { return }
+    sx = 0.0
+    sz = 0.0
+    if spread && em.area > 0.0 {
+        length = sqrt(way.x * way.x + way.z * way.z)
+        if length > 0.000001 {
+            sx = way.z / length
+            sz = (0.0 - way.x) / length
+        }
+    }
+    age = (em.age as float[])[0..em.capacity]
+    life = (em.life as float[])[0..em.capacity]
+    full_until = 0.0
+    while em.owed >= 1.0 - STRIP_EPSILON {
+        em.owed = em.owed - 1.0
+        if em.owed < 0.0 { em.owed = 0.0 }
+        birth = step - em.owed / em.rate
+        if birth < 0.0 { birth = 0.0 }
+        // At capacity, only a slot dead by this crossing may be reused.
+        if em.count == em.capacity && birth + STRIP_EPSILON >= full_until {
+            // A full pool need only be scanned again after a death.
+            full_until = step + 1.0
+            i = 0
+            while i < em.count && age[i] + birth + STRIP_EPSILON < life[i] {
+                if life[i] - age[i] < full_until { full_until = life[i] - age[i] }
+                i = i + 1
+            }
+            if i < em.count {
+                kill(em, i)
+                full_until = 0.0
+            }
+        }
+        if em.count < em.capacity {
+            if spread { em.position = core.v3_add(em.trail_from, core.v3_mul(way, birth / step)) }
+            emit_one(em, sx, sz)
+            // Age at step start. The common aging pass adds the full step,
+            // even if a death has moved this slot before we get to it.
+            age[em.count - 1] = 0.0 - birth
+        }
+    }
+}
+
+// Integrate constant gravity and linear drag toward the sampled wind.
+// For initial acceleration a, dv = a * impulse and dx = v * dt + a * travel.
+struct StripMotion {
+    impulse: float
+    travel: float
+}
+
+fn strip_motion(drag: float, dt: float) -> StripMotion {
+    z = drag * dt
+    if z < 0.0001 {
+        // The limit at zero and small drags, without cancellation.
+        return StripMotion { impulse: dt * (1.0 - z * (0.5 - z / 6.0)), travel: dt * dt * (0.5 - z * (1.0 / 6.0 - z / 24.0)) }
+    }
+    impulse = (1.0 - exp(0.0 - z)) / drag
+    return StripMotion { impulse: impulse, travel: (dt - impulse) / drag }
+}
+
 // One step: the rate's particles born, every particle aged, moved and
 // landed, and the dead taken out. Whether there is something to write.
 advance(em: *Emitter, step: float) -> bool {
@@ -511,13 +589,17 @@ advance(em: *Emitter, step: float) -> bool {
     if steps < 1 { steps = 1 }
     way = core.v3_mul(core.v3_sub(here, em.trail_from), 1.0 / (steps as float))
     spread = em.trail && em.trail_known && core.v3_len(way) < TRAIL_MOST
-    due = em.owed as int
-    born = 0
-    while em.owed >= 1.0 {
-        em.owed = em.owed - 1.0
-        born = born + 1
-        if spread { em.position = core.v3_add(em.trail_from, core.v3_mul(way, (born as float) / (due as float))) }
-        if em.count < em.capacity { emit_one(em) }
+    if em.trail_strip {
+        strip_births(em, way, step, spread)
+    } else {
+        due = em.owed as int
+        born = 0
+        while em.owed >= 1.0 {
+            em.owed = em.owed - 1.0
+            born = born + 1
+            if spread { em.position = core.v3_add(em.trail_from, core.v3_mul(way, (born as float) / (due as float))) }
+            if em.count < em.capacity { emit_one(em) }
+        }
     }
     em.position = here
     if spread && steps > 1 {
@@ -548,33 +630,61 @@ advance(em: *Emitter, step: float) -> bool {
     i = 0
     angle = (em.angle as float[])[0..em.capacity]
     turning = (em.turning as float[])[0..em.capacity]
+    full = StripMotion { impulse: 0.0, travel: 0.0 }
+    epsilon = 0.0
+    if em.trail_strip && em.count > 0 {
+        full = strip_motion(em.drag, step)
+        epsilon = STRIP_EPSILON
+    }
     while i < em.count {
+        dt = step
+        if age[i] < 0.0 { dt = step + age[i] }
         age[i] = age[i] + step
-        angle[i] = angle[i] + turning[i] * step
-        if age[i] >= life[i] {
+        angle[i] = angle[i] + turning[i] * dt
+        if age[i] + epsilon >= life[i] {
             kill(em, i)
         } else {
-            // Moved by the mean of the step's velocities, the one it had and
-            // the one gravity and drag leave it: under gravity alone that is
-            // where it truly is (a step's velocity alone fell short of the
-            // top of a throw by v dt / 2).
             at = i * 3
             v_row = v[at..at + 3]
-            vx = (v_row[0] + em.gravity.x * step) * keep
-            vy = (v_row[1] + em.gravity.y * step) * keep
-            vz = (v_row[2] + em.gravity.z * step) * keep
             x_row = x[at..at + 3]
+            wind_x = 0.0
+            wind_z = 0.0
             if windy {
                 if em.gust[i] < 0.0 || i % WIND_EVERY == em.wind_turn {
                     em.gust[i] = 1.0
                     if gusts > 0.0 { em.gust[i] = gust_at(x_row[0], x_row[2], gusts) }
                 }
-                // Drag takes it to the air's speed, not to rest.
-                vx = vx + wx * em.gust[i] * (1.0 - keep)
-                vz = vz + wz * em.gust[i] * (1.0 - keep)
+                wind_x = wx * em.gust[i]
+                wind_z = wz * em.gust[i]
             }
             from = core.vec3(x_row[0], x_row[1], x_row[2])
-            to = core.vec3(from.x + (v_row[0] + vx) * 0.5 * step, from.y + (v_row[1] + vy) * 0.5 * step, from.z + (v_row[2] + vz) * 0.5 * step)
+            vx = 0.0
+            vy = 0.0
+            vz = 0.0
+            to = from
+            if em.trail_strip {
+                m = full
+                if dt != step { m = strip_motion(em.drag, dt) }
+                ax = em.gravity.x + em.drag * (wind_x - v_row[0])
+                ay = em.gravity.y - em.drag * v_row[1]
+                az = em.gravity.z + em.drag * (wind_z - v_row[2])
+                vx = v_row[0] + ax * m.impulse
+                vy = v_row[1] + ay * m.impulse
+                vz = v_row[2] + az * m.impulse
+                to = core.vec3(from.x + v_row[0] * dt + ax * m.travel,
+                               from.y + v_row[1] * dt + ay * m.travel,
+                               from.z + v_row[2] * dt + az * m.travel)
+            } else {
+                // Ordinary emitters use the mean of the step's velocities.
+                vx = (v_row[0] + em.gravity.x * step) * keep
+                vy = (v_row[1] + em.gravity.y * step) * keep
+                vz = (v_row[2] + em.gravity.z * step) * keep
+                if windy {
+                    vx = vx + wind_x * (1.0 - keep)
+                    vz = vz + wind_z * (1.0 - keep)
+                }
+                to = core.vec3(from.x + (v_row[0] + vx) * 0.5 * step, from.y + (v_row[1] + vy) * 0.5 * step, from.z + (v_row[2] + vz) * 0.5 * step)
+            }
             v_row[0] = vx
             v_row[1] = vy
             v_row[2] = vz
@@ -692,7 +802,7 @@ fn travel(em: *Emitter, speed: float, seconds: float) -> float {
 }
 
 // A particle born at the emitter, thrown into the cone.
-emit_one(em: *Emitter) {
+emit_one(em: *Emitter, sx: float = 0.0, sz: float = 0.0) {
     i = em.count
     if em.birth_enabled { remember_alpha(em, i, em.birth_share) }
     em.count = em.count + 1
@@ -721,8 +831,16 @@ emit_one(em: *Emitter) {
     if em.area > 0.0 {
         r = em.area * sqrt(random(em))
         a = random(em) * 2.0 * PI
-        x_row[0] = x_row[0] + r * cos(a)
-        x_row[2] = x_row[2] + r * sin(a)
+        if sx != 0.0 || sz != 0.0 {
+            // Project the disc onto the transverse axis. The width and
+            // random stream stay the same without jitter along the path.
+            offset = r * cos(a)
+            x_row[0] = x_row[0] + sx * offset
+            x_row[2] = x_row[2] + sz * offset
+        } else {
+            x_row[0] = x_row[0] + r * cos(a)
+            x_row[2] = x_row[2] + r * sin(a)
+        }
     }
     v_row_at = i * 3
     v_row = v[v_row_at..v_row_at + 3]

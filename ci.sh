@@ -1442,10 +1442,14 @@ run_built_suite() {
 }
 . scripts/run_built_suites.sh
 if [ -s "$BUILD_DIR/runs" ]; then
-    printf '        ran %d in %d s; slowest:' "$(wc -l <"$BUILD_DIR/runs")" "$(awk '{s += $1} END {print s}' "$BUILD_DIR/runs")"
-    suite_times="$(cat "$BUILD_DIR/runs")"
-    sort -rn "$BUILD_DIR/runs" | head -3 | awk '{ printf " %s %d s", $2, $1 }'
-    printf '\n'
+    # Keep the original order for the report. Count and sum during the
+    # sorted scan, including on each macOS leak shard.
+    suite_times="$(<"$BUILD_DIR/runs")"
+    sort -rn "$BUILD_DIR/runs" | awk '
+        { seconds += $1 }
+        NR <= 3 { slow = slow sprintf(" %s %d s", $2, $1) }
+        END { printf "        ran %d in %d s; slowest:%s\n", NR, seconds, slow }
+    '
 fi
 
 fi
