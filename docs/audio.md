@@ -69,6 +69,11 @@ Update them as the view moves or turns. An invalid axis, non-finite
 pose or missing audio system returns false and leaves the previous
 setting in place.
 
+A playing sound glides to its new stereo position over the same
+interval as its gain. This also applies to camera cuts. A new sound
+or a replay starts at its own pan immediately. `pan(s)` reports the
+target while the mixer moves there.
+
 The override belongs to this audio system until `clear_pan_view(e)`
 or teardown. Changing the listener keeps it. With no override, pan
 follows the listener as usual. A source at the pan origin is centred.
