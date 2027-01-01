@@ -635,7 +635,7 @@ build_diagnostics() {   # build_diagnostics <log>
     [[ -f "$1" && -r "$1" ]] || return 0
     while IFS= read -r line || [[ -n "$line" ]]; do
         case "$line" in *warning*|error*) return 0 ;; esac
-    done <"$1"
+    done <"$1" || return 0
     return 1
 }
 
