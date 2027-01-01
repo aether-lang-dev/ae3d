@@ -665,7 +665,11 @@ not bodies at all but a model each, stepped with the world.
   and back at 0.09 of the tread's speed. A damp road's spray has as many
   puffs as a soaked one's and less water in each (#2124): one `a` opaque from
   a soaked road is `1 - (1 - a)^w` from one of wetness `w` (Beer and Lambert),
-  a thin even mist ([before and after](images/spray-damp-road.webp)). `thins` in the look says how much of the missing water
+  a thin even mist ([before and after](images/spray-damp-road.webp)).
+  Each puff keeps the water and alpha curve it had when thrown, even as
+  the road dries or the spray look changes. `particles.set_birth_opacity`
+  gives other CPU emitters that behaviour. `particles.set_opacity` still
+  fades the whole emitter. `thins` in the look says how much of the missing water
   thins the puffs, 1 all of it; what it leaves makes them fewer, down to 0,
   which costs less to draw on a damp road and shows them apart. `carries`, 0.05, is
   the least share of that water a puff has: at wetness 0.01 there are a fifth as

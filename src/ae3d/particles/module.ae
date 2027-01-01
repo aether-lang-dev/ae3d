@@ -55,7 +55,7 @@ exports (
     Emitter, emitter, emitter_free, emitter_step, burst, reset_cpu, set_static_collisions, set_free_ahead,
     set_position, set_direction, set_rate, set_speed, set_lifetime, set_gravity, set_drag,
     set_size, set_color, set_ground, set_seed, on_land,
-    set_blend, set_opacity, opacity, set_texture, add_color_key, clear_color_keys, set_spin, set_glow, set_fire, set_heat, set_smoke,
+    set_blend, set_opacity, opacity, set_birth_opacity, set_texture, add_color_key, clear_color_keys, set_spin, set_glow, set_fire, set_heat, set_smoke,
     set_stretch, set_area, set_trail, set_soft, set_light, emitter_light, set_haze, set_books, KEYS,
     FLAMES, SMOKE, PUFF,
     alive, landed, rays, looks, writes, spawned, particle_position, particle_velocity, emitter_model,
@@ -129,6 +129,9 @@ struct Emitter {
     // of the share; with none, the emitter's colour and alpha 1.
     keys: ptr                        // float[KEYS * 5]
     key_count: int
+    birth_enabled: bool
+    birth_share: float
+    birth_alpha: f32[]               // count, then (life share, alpha) pairs for each CPU particle
     // A particle's turn about the way it faces, and how fast it turns,
     // radians a second between spin_low and spin_high.
     angle: ptr                       // float[capacity]
@@ -179,6 +182,7 @@ struct Emitter {
 
 // The most colour keys an emitter holds.
 const KEYS = 8
+const ALPHA_STRIDE = 1 + 2 * KEYS
 // The flipbooks ae3d.flames bakes, once a run: set_fire's, the same fire's
 // smoke, and set_smoke's puff.
 const FLAMES = "ae3d://particles/flames"
@@ -282,6 +286,7 @@ emitter_free(em: *Emitter) {
     free(em.free_radius)
     free(em.free_held)
     free(em.keys)
+    if em.birth_alpha != null { free(em.birth_alpha) }
     heap.free(em)
 }
 
@@ -689,6 +694,7 @@ fn travel(em: *Emitter, speed: float, seconds: float) -> float {
 // A particle born at the emitter, thrown into the cone.
 emit_one(em: *Emitter) {
     i = em.count
+    if em.birth_enabled { remember_alpha(em, i, em.birth_share) }
     em.count = em.count + 1
     em.spawned_count = em.spawned_count + 1
     // A direction in the cone, uniform over its cap: a cosine between the
@@ -759,6 +765,16 @@ kill(em: *Emitter, i: int) {
         em.free_held[i] = em.free_held[last]
         em.number[i] = em.number[last]
         em.gust[i] = em.gust[last]
+        if em.birth_alpha != null {
+            src = last * ALPHA_STRIDE
+            dst = i * ALPHA_STRIDE
+            used = 1 + 2 * (em.birth_alpha[src] as int)
+            j = 0
+            while j < used {
+                em.birth_alpha[dst + j] = em.birth_alpha[src + j]
+                j = j + 1
+            }
+        }
         k = 0
         while k < 3 {
             em.free_at[i * 3 + k] = em.free_at[last * 3 + k]
@@ -848,6 +864,7 @@ upload(em: *Emitter) {
             row[6] = em.blue as f32
             row[8] = 1.0
         }
+        if em.birth_alpha != null { row[8] = birth_opacity(em, i, t) as f32 }
         row[9] = played as f32
         row[10] = turn as f32
         row[11] = along as f32
@@ -914,10 +931,65 @@ set_blend(em: *Emitter, mode: int) {
 
 // How much of their own alpha every particle is drawn at, those in the air
 // too: 1, as an emitter starts, all of it, 0 none. The colour keys stay as
-// they are, so what a program fades from outside (the water on a road, a fire
-// that dies down) goes over whatever look the particles have.
+// they are, so what a program fades from outside (a fire that dies down)
+// goes over whatever look the particles have.
 set_opacity(em: *Emitter, share: float) { core.model_set_alpha(em.model as *Model, core.clampf(share, 0.0, 1.0)) }
 opacity(em: *Emitter) -> float { return (em.model as *Model).material.alpha }
+
+// CPU particles only. From now on each birth keeps the alpha curve then
+// in force, at this share of its strength. A change to the colour keys
+// still changes RGB for all. set_opacity still fades the whole emitter.
+// On first use keep the current curve of any particles already airborne.
+set_birth_opacity(em: *Emitter, share: float) -> bool {
+    if kernel_on(em) { return false }
+    if !em.birth_enabled {
+        em.birth_enabled = true
+        i = 0
+        while i < em.count {
+            remember_alpha(em, i, 1.0)
+            i = i + 1
+        }
+    }
+    em.birth_share = core.clampf(share, 0.0, 1.0)
+    return true
+}
+
+// Allocate only at the first birth. Store times too, so a curve may be
+// replaced, shortened or cleared without retiming the old particles.
+remember_alpha(em: *Emitter, i: int, share: float) {
+    if em.birth_alpha == null {
+        n = em.capacity * ALPHA_STRIDE
+        em.birth_alpha = (calloc(n, 4) as f32[])[0..n]
+    }
+    base = i * ALPHA_STRIDE
+    if em.key_count == 0 {
+        em.birth_alpha[base] = 1.0
+        em.birth_alpha[base + 1] = 0.0
+        em.birth_alpha[base + 2] = share as f32
+        return
+    }
+    k = (em.keys as float[])[0..KEYS * 5]
+    em.birth_alpha[base] = em.key_count as f32
+    j = 0
+    while j < em.key_count {
+        em.birth_alpha[base + 1 + j * 2] = k[j * 5] as f32
+        em.birth_alpha[base + 2 + j * 2] = (share * k[j * 5 + 4]) as f32
+        j = j + 1
+    }
+}
+
+birth_opacity(em: *Emitter, i: int, t: float) -> float {
+    base = i * ALPHA_STRIDE
+    a = em.birth_alpha
+    last = base + 2 * (a[base] as int)
+    hi = base + 2
+    while hi < last && (a[hi - 1] as float) < t { hi = hi + 2 }
+    if hi == base + 2 || t >= (a[hi - 1] as float) { return a[hi] as float }
+    start = a[hi - 3] as float
+    f = (t - start) / ((a[hi - 1] as float) - start)
+    lo = a[hi - 2] as float
+    return lo + ((a[hi] as float) - lo) * f
+}
 
 // The particles glowing at `brightness` times their colour, lit by
 // nothing (1 or more; 0 lit as any surface is): embers, sparks, flames.
