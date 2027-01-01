@@ -593,8 +593,20 @@ car.outlet_made(c, k)           // whether car c's outlet k is made
 ```
 
 - With nothing open (`audio.sounding` false: `AE3D_AUDIO=0` or no device), no outlet is made, whatever the budget (#1358). Six cars with two outlets each: a second of steps 30.4 ms before, 6.7 ms now.
-- An outlet heard under `car.AUDIBLE_FLOOR` (60 dB down) is not made
-  whatever the count.
+- By default an outlet heard under `car.AUDIBLE_FLOOR` (60 dB down)
+  stays virtual regardless of the budget.
+- To hear a distant field, call `car.set_group_audibility(true)`.
+  This global setting uses the same RMS floor across the engine outlets.
+  It adds their squared level estimates before ranking. To qualify, the
+  total must reach the floor squared and each candidate must contribute at
+  least that threshold divided by the number of active outlets. Muted
+  outlets and those with no sound open contribute neither power nor count.
+  Twelve outlets each at 0.0004 RMS qualify together. Two alone stay
+  virtual. The loudest eligible outlets take the usual budget without a
+  gain change. The mix can still be quieter than the estimated field if
+  some of its voices do not fit. Read the setting with
+  `car.group_audibility()` and restore the default with
+  `car.set_group_audibility(false)` (#2260).
 - One ranked out is kept `car.VIRTUAL_HOLD` (0.25 s) before it goes, so two
   cars passing at the budget's edge do not trade places every step. While
   it is held, the made count can be over the budget by the outlets held.
