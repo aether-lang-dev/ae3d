@@ -134,7 +134,10 @@ the builder's: `size_vary(share)`, each its own size, up to that share larger
 or smaller, and `wind(share)`, carried by the world's wind (`engine.set_wind`)
 and its gusts, the same gust field the grass and trees sway in. Drag is what
 carries them: a particle with no drag feels no wind (#1948). `set_trail` is the CPU path's only: an
-emitter on the kernels is born where it is.
+emitter on the kernels is born where it is. `set_birth_opacity(em, share)`
+also requires the CPU emitter and returns false on the kernels. It captures
+each new particle's alpha keys at the given strength (0 to 1). Later key
+changes still affect its RGB. `set_opacity` fades all particles on both paths.
 
 What the kernels' path adds:
 
