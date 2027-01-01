@@ -8,6 +8,7 @@ function needs_shader_source(line) {
 }
 # v0.1039.0 still leaves out the two lit helpers with vec4[32] inputs.
 # Match only their selective imports. Other quoted shader calls work.
+# v0.1055.0's library has them: its build leaves no function out.
 function omitted_lit(line) {
     return line ~ /^import ae3d[.]shaders[.]lit[ \t]+[(]([^)]*[, \t])?pushed_lean(_at)?[, \t)]/
 }
