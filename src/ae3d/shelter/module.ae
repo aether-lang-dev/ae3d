@@ -39,11 +39,13 @@
 
 import std.list
 import ae3d.core
+import ae3d.geometry
 import ae3d.lampshadows
 
 exports (
     Shelter, ShelterTile, ShelterStats, shelter_new, shelter_free, begin_camera, place, place_shedding, tile, matrix, holds, reaches,
     reaches_any, asked_now, track, include, begin_tile, due, was_drawn, set_moved, rows, stats, reach_of, set_size, size,
+    BLOCK_INDICES, MIN_INDICES, caster_blocks, caster_span, group_span,
     atlas, left_at, TILES, ACROSS, ROWS, SLACK, SETTLE, ABOVE, WAY_TURN, NOTHING
 )
 
@@ -402,6 +404,121 @@ reaches(s: *Shelter, k: int, centre: Vec3, radius: float) -> bool {
     return along + radius >= 0.0 && along - radius <= t.deep
 }
 
+// A landscape can reach every tile by its sphere (#2264). Keep a local
+// bounding box per 256 consecutive triangles, 24 bytes, on large rigid
+// meshes. Only trim the two ends of the draw, so even a scattered mesh
+// costs no more draw calls. The caller owns the single allocation.
+const BLOCK_INDICES = 256 * 3
+const MIN_INDICES = 8192 * 3
+
+struct Block {
+    x: f32
+    y: f32
+    z: f32
+    hx: f32
+    hy: f32
+    hz: f32
+}
+
+caster_blocks(vertices: ptr, nv: int, indices: ptr, ni: int) -> ptr {
+    if vertices == null || indices == null || nv <= 0 || nv > 2147483647 / geometry.VERTEX_FLOATS ||
+       ni < MIN_INDICES || ni % 3 != 0 || ni > 2147483647 - BLOCK_INDICES { return null }
+    count = (ni + BLOCK_INDICES - 1) / BLOCK_INDICES
+    data = calloc(count, sizeof(Block))
+    if data == null { return null }
+    blocks = (data as Block[])[0..count]
+    v = (vertices as f32[])[0..nv * geometry.VERTEX_FLOATS]
+    ids = (indices as int[])[0..ni]
+    i = 0
+    for k in 0..count {
+        end = i + BLOCK_INDICES
+        if end > ni { end = ni }
+        lx = 1.0e30
+        ly = lx
+        lz = lx
+        hx = 0.0 - lx
+        hy = hx
+        hz = hx
+        while i < end {
+            id = ids[i]
+            if id < 0 || id >= nv { free(data) return null }
+            off = id * geometry.VERTEX_FLOATS
+            x = v[off] as float
+            y = v[off + 1] as float
+            z = v[off + 2] as float
+            if !(core.abs_of(x) < 1.0e30 && core.abs_of(y) < 1.0e30 && core.abs_of(z) < 1.0e30) {
+                free(data)
+                return null
+            }
+            if x < lx { lx = x }
+            if y < ly { ly = y }
+            if z < lz { lz = z }
+            if x > hx { hx = x }
+            if y > hy { hy = y }
+            if z > hz { hz = z }
+            i = i + 1
+        }
+        blocks[k] = Block { x: ((lx + hx) * 0.5) as f32, y: ((ly + hy) * 0.5) as f32, z: ((lz + hz) * 0.5) as f32,
+                            hx: ((hx - lx) * 0.5) as f32, hy: ((hy - ly) * 0.5) as f32, hz: ((hz - lz) * 0.5) as f32 }
+    }
+    return data
+}
+
+// Take a box through an affine transform. Leave room for rounding to f32
+// both in the stored box and at each transform in the vertex shader. Base
+// the margin on the terms before cancellation, including the translation.
+fn half_side(a: float, b: float, c: float, d: float, mid: Vec3, half: Vec3) -> float {
+    x = core.abs_of(a)
+    y = core.abs_of(b)
+    z = core.abs_of(c)
+    radius = x * half.x + y * half.y + z * half.z
+    scale = x * core.abs_of(mid.x) + y * core.abs_of(mid.y) + z * core.abs_of(mid.z) + core.abs_of(d)
+    return radius + (1.0 + scale + radius) * 0.00001
+}
+
+fn meets(b: Block, world: Mat4, space: Mat4) -> bool {
+    p = core.vec3(b.x as float, b.y as float, b.z as float)
+    h = core.vec3(b.hx as float, b.hy as float, b.hz as float)
+    w = core.mat4_mul_v4(world, Vec4 { x: p.x, y: p.y, z: p.z, w: 1.0 })
+    mid = core.vec3(w.x, w.y, w.z)
+    half = core.vec3(half_side(world.m0, world.m4, world.m8, world.m12, p, h),
+                     half_side(world.m1, world.m5, world.m9, world.m13, p, h),
+                     half_side(world.m2, world.m6, world.m10, world.m14, p, h))
+    clip = core.mat4_mul_v4(space, w)
+    // Reject only beyond a side. Depth and the rain's angle belong to the
+    // tile, independent of the eye or of the thread recording this caster.
+    if core.abs_of(clip.x) > 1.0 + half_side(space.m0, space.m4, space.m8, space.m12, mid, half) { return false }
+    if core.abs_of(clip.y) > 1.0 + half_side(space.m1, space.m5, space.m9, space.m13, mid, half) { return false }
+    return true
+}
+
+// First index and count, using the same ni as caster_blocks. A negative
+// count leaves the draw alone. No model or tile state is kept between calls.
+caster_span(data: ptr, ni: int, world: Mat4, space: Mat4) -> (int, int) {
+    if data == null || world.m3 != 0.0 || world.m7 != 0.0 || world.m11 != 0.0 || world.m15 != 1.0 ||
+       space.m3 != 0.0 || space.m7 != 0.0 || space.m11 != 0.0 || space.m15 != 1.0 { return 0, 0 - 1 }
+    count = (ni + BLOCK_INDICES - 1) / BLOCK_INDICES
+    blocks = (data as Block[])[0..count]
+    first = 0
+    while first < count && !meets(blocks[first], world, space) { first = first + 1 }
+    if first == count { return 0, 0 }
+    last = count - 1
+    while last > first && !meets(blocks[last], world, space) { last = last - 1 }
+    end = (last + 1) * BLOCK_INDICES
+    if end > ni { end = ni }
+    return first * BLOCK_INDICES, end - first * BLOCK_INDICES
+}
+
+group_span(at: int, n: int, first: int, count: int) -> (int, int) {
+    if count < 0 || at < 0 || n < 0 || at % 3 != 0 || n % 3 != 0 || at > 2147483647 - n { return at, n }
+    start = at
+    if start < first { start = first }
+    end = at + n
+    if end > first + count { end = first + count }
+    if end <= start { return 0, 0 }
+    return start, end - start
+}
+
 // Whether it can be in any tile held.
 reaches_any(s: *Shelter, centre: Vec3, radius: float) -> bool {
     k = 0
@@ -418,8 +535,11 @@ reaches_any(s: *Shelter, centre: Vec3, radius: float) -> bool {
 // body stepped slower than the frames are drawn does not go in and out.
 // `animated` moves whatever its stamp says.
 track(m: *Model, animated: bool) {
-    changed = m.shelter_stamp != 0 - 1 && m.shelter_stamp != m.world_stamp
-    m.shelter_stamp = m.world_stamp
+    // Editing a roof moves its surface even if the model stays put.
+    // Use the same transform, shape and morph stamp as a lamp's depth map.
+    stamp = core.model_cast_stamp(m)
+    changed = m.shelter_stamp != 0 - 1 && m.shelter_stamp != stamp
+    m.shelter_stamp = stamp
     if changed {
         if m.shelter_warm > 0 { m.shelter_moves = true }
         m.shelter_warm = RESTS
@@ -442,7 +562,7 @@ include(s: *Shelter, m: *Model) {
         s.pending_moves = true
         return
     }
-    sig = lampshadows.face_signature(s.pending, m.id as long, m.world_stamp as long)
+    sig = lampshadows.face_signature(s.pending, m.id as long, core.model_cast_stamp(m) as long)
     sig = lampshadows.face_signature(sig, m.id as long, m.uploaded_stamp as long)
     if m.is_instanced { sig = lampshadows.face_signature(sig, m.id as long, m.instances_changed as long) }
     // One that casts no shadow is drawn by the faces it turns to the sky.

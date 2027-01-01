@@ -3260,6 +3260,17 @@ asking there is no map, no gathering and no pass. The passes and the pipelines
 are the lamps' own; the way it is drawn does not depend on the shadows, on or
 off, by map or by ray.
 
+With frustum culling enabled, Vulkan trims the ends of large rigid
+casters against the shelter tile (#2264). For an immutable mesh of at
+least 8,192 triangles it builds one local box per 256 consecutive
+triangles, 24 bytes each, on first use. The first and last boxes that
+can reach the tile define a single index range within each material
+group. This works best when neighbouring triangles are near each other
+in the index buffer. The tile uses the current model transform and
+precipitation direction, including when a second camera places a tile.
+Mesh edits invalidate the cached depth. Deforming meshes, proxies and
+uploads without bounds keep their original draws.
+
 | What | Kept off by it |
 |---|---|
 | Opaque or glass, one piece (a building, a car, the ground) | yes |
