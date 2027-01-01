@@ -131,6 +131,8 @@ run_clocked_suites() {
 }
 
 one_run() {   # one_run <source>: whether the run under leaks is its only one
+    # During replay we already know the suite needs a run of its own.
+    [ -z "$quiet" ] || return 1
     one_run_here || return 1
     held_to_a_clock "$1" && return 1
     case "$1" in

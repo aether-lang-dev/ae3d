@@ -666,7 +666,7 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     leak_dir="$tmp/once"
     BUILD_DIR="$tmp/once"
     mkdir -p "$leak_dir"
-    sed -n '/^touches_gl() {/,/^}/p' ci.sh > "$tmp/report.sh"
+    sed -n '/^touches_gl() {/,/^}/p; /^suite_failure() {/,/^}/p' ci.sh > "$tmp/report.sh"
     . "$tmp/report.sh"
     pass() { echo "pass $1" >>"$tmp/once/said"; }
     suite_notes() { :; }
@@ -686,6 +686,12 @@ test "$(bash scripts/order_leaks.sh test_b test_a </dev/null)" = "$(printf '%s\n
     echo '    t0 = platform.time()' >"$tmp/once/test_clock.ae"
     echo '    api = platform.API_GL' >"$tmp/once/test_gl.ae"
     one_run "$tmp/once/test_good.ae"
+    # A reported failure cannot put the scheduler into its replay phase.
+    suite_failure $'did not signal\nFAIL earlier' >/dev/null
+    test -z "$quiet"
+    quiet=1
+    if one_run "$tmp/once/test_good.ae"; then exit 1; fi
+    quiet=""
     if one_run "$tmp/once/test_clock.ae"; then exit 1; fi
     # The clock may occur only on a later line, including a final line
     # with no newline. A lookalike identifier must stay eligible.
