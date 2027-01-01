@@ -263,10 +263,15 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
     printf -v platform ' %s ' $PLATFORM_SUITES
     printf -v gpu ' %s ' $GPU_SUITES
     printf -v once ' %s ' $ONCE_SUITES
-    # Every macOS suite path starts with the same eleven bytes. Compute
-    # that part of each stable shard hash once per listing.
-    local prefix=tests/test_ seed=2166136261
+    # The fixed prefix gives every macOS path the same initial hash.
+    # The hash at the suffix varies, but its bytes need converting only once.
+    local prefix=tests/test_ suffix=.ae seed=2166136261
+    local -a tail_bytes
     if [ "$TIER" = leaks ]; then
+        for ((i=0; i<${#suffix}; i++)); do
+            printf -v byte '%d' "'${suffix:i:1}"
+            tail_bytes[i]=$byte
+        done
         for ((i=0; i<${#prefix}; i++)); do
             printf -v byte '%d' "'${prefix:i:1}"
             seed=$(( ((seed ^ byte) * 16777619) & 0xffffffff ))
@@ -346,8 +351,11 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                         # FNV-1a, 32 bits. Bash 3.2 builtins avoid spawning
                         # a process per path on every shard.
                         checksum=$seed
-                        for ((i=${#prefix}; i<${#suite}; i++)); do
+                        for ((i=${#prefix}; i<${#suite}-${#suffix}; i++)); do
                             printf -v byte '%d' "'${suite:i:1}"
+                            checksum=$(( ((checksum ^ byte) * 16777619) & 0xffffffff ))
+                        done
+                        for byte in "${tail_bytes[@]}"; do
                             checksum=$(( ((checksum ^ byte) * 16777619) & 0xffffffff ))
                         done
                         mine=$((checksum % SHARD_COUNT))
