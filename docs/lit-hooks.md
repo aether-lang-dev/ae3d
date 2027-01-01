@@ -2,11 +2,12 @@
 
 A program can put its own code into the scene's lit shaders: a vertex hook
 that moves a model's vertices and turns their normals, uvs and tints, a
-surface hook that changes what the lit pass is about to light, and a shadow
-hook that says where the key light's shadow is looked up for it. All are
+surface hook that changes what the lit pass is about to light, a shadow
+hook that places the key light's shadow lookup and a water depth hook that
+sets the depth for rain waves at each pixel. All are
 written in Aether with `quote`, as a screen pass is
-([screen-pass.md](screen-pass.md)), and may capture values and textures of
-their own. A field of wheat drawn as instances is the case they were made
+([screen-pass.md](screen-pass.md)). The vertex and surface hooks may capture
+values and textures. A field of wheat drawn as instances is the case they were made
 for: each clump bent away from whatever walks through it, its ripeness,
 growth and whether it is cut read from its instance's own data
 ([below](#each-instances-own-data)), its heads given a sheen on the crests of the
@@ -50,7 +51,7 @@ wheat(push: Pushers, bend: float, tint: vec3, sheen: float, straw: Texture, asid
 ```
 
 This is `tests/lib/wheathooks`. `lithooks.hooks(name)` makes the hooks and
-runs the block after it: `vertex()`, `surface()` and `shadow()` take the quotes, and
+runs the block after it. `vertex()`, `surface()`, `shadow()` and `water_depth()` take the quotes, and
 `field()` places a field of a struct the last of them captures, as
 `gpu.capture_field` does. Any of the hooks may be left out; the scene's own
 is used in its place. The same can be written with plain calls, the hooks
@@ -72,10 +73,11 @@ for a struct's cell), as below.
 
 ## What a hook reads and writes
 
-The lit shaders call three `@quotable` helpers of `ae3d.shaders.lit`,
-`vertex_hook`, `surface_hook` and `shadow_hook`, which hand back what they are given. A
-hook takes the place of one: it takes the same struct and returns one, and
-every field of a struct literal is set, as GLSL's constructors need.
+The lit shaders call four `@quotable` helpers of `ae3d.shaders.lit`.
+`vertex_hook`, `surface_hook` and `shadow_hook` each return the struct they
+receive. `water_depth_hook` returns the depth in metres. A hook takes the
+place of one helper and has its signature. Every field of a struct literal
+must be set, as GLSL's constructors need.
 
 `HookVertex`, in the world, before the wind:
 
@@ -118,7 +120,7 @@ for a cutout, not the hook's.
 | `colour` | its tint | no |
 | `eye` | the camera | no |
 | `time` | the wind's clock | no |
-| `data` | what the vertex hook wrote to `HookVertex.data` (the instance's data where it left it), interpolated across the triangle as a varying is: a value the same at its three corners arrives as it was, to a rounding | to the shadow hook alone |
+| `data` | what the vertex hook wrote to `HookVertex.data` (the instance's data where it left it), interpolated across the triangle as a varying is: a value the same at its three corners arrives as it was, to a rounding | to the shadow and water depth hooks |
 
 `HookShadow`, the key light's shadow about to be looked up:
 
@@ -156,6 +158,32 @@ What it captures:
 
 Not a `Floats` or `Ints` buffer, and not an array of structs: `set_hook`
 refuses them, saying which.
+
+### Standing water
+
+To draw pools of different depths with one instanced model, reserve the
+first component of its data for depth in metres. Here the albedo texture's
+alpha marks the shallows at each pool's edge.
+
+```aether,fragment
+import ae3d.shaders.lit (HookWater)
+
+pools = lithooks.hooks("pools") {
+    water_depth() quote | w: HookWater | -> w.data.x * w.alpha
+}
+core.model_set_instance_data(m, index, metres, 0.0, 0.0, 0.0)
+```
+
+Attach the hooks as above. Regenerate both lit fragment stages when the
+hook changes. The hook is part of `lithooks.hash`. Changing instance values
+reuses those stages.
+
+`HookWater.depth` is the material's depth, the default result. `uv` is the
+surface UV. `alpha` starts with the texture sample's alpha before material
+and instance fades. A surface hook can change `alpha` and `data` before
+the water depth hook reads them. The water depth hook takes no captures.
+Only the rain waves on a wet surface use the result. A depth of zero
+leaves the ordinary film response. The hook leaves opacity unchanged.
 
 ## Each instance's own data
 
@@ -259,6 +287,8 @@ first is built. Each model's captures and textures are its own.
 | `lithooks.hooks(name) -> *LitHooks` | The hooks `name`, filled by its block. |
 | `vertex() quote \| v: HookVertex \| { ... }` | The vertex hook. |
 | `surface() quote \| s: HookSurface \| { ... }` | The surface hook. |
+| `shadow() quote \| k: HookShadow \| { ... }` | The shadow hook. |
+| `water_depth() quote \| w: HookWater \| -> w.depth` | The [standing water depth](#standing-water) in metres. |
 | `field(capture, field, offsetof(T, field))` | A field of a struct the last hook captures. |
 | `lithooks.hooks_error(h)` | What the builder refused, `""` for nothing. |
 | `lithooks.vertex_of(h)`, `surface_of(h)` | Each hook as a `*GpuShader` (`gpu.hook`), null where there is none: what the engine reads its captures from. |
@@ -277,7 +307,8 @@ first is built. Each model's captures and textures are its own.
 The stages, as `ae3d.vkspirv` names the scene's own: `LIT_VERTEX`
 (`lit_quoted.vert`), `LIT_PLAIN_VERTEX`, `LIT_DEPTH_VERTEX`,
 `LIT_DEPTH_PLAIN_VERTEX`, `PICK_VERTEX`, `PICK_PLAIN_VERTEX` (changed by a
-vertex hook), `LIT_PIXEL` and `LIT_RQ_PIXEL` (changed by a surface hook).
+vertex hook), `LIT_PIXEL` and `LIT_RQ_PIXEL` (changed by a surface, shadow
+or water depth hook).
 The depth and pick pixel shaders are the scene's, whatever the hooks.
 
 Underneath, in `ae3d.gpu`:

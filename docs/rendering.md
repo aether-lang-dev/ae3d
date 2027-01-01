@@ -3365,6 +3365,9 @@ core.material_set_water_depth(puddle, 0.009)   // metres; 0, the default, says n
 core.model_set_water_depth(m, 0.009)           // of every material of a model
 ```
 
+For pools that share a material, the [water depth hook](lit-hooks.md#standing-water)
+can give each instance a depth and taper it at the water's edge.
+
 | Rain, mm an hour | No depth stated, far off | 3.5 mm | 9 mm | Deep |
 |---|---|---|---|---|
 | 10 | 0.14 | 0.25 | 0.34 | 0.39 |
