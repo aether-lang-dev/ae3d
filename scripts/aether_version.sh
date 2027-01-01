@@ -4,7 +4,7 @@
 set -euo pipefail
 tree=${1:-.}
 if [ -f "$tree/.github/aether-version" ]; then
-    pin="$(cat "$tree/.github/aether-version")"
+    pin="$(<"$tree/.github/aether-version")"
 elif [ "$#" -gt 0 ]; then
     pin="$(sed -n 's/^  AETHER_REF: *//p' "$tree/.github/workflows/ci.yml" | head -1)"
     [ -n "$pin" ] || exit 0
