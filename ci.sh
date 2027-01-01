@@ -312,7 +312,12 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                 # there and at most 2,338 s over five recent runs.
                 case "$name" in
                     test_far_impostor|test_backend_parity|test_gpu_signal|test_ssr) mine=0 ;;
-                    test_gi|test_glossy_reflections) mine=1 ;;
+                    # In 53118346494 GI took 258 s and 261 s under the
+                    # layer. Its leg timed out in the benchmarks. Run
+                    # glossy reflections (182 s) on the third leg and
+                    # lamps in gloss (155 s, below) on the fifth (#2295).
+                    test_gi) mine=1 ;;
+                    test_glossy_reflections) mine=2 ;;
                     test_mesh_simplify|test_particles_drawn|test_lamp_shadows|test_impostor_copse) mine=2 ;;
                     test_grass) mine=3 ;;
                     test_ray_occlusion_moving|test_stream_drive|test_vk_prepass|test_batching) mine=3 ;;
@@ -358,7 +363,6 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                         for byte in "${tail_bytes[@]}"; do
                             checksum=$(( ((checksum ^ byte) * 16777619) & 0xffffffff ))
                         done
-                        mine=$((checksum % SHARD_COUNT))
                         # Retain the five-bucket hash so only the retired
                         # worker's suites lose their cached objects. Keep
                         # subsequent assignments explicit below.
@@ -404,6 +408,8 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                                     *) mine=$((1 + (checksum >> 16) % 3)) ;;
                                 esac
                             fi
+                        else
+                            mine=$((checksum % SHARD_COUNT))
                         fi
                     elif in_tier suites && [ "$TIER" != all ]; then
                         mine=$((turn % (SHARD_COUNT - 1) + 1))
@@ -413,7 +419,10 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                     turn=$((turn + 1))
                     # Keep its turn too. Motion blur ran for 141 s
                     # before the validation layer's second run.
-                    if [ "$TIER:$SHARD_COUNT:$name" = suites:6:test_motion_blur ]; then mine=3; fi
+                    case "$TIER:$SHARD_COUNT:$name" in
+                        suites:6:test_motion_blur) mine=3 ;;
+                        suites:6:test_lamps_in_gloss) mine=4 ;;
+                    esac
                     # The determinism trail also needs test_net_anim.
                     # Keep its turn so later suites retain their cache.
                     if [ "$name" = test_net_anim ]; then mine=0; fi
