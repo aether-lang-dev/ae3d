@@ -628,12 +628,14 @@ build_costs() {
     fi
 }
 
-# What build_together made of one target: 0 and a quiet log, or the reason.
+# Read the whole status in Bash for each module, script and suite. A
+# missing, empty or malformed status must fail, including on leak shards.
+status_ok() {
+    [[ -f "$1" && -r "$1" && "$(<"$1")" == 0 ]]
+}
+
 built_ok() {   # built_ok <name>
-    # Read the whole status in Bash. Avoid spawning cat for every suite,
-    # including the macOS leak shards. A missing or malformed status fails.
-    local status="$BUILD_DIR/$1.status"
-    [[ -f "$status" && -r "$status" && "$(<"$status")" == 0 ]]
+    status_ok "$BUILD_DIR/$1.status"
 }
 
 # Most successful builds write only a few lines. Keep the warning gate
@@ -1126,7 +1128,7 @@ in_pool check_module $checked
 for name in $checked; do
     shown="$name"
     case "$name" in examples.lib.*) shown="examples/lib/${name#examples.lib.}" ;; esac
-    if [ "$(cat "$CHECK_DIR/$name.status" 2>/dev/null)" = "0" ]; then
+    if status_ok "$CHECK_DIR/$name.status"; then
         pass "$shown"
     else
         fail "$shown"
@@ -1147,28 +1149,34 @@ step "scripts"
 # native library if there is none yet, which the rest link against.
 script_logs="$(mktemp -d)" || exit 1
 script_pids=""
+script_running=0
 script_first=1
 for script_source in resources/scripts/*.ae tests/fixtures/scripts/*.ae; do
     [ -e "$script_source" ] || continue
-    script_name="$(basename "$script_source" .ae)"
+    script_name=${script_source##*/}
+    script_name=${script_name%.ae}
     if [ "$script_first" = 1 ]; then
         ./scripts/build_script.sh "$script_source" >"$script_logs/$script_name.log" 2>&1
         echo $? >"$script_logs/$script_name.rc"
         script_first=0
         continue
     fi
-    if [ "$(echo $script_pids | wc -w)" -ge "$JOBS" ]; then
+    if [ "$script_running" -ge "$JOBS" ]; then
         wait "${script_pids%% *}"
         case "$script_pids" in *" "*) script_pids="${script_pids#* }" ;; *) script_pids="" ;; esac
+        script_running=$((script_running - 1))
     fi
     ( ./scripts/build_script.sh "$script_source" >"$script_logs/$script_name.log" 2>&1; echo $? >"$script_logs/$script_name.rc" ) &
     script_pids="${script_pids:+$script_pids }$!"
+    script_running=$((script_running + 1))
 done
 for script_pid in $script_pids; do wait "$script_pid"; done
+script_suffix="$(ae3d_native_suffix)"
 for script_source in resources/scripts/*.ae tests/fixtures/scripts/*.ae; do
     [ -e "$script_source" ] || continue
-    script_name="$(basename "$script_source" .ae)"
-    if [ "$(cat "$script_logs/$script_name.rc" 2>/dev/null)" != 0 ]; then
+    script_name=${script_source##*/}
+    script_name=${script_name%.ae}
+    if ! status_ok "$script_logs/$script_name.rc"; then
         fail "script $script_name"
         sed 's/^/        /' "$script_logs/$script_name.log" | head -10
         continue
@@ -1177,8 +1185,8 @@ for script_source in resources/scripts/*.ae tests/fixtures/scripts/*.ae; do
     # own: two copies of the GL loader means a script drawing through function
     # pointers nothing ever filled in. It links the same library the host does,
     # and this is where that is checked rather than trusted.
-    script_lib="build/scripts/$script_name$(ae3d_native_suffix)"
-    case "$(uname -s)" in
+    script_lib="build/scripts/$script_name$script_suffix"
+    case "$ci_host_os" in
         MINGW*|MSYS*|CYGWIN*|Windows_NT)
             # nm alone cannot answer it here. Linking against an import library
             # leaves a thunk in .text under the imported name, and a DLL that
