@@ -399,6 +399,8 @@ struct Outlet {
     channels: int                    // its stream's: 1, or 2 interleaved
     placed_made: float               // the share it was placed at as its last chunk was made (audio.spatial_share)
     load_made: float                 // the load its last chunk was made at
+    partial_load: float              // mean load over the frames owed from short steps
+    partial: bool                    // a short step left some frames toward the next chunk
     // What its car's voice job makes of it this step (voice_plan): `chunks`
     // chunks, chunk i at share (i + 1) / `div` of the way from the `from`
     // revs and load to the `to`, the first faded by `fade` (chunk_fade).
@@ -408,6 +410,7 @@ struct Outlet {
     job_to_rpm: float
     job_from_load: float
     job_to_load: float
+    job_first_load: float            // the first chunk can span several steps
     job_fade: int
     job_from_placed: float
     job_to_placed: float
@@ -2236,7 +2239,8 @@ sound_outlet_bank(c: *Car, bank: *Bank, local: Vec3) -> int {
 // itself (#1512): `made(state, rpm, load, out, n)` writes `n` samples (f32,
 // one channel) at `rate` into `out`, for a chunk heard at `rpm` and `load`
 // (0 off load to 1 full, the drive cut heard as 0). The revs and load move
-// a chunk at a time from the last chunk's to this step's, so a sound made
+// a chunk at a time from the last chunk's to this step's. Steps shorter
+// than a chunk contribute their load by the frames they cover, so a sound made
 // from the engine's own build (a waveguide exhaust, Paddock's
 // paddock.exhaust) follows them as smoothly as it can make them, and holds
 // steady revs with nothing looped: a recorded sweep given to a voice
@@ -2291,6 +2295,8 @@ outlet_generated(t: *Outlet, made: fn(ptr, float, float, ptr, int), state: @keep
     t.made_state = state
     t.level = level
     t.load_made = t.load_heard
+    t.partial = false
+    t.partial_load = t.load_made
 }
 
 // Outlet `k` moved to `local` on the chassis (the first, from the origin
@@ -3077,13 +3083,14 @@ voice_feed(c: *Car, t: *Outlet, rpm: float, throttle: float, dt: float) {
         t.owed = 0.0
         return
     }
-    t.owed = audio.stream_owed(s, t.owed, dt, VOICE_CHUNK)
+    prior = t.owed
+    t.owed = audio.stream_owed(s, prior, dt, VOICE_CHUNK)
     chunks = (t.owed / VOICE_CHUNK as float) as int
     if t.rpm <= 0.0 { t.rpm = rpm }
     from_rpm = t.rpm
     from_load = t.load_made
     if t.generated {
-        voice_plan(c, t, chunks, from_rpm, rpm, from_load, throttle)
+        voice_plan(c, t, chunks, prior, from_rpm, rpm, from_load, throttle)
         return
     }
     rounds = 0
@@ -3130,7 +3137,7 @@ voice_feed(c: *Car, t: *Outlet, rpm: float, throttle: float, dt: float) {
 // faded out, and is virtual after it. What the voice will be once they are
 // made (its revs, load and fade) is set now, so the step's choices never
 // wait on the worker and come out the same however it runs.
-voice_plan(c: *Car, t: *Outlet, chunks: int, from_rpm: float, rpm: float, from_load: float, throttle: float) {
+voice_plan(c: *Car, t: *Outlet, chunks: int, prior: float, from_rpm: float, rpm: float, from_load: float, throttle: float) {
     n = chunks
     div = chunks
     fade = t.fade
@@ -3157,14 +3164,33 @@ voice_plan(c: *Car, t: *Outlet, chunks: int, from_rpm: float, rpm: float, from_l
     t.job_fade = fade
     t.job_from_placed = t.placed_made
     t.job_to_placed = audio.spatial_share(t.source as *AudioSource)
+    // At 240 Hz a whole load change can fall between calls to made_by
+    // (#2297). Count it on the stream's own clock, which includes pitch
+    // and queue pacing. Only the first chunk can include earlier steps.
+    // A full step keeps its normal ramp, as does a fresh stream's fill.
     if n > 0 {
+        first = from_load + (throttle - from_load) * (1.0 / (div as float))
+        short = t.owed - prior < VOICE_CHUNK as float
+        if chunks > 0 && (short || t.partial) && prior > 0.0 {
+            first = first + (t.partial_load - first) * (prior / VOICE_CHUNK as float)
+        }
+        t.job_first_load = first
+        t.partial = short
+        t.partial_load = throttle
         last = (n as float) / (div as float)
         if !keep_rpm { t.rpm = from_rpm + (rpm - from_rpm) * last }
-        t.load_made = from_load + (throttle - from_load) * last
+        t.load_made = if n == 1 { first } else { from_load + (throttle - from_load) * last }
         t.load_heard = t.load_made
         t.placed_made = t.job_from_placed + (t.job_to_placed - t.job_from_placed) * last
         t.fade = 0
         c.voice_planned = true
+    } else if t.owed > 0.0 {
+        if prior <= 0.0 {
+            t.partial_load = throttle
+        } else if t.owed > prior {
+            t.partial_load = t.partial_load + (throttle - t.partial_load) * ((t.owed - prior) / t.owed)
+        }
+        t.partial = true
     }
     if going {
         t.made_now = false
@@ -3190,7 +3216,8 @@ voice_make(state: ptr) {
                 share = ((i + 1) as float) / (t.job_div as float)
                 c.chunk_share = share
                 rpm_now = t.job_from_rpm + (t.job_to_rpm - t.job_from_rpm) * share
-                load_now = t.job_from_load + (t.job_to_load - t.job_from_load) * share
+                load_now = t.job_first_load
+                if i > 0 { load_now = t.job_from_load + (t.job_to_load - t.job_from_load) * share }
                 t.made_by(t.made_state, rpm_now, load_now, t.out, VOICE_CHUNK)
                 if t.channels == 2 {
                     // Its channels brought together as far as it is placed.
