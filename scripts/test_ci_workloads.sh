@@ -285,7 +285,7 @@ awk '{print $1}' "$tmp/whole" | diff -u "$tmp/parts" -
 # partially written failures must not be accepted by the suite runner.
 (
     BUILD_DIR="$tmp"
-    sed -n '/^built_ok() {/,/^}/p' ci.sh >"$tmp/report.sh"
+    sed -n '/^status_ok() {/,/^}/p; /^built_ok() {/,/^}/p' ci.sh >"$tmp/report.sh"
     . "$tmp/report.sh"
     if built_ok first; then exit 1; fi
     for value in "" "1" "0 1" $'0\n1'; do
