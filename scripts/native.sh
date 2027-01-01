@@ -12,7 +12,7 @@
 # Sourced by build.sh, editor/build_editor.sh and scripts/build_script.sh.
 
 ae3d_native_suffix() {
-    case "$(uname -s)" in
+    case "${1:-$(uname -s)}" in
         Darwin) echo ".dylib" ;;
         MINGW*|MSYS*|CYGWIN*|Windows_NT) echo ".dll" ;;
         *) echo ".so" ;;
@@ -107,7 +107,7 @@ ae3d_vulkan_flags() {
 }
 
 ae3d_native_library() {
-    printf '%s' "build/libae3d_native$(ae3d_native_suffix)"
+    printf '%s' "build/libae3d_native$(ae3d_native_suffix "${1:-}")"
 }
 
 # How floating point is compiled: every multiply and add rounded on its own,
@@ -135,7 +135,8 @@ ae3d_native_build() {
     ae3d_obj_dir="$2"
     ae3d_cflags="$3"
     ae3d_extra_libs="${4:-}"
-    ae3d_lib="$(ae3d_native_library)"
+    ae3d_lib_host="$(uname -s)"
+    ae3d_lib="$(ae3d_native_library "$ae3d_lib_host")"
 
     ae3d_stale=0
     [ -f "$ae3d_lib" ] || ae3d_stale=1
@@ -151,19 +152,19 @@ ae3d_native_build() {
     # rather than printing a bare address. ELF only; the linker on Windows and
     # macOS does not take it.
     ae3d_backtrace=""
-    case "$(uname -s)" in
-        Darwin) ae3d_soname="-Wl,-install_name,@rpath/$(basename "$ae3d_lib")" ;;
+    case "$ae3d_lib_host" in
+        Darwin) ae3d_soname="-Wl,-install_name,@rpath/${ae3d_lib##*/}" ;;
         MINGW*|MSYS*|CYGWIN*|Windows_NT)
             # The import library is what a program links against; the DLL
             # itself is only ever loaded.
             ae3d_soname="-Wl,--out-implib,$ae3d_lib.a" ;;
-        *) ae3d_soname="-Wl,-soname,$(basename "$ae3d_lib")"
+        *) ae3d_soname="-Wl,-soname,${ae3d_lib##*/}"
            ae3d_backtrace="-rdynamic" ;;
     esac
 
     # shellcheck disable=SC2086
     "$ae3d_cc" -shared $ae3d_cflags $ae3d_backtrace "$ae3d_obj_dir"/*.o $ae3d_soname \
-        $ae3d_extra_libs $(ae3d_platform_libs "$(uname -s)") -o "$ae3d_lib"
+        $ae3d_extra_libs $(ae3d_platform_libs "$ae3d_lib_host") -o "$ae3d_lib"
 }
 
 # The Aether runtime, one per process. A script is a library of its own
@@ -293,7 +294,7 @@ ae3d_runtime_link() {
     case "$ae3d_rt_undefined" in *Brotli*) ae3d_rt_deps="$ae3d_rt_deps -lbrotlienc -lbrotlicommon" ;; esac
     case "$ae3d_rt_undefined" in *" fy_"*) ae3d_rt_deps="$ae3d_rt_deps -lfyaml" ;; esac
     # shellcheck disable=SC2086
-    ae3d_rt_name="$(basename "$ae3d_rt_lib")"
+    ae3d_rt_name="${ae3d_rt_lib##*/}"
     if ! "$1" -shared -Wl,--whole-archive "$ae3d_rt_dir/libaether.a" -Wl,--no-whole-archive \
         -Wl,--out-implib,"$ae3d_rt_new/$ae3d_rt_name.a" $ae3d_rt_deps -o "$ae3d_rt_new/$ae3d_rt_name"; then
         rm -rf "$ae3d_rt_new"
