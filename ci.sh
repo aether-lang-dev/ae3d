@@ -620,7 +620,10 @@ build_costs() {
 
 # What build_together made of one target: 0 and a quiet log, or the reason.
 built_ok() {   # built_ok <name>
-    [ "$(cat "$BUILD_DIR/$1.status" 2>/dev/null || echo 1)" = "0" ]
+    # Read the whole status in Bash. Avoid spawning cat for every suite,
+    # including the macOS leak shards. A missing or malformed status fails.
+    local status="$BUILD_DIR/$1.status"
+    [[ -f "$status" && -r "$status" && "$(<"$status")" == 0 ]]
 }
 
 died_on() {   # died_on <status>

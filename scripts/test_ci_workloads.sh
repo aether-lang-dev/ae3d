@@ -261,6 +261,22 @@ awk '$3 {print $1}' "$tmp/whole" | diff -u "$tmp/parts" -
 printf '%s\n' tests/test_*.ae > "$tmp/parts"
 awk '{print $1}' "$tmp/whole" | diff -u "$tmp/parts" -
 
+# Status files must hold a single success value. Missing, empty and
+# partially written failures must not be accepted by the suite runner.
+(
+    BUILD_DIR="$tmp"
+    sed -n '/^built_ok() {/,/^}/p' ci.sh >"$tmp/report.sh"
+    . "$tmp/report.sh"
+    if built_ok first; then exit 1; fi
+    for value in "" "1" "0 1" $'0\n1'; do
+        printf '%s\n' "$value" >"$tmp/first.status"
+        if built_ok first; then exit 1; fi
+    done
+    echo 0 >"$tmp/first.status"
+    built_ok first
+    rm -f "$tmp/first.status"
+)
+
 # Successful source builds cannot hide a broken library on hosted CI.
 (
     AE3D_CI_LIB_DIR="$tmp/lib-report"
