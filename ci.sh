@@ -710,7 +710,7 @@ memory_env() {   # memory_env <suite>
 # was not asked, or could not be read (said). What it touched is printed. Only
 # that: which bits are undefined is not read, the drivers' own are.
 memory_sound() {   # memory_sound <suite>
-    [ "$TIER" = suites ] && [ "$(uname)" = Linux ] || return 0
+    [ "$TIER" = suites ] && [ "$ci_host_os" = Linux ] || return 0
     memory_part="$(memory_env "$1")"
     [ -n "$memory_part" ] || return 0
     if ! have_valgrind; then
@@ -734,7 +734,7 @@ memory_sound() {   # memory_sound <suite>
 # under glibc's checking allocator, which stops as the damaged block is freed.
 # Linux only, and only for a program that has aborted.
 trace_heap() {   # trace_heap <status> <binary>
-    [ "$1" -eq 134 ] && [ "$(uname)" = Linux ] || return 0
+    [ "$1" -eq 134 ] && [ "$ci_host_os" = Linux ] || return 0
     heap_part="$(crash_env "$2")"
     if have_valgrind; then
         heap_says="$(env ${heap_part:+"$heap_part"} timeout "$RUN_LIMIT" valgrind -q --undef-value-errors=no --num-callers=20 "$2" 2>&1)"
@@ -1247,7 +1247,7 @@ rm -rf "$script_logs"
 engine_library_start() {
     AE3D_CI_LIB_DIR=""
     [ "${AE3D_CI_LIB:-1}" = 1 ] || return 0
-    case "$(uname -s)" in
+    case "$ci_host_os" in
         Linux)  lib_ext=so ;;
         Darwin) lib_ext=dylib ;;
         *)      return 0 ;;
@@ -1264,7 +1264,7 @@ engine_library_start() {
 # build_one: AE3D_CI_ROUTES. Those on the library in against_lib, the rest in
 # source_only, which are built while the library is.
 classify_builds() {   # classify_builds <source>...
-    routes="$(awk -v host="$(uname -s)" -v compiler_ref="${AETHER_REF:-}" -f scripts/suite_routes.awk "$@")" || return 1
+    routes="$(awk -v host="$ci_host_os" -v compiler_ref="${AETHER_REF:-}" -f scripts/suite_routes.awk "$@")" || return 1
     source_only=""
     against_lib=""
     AE3D_CI_ROUTES=" "
