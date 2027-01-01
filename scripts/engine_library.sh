@@ -82,7 +82,7 @@ engine_library_package() {   # engine_library_package <dir> <file name>
             echo "libae3d cache disabled because a build input could not be hashed" >&2
         fi
         if [ -n "$lib_cache" ] && [ -f "$lib_cache/$2" ] && [ -f "$lib_cache/stamp" ] &&
-           [ "$(cat "$lib_cache/stamp")" = "$lib_stamp" ] &&
+           [ "$(<"$lib_cache/stamp")" = "$lib_stamp" ] &&
            cp "$lib_cache/$2" "$1/$2" &&
            cp "$lib_cache/build.log" "$1/build.log"; then
             lib_from=cached

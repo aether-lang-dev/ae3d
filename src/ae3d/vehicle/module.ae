@@ -1285,8 +1285,9 @@ drag(v: *Vehicle) -> float { return v.drag_now }
 wheel(v: *Vehicle, k: int) -> WheelReading { return wheel_of(v, k).reading }
 wheel_load(v: *Vehicle, k: int) -> float { return wheel_of(v, k).reading.load }
 wheel_spin(v: *Vehicle, k: int) -> float { return wheel_of(v, k).spin }
-// What the last step pushed the chassis with by wheel `k`, N, the ground's up
-// and along the wheel (wheel_push at wheel_push_at) and across it
+// What the last step pushed the chassis with by wheel `k`, N, along the
+// strut (including a hanging hub's pull) and along the wheel
+// (wheel_push at wheel_push_at) and across it
 // (wheel_side_push at wheel_side_push_at): for who holds the wheel (car.wheel_on_part).
 wheel_push(v: *Vehicle, k: int) -> Vec3 { return wheel_of(v, k).pushed }
 wheel_push_at(v: *Vehicle, k: int) -> Vec3 { return wheel_of(v, k).pushed_at }
@@ -2047,8 +2048,8 @@ step_own(v: *Vehicle, dt: float) {
 // many as ride_steps asks. `grounds`: each ray's ground below its mount at
 // the step's start; `mounts`: each mount's speed along the up then. Each
 // wheel follows the world's gravity projected onto its strut.
-// Integrated semi-implicitly (the speed, then the place by it), the strut's
-// ends held to its travel: met, the wheel goes on with the chassis. Their
+// Integrated semi-implicitly (the speed, then the place by it). At a travel
+// limit the wheel and chassis exchange an impulse (ride_limits). Their
 // means are the tyres' loads and the struts' pushes; the strut's length, the
 // wheel's speed and its squeeze are kept.
 //
@@ -2155,24 +2156,92 @@ column_sum(v: Vec3) -> float {
     return math.abs_float(v.x) + math.abs_float(v.y) + math.abs_float(v.z)
 }
 
-// Riding wheel k moved over a sub-step of `h` by its strut's push and its
-// tyre's load `bear`, its mount having gained `gained` m/s along the strut.
-ride_move(v: *Vehicle, k: int, bear: float, gained: float, gravity: float, h: float) {
-    c = spec_corner(v.spec, k)
-    w = wheel_of(v, k)
+// Advance hubs and mounts freely first. A strut reaching its limit
+// can alter all four mount speeds. Ordinary travel needs one pass.
+ride_move(v: *Vehicle, a: *Answer, ride: *RideMass, dv: Vec3, dw: Vec3, h: float) -> (Vec3, Vec3) {
     lengths = (v.lengths as float[])[0..WHEELS]
-    w.mount_speed = w.mount_speed + gained
-    w.rise = w.rise + h * ((bear - w.strut_now) / c.unsprung + gravity)
-    length = lengths[k] + h * (w.mount_speed - w.rise)
-    if length < 0.0 {
-        length = 0.0
-        w.rise = w.mount_speed
-    } else if length > c.travel {
-        length = c.travel
-        w.rise = w.mount_speed
+    gravity = math.dot(ride.gravity, a.up)
+    limited = false
+    for k in 0..WHEELS {
+        c = spec_corner(v.spec, k)
+        if !riding_at(v, k, c) { continue }
+        w = wheel_of(v, k)
+        gained = math.add(dv, math.cross(dw, math.sub(w.mount_at, a.centre)))
+        w.mount_speed = w.mount_speed + math.dot(gained, a.up)
+        w.rise = w.rise + h * ((w.reading.load - w.strut_now) / c.unsprung + gravity)
+        lengths[k] = lengths[k] + h * (w.mount_speed - w.rise)
+        w.went = w.went + h * w.mount_speed
+        if lengths[k] < 0.0 || lengths[k] > c.travel { limited = true }
     }
-    lengths[k] = length
-    w.went = w.went + h * w.mount_speed
+    if !limited || h <= 0.0 { return dv, dw }
+    up, turn = ride_limits(v, a, ride, h)
+    return math.add(dv, math.mul_sv(up, a.up)), math.add(dw, turn)
+}
+
+// Enforce both ends of the travel with equal and opposite impulses
+// (#2285). A positive impulse pushes the mount up and the hub down at
+// full bump. A negative one lets a hanging wheel pull on its mount.
+// Project the predicted length into the available travel, revisiting
+// corners as other stops change their speed through the body.
+ride_limits(v: *Vehicle, a: *Answer, ride: *RideMass, h: float) -> (float, Vec3) {
+    impulses = [0.0, 0.0, 0.0, 0.0]
+    lengths = (v.lengths as float[])[0..WHEELS]
+    dv = 0.0
+    dw = math.vec3_zero()
+    // Bound the work even with several stops opposing each other,
+    // ending early at a speed change below 1 nm/s.
+    for pass in 0..16 {
+        worst = 0.0
+        for k in 0..WHEELS {
+            c = spec_corner(v.spec, k)
+            if !riding_at(v, k, c) { continue }
+            w = wheel_of(v, k)
+            arm = math.cross(math.sub(w.mount_at, a.centre), a.up)
+            length = lengths[k] + h * (dv + math.dot(dw, arm) + impulses[k] / c.unsprung)
+            if impulses[k] == 0.0 && length >= 0.0 && length <= c.travel { continue }
+
+            // Unit impulse at the mount, with the same sprung mass and
+            // rotational response as the other forces in this sub-step.
+            spin = math.mul_mv(a.inv_inertia, arm)
+            base = math.vec3(a.inv_mass, math.dot(spin, ride.right), math.dot(spin, ride.nose))
+            reaction = math.mul_mv(ride.reaction, base)
+            up = a.inv_mass * (1.0 + reaction.x)
+            moment = math.add(arm, math.add(math.mul_sv(reaction.y, ride.right), math.mul_sv(reaction.z, ride.nose)))
+            rotation = math.mul_mv(a.inv_inertia, moment)
+            mobility = 1.0 / c.unsprung + up + math.dot(rotation, arm)
+            // Remove our own accumulated impulse before projecting so
+            // another stop can release this one without leaving a pull.
+            free_length = length - h * mobility * impulses[k]
+            impulse = (clamp(free_length, 0.0, c.travel) - free_length) / (h * mobility)
+            change = impulse - impulses[k]
+            impulses[k] = impulse
+            worst = math.max_float(worst, math.abs_float(change) * mobility)
+            dv = dv + change * up
+            dw = math.add(dw, math.mul_sv(change, rotation))
+            force = change / h
+            w.strut_sum = w.strut_sum + force
+            // The world applies the strut at the contact, which can lie
+            // ahead of the mount with a cylinder on a step.
+            offset = math.cross(math.sub(w.mount_at, w.reading.point), a.up)
+            reaction.y = reaction.y + math.dot(offset, ride.right)
+            reaction.z = reaction.z + math.dot(offset, ride.nose)
+            ride.sum = math.add(ride.sum, math.mul_sv(force, reaction))
+        }
+        if worst < 1.0e-9 { break }
+    }
+    for k in 0..WHEELS {
+        c = spec_corner(v.spec, k)
+        if !riding_at(v, k, c) { continue }
+        w = wheel_of(v, k)
+        arm = math.cross(math.sub(w.mount_at, a.centre), a.up)
+        mount = dv + math.dot(dw, arm)
+        hub = (0.0 - impulses[k]) / c.unsprung
+        w.mount_speed = w.mount_speed + mount
+        w.rise = w.rise + hub
+        w.went = w.went + h * mount
+        lengths[k] = clamp(lengths[k] + h * (mount - hub), 0.0, c.travel)
+    }
+    return dv, dw
 }
 
 // The riding wheels' step ended after `n` sub-steps: their means, and what
@@ -2454,15 +2523,14 @@ wheels_substep(v: *Vehicle, a: *Answer, i: int, h: float, ride: *RideMass) {
     gained_v = math.mul_sv(a.inv_mass * h, force)
     if ride != null && a.inv_mass > 0.0 { gained_v = math.add(gained_v, math.mul_sv(h, ride.gravity)) }
     gained_w = math.mul_sv(h, math.mul_mv(a.inv_inertia, torque))
+    if ride != null {
+        gained_v, gained_w = ride_move(v, a, ride, gained_v, gained_w, h)
+    }
     k = 0
     while k < WHEELS {
         w = wheel_of(v, k)
-        c = spec_corner(s, k)
-        if riding_at(v, k, c) {
-            gained = math.add(gained_v, math.cross(gained_w, math.sub(w.mount_at, a.centre)))
-            ride_move(v, k, w.reading.load, math.dot(gained, a.up), math.dot(ride.gravity, a.up), h)
-        }
         if w.reading.contact {
+            c = spec_corner(s, k)
             gained = math.add(gained_v, math.cross(gained_w, math.sub(w.reading.point, a.centre)))
             w.vx = w.vx + math.dot(gained, w.forward)
             w.vy = w.vy + math.dot(gained, w.side)
