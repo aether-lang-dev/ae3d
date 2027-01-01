@@ -26,9 +26,6 @@ if [ "$TIER" = leaks ] && [ "${AE3D_CI_GPU:-1}" = 0 ] && [ "$JOBS" -gt 1 ]; then
     # In run 50495838535, settle and the two walk_round suites ran for
     # 66 s after the Mac compiler pool drained. These also use fixed steps.
     clocks="$(grep -lE 'platform[.]time[(]|monotonic[(]|os[.]time[(]|clock_ns[(]' $SUITES_BUILT </dev/null || true)"
-    # Limit this extra safeguard to the named simulations. Other suites
-    # use monotonic time for diagnostics during the build, not assertions.
-    monotonic="$(grep -lE 'now_monotonic_ns[(]' $SUITES_BUILT </dev/null || true)"
     heavy="$(grep -lE '^// ci: ((engine|consumer)-)?optimised' $SUITES_BUILT </dev/null || true)"
     for suite in $SUITES_BUILT; do
         case "$suite" in
@@ -50,10 +47,13 @@ if [ "$TIER" = leaks ] && [ "${AE3D_CI_GPU:-1}" = 0 ] && [ "$JOBS" -gt 1 ]; then
                     */test_character_walls.ae|*/test_fall_heap.ae|\
                     */test_settle.ae|*/test_walk_round_body.ae|*/test_walk_round_car.ae|\
                     */test_struck_walker.ae|*/test_limp_stance.ae|*/test_trip_kerb_character.ae|*/test_writhe.ae)
-                        case " ${monotonic//$'\n'/ } " in
-                            *" $suite "*) deferred="$deferred $suite" ;;
-                            *) run_order="$run_order $suite" ;;
-                        esac
+                        # Only these simulations use the nanosecond clock
+                        # as a reason to wait. Read just their sources.
+                        if [[ $(<"$suite") == *'now_monotonic_ns('* ]]; then
+                            deferred="$deferred $suite"
+                        else
+                            run_order="$run_order $suite"
+                        fi
                         continue ;;
                 esac
                 case " ${heavy//$'\n'/ } " in
