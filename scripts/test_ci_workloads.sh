@@ -462,6 +462,18 @@ touch "$tmp/tests/test_early.ae"
 after="$(shard_of_late)"
 test "$before" = "$after"
 
+# Count every run, break ties as sort -rn does, and preserve the original
+# order and duplicates for the leak scheduler.
+(
+    BUILD_DIR="$tmp"
+    sed -n '/^if .*\$BUILD_DIR\/runs" \]; then/,/^fi$/p' ci.sh >"$tmp/report.sh"
+    printf '%s\n' '2 test_b' '4 test_d' '4 test_a' '5 test_b' >"$tmp/runs"
+    . "$tmp/report.sh" >"$tmp/ran"
+    test "$(<"$tmp/ran")" = '        ran 4 in 15 s; slowest: test_b 5 s test_d 4 s test_a 4 s'
+    test "$suite_times" = "$(<"$tmp/runs")"
+    rm -f "$tmp/ran" "$tmp/runs"
+)
+
 # A slow suite may have two backend runs. Include each requested target
 # exactly once, including untimed benchmarks, and ignore unrelated timings.
 ordered="$(printf '%s\n' '90 test_z' '5 test_a' '60 test_z' '1000 absent' '100 test_b' |
