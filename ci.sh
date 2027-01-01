@@ -258,11 +258,11 @@ GPU_SUITES="test_cluster_prepass test_direct_light test_mesh_swap test_ray_recor
     test_emissive test_alpha_mask test_wind test_grass test_grass_wet test_cloud_shadows test_hidden_size test_hud_hold test_agent_console test_agent_script test_agent_until test_agent_world test_instance_cull test_instance_lod test_far_impostor test_hlod test_stream_drive test_texture_release test_vk_prepass test_contact_history test_vk_rings test_vk_stages test_instance_still test_pose_bank_sets test_posed_levels test_host_framebuffer test_glpass test_vkpass test_neural_drawn test_mtlpass test_vk_host_target test_vk_native_window test_pipeline_cache test_start_uploads test_impostor_copse test_pushers"
 suite_sources() {   # the suites this tier, and this shard of it, builds and runs
     local turn=0 suite name mine checksum byte i platform gpu once
-    # Normalise whitespace once per partition. Spawning three subshells
-    # per name dominated the cost of listing a shard on MSYS2.
-    platform=" $(echo $PLATFORM_SUITES) "
-    gpu=" $(echo $GPU_SUITES) "
-    once=" $(echo $ONCE_SUITES) "
+    # Match whole suite names even across newlines. The Mac shards list
+    # both the CPU and drawn sets, so keep both passes in this shell.
+    printf -v platform ' %s ' $PLATFORM_SUITES
+    printf -v gpu ' %s ' $GPU_SUITES
+    printf -v once ' %s ' $ONCE_SUITES
     # Every macOS suite path starts with the same eleven bytes. Compute
     # that part of each stable shard hash once per listing.
     local prefix=tests/test_ seed=2166136261
@@ -1122,7 +1122,8 @@ done
 # get built first.
 for module in examples/lib/*/; do
     [ -e "$module" ] || continue
-    checked="$checked examples.lib.$(basename "$module")"
+    name=${module%/}
+    checked="$checked examples.lib.${name##*/}"
 done
 in_pool check_module $checked
 for name in $checked; do
@@ -1616,7 +1617,8 @@ build_together $examples_built
 engine_library_said
 unset SUITE_CFLAGS AE3D_CI_LIB_DIR
 for example in $examples; do
-    name="$(basename "$example" .ae)"
+    name=${example##*/}
+    name=${name%.ae}
     if ! built_ok "$name"; then
         fail "$name (build)"
         sed 's/^/        /' "$BUILD_DIR/$name.log" | head -20
@@ -2201,7 +2203,8 @@ unset AE3D_CI_LIB_DIR
 : >"$BUILD_DIR/bench-times"
 for bench in $benchmarks; do
     [ -e "$bench" ] || continue
-    name="$(basename "$bench" .ae)"
+    name=${bench##*/}
+    name=${name%.ae}
     if ! built_ok "$name"; then
         fail "$name (build)"
         sed 's/^/        /' "$BUILD_DIR/$name.log" | head -20
