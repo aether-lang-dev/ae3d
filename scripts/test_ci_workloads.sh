@@ -13,6 +13,10 @@ cleanup() {
     fi
     rm -f "$tmp/worker_a.out" "$tmp/worker_b.out" "$tmp/worker-joined" "$tmp/worker-release"
     rm -f "$tmp/absent.log" "$tmp/absent.status"
+    if [ -d "$tmp/cost-report" ]; then
+        rm -f "$tmp/cost-report/"{a.log,b.log,costs,summary}
+        rmdir "$tmp/cost-report"
+    fi
     rm -f "$tmp/report.sh" "$tmp/lib-result" "$tmp/lib-report/state" "$tmp/lib-report/build.log"
     if [ -d "$tmp/lib-report" ]; then rmdir "$tmp/lib-report"; fi
     rm -f "$tmp/VkLayer_khronos_validation.json"
@@ -275,6 +279,24 @@ awk '{print $1}' "$tmp/whole" | diff -u "$tmp/parts" -
     echo 0 >"$tmp/first.status"
     built_ok first
     rm -f "$tmp/first.status"
+)
+
+# Read each build log as a file, even when the preceding one lacks
+# a final newline. Check source and library timings and the sorted list.
+(
+    BUILD_DIR="$tmp/cost-report"
+    JOBS=4
+    mkdir "$BUILD_DIR"
+    sed -n '/^build_costs() {/,/^}/p' ci.sh >"$tmp/report.sh"
+    . "$tmp/report.sh"
+    build_costs 7 >"$BUILD_DIR/summary"
+    test ! -s "$BUILD_DIR/summary"
+    printf '%s' 'built: build/a (aetherc 2 s, cc 3 s, link 1 s)' >"$BUILD_DIR/a.log"
+    printf '%s\n' 'built: build/b against libae3d (7 s)' >"$BUILD_DIR/b.log"
+    build_costs 7 >"$BUILD_DIR/summary"
+    grep -Fxq '        built 1 in 7 s, 4 at a time: aetherc 2 s (0 from its cache), cc 3 s, link 1 s in all' "$BUILD_DIR/summary"
+    grep -Fxq '        and 1 against libae3d, 7 s in all' "$BUILD_DIR/summary"
+    grep -Fxq '        slowest: b 7 s a 6 s' "$BUILD_DIR/summary"
 )
 
 # Successful source builds cannot hide a broken library on hosted CI.
