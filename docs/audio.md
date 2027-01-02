@@ -59,6 +59,26 @@ wins, even when the listener stays on the same object.
   sounds can be put anywhere and played in the same frame, and one that was
   already going is pitched from its first frame.
 
+### Pitch during a close pass
+
+For a car, aircraft or other fast, continuous sound, opt in with
+`audio.set_emission_doppler(src, true)`. This uses the wave's direction
+when it reaches the listener. The default uses the line between the
+objects at their current positions. Both use the same
+[velocity projections](https://labs.phys.utk.edu/mbreinig/phys221core/modules/m12/doppler_effect.html)
+and respect `set_doppler` and the spatial share.
+
+For example, at 80 m/s directly abeam of a stationary microphone, the
+sound arriving now was emitted while the source was approaching. A
+1 kHz tone is still about 1,058 Hz. Its original pitch arrives one
+travel time later, about 22 ms at 7.5 m.
+
+The estimate assumes straight, steady motion through still air during
+propagation. At or above sound speed it uses the default direction.
+Only pitch changes. The setting leaves gain, pan and playback timing
+alone. A standalone impulse still starts immediately. Leave this off
+when the sound generator already accounts for the entire moving path.
+
 ### A separate stereo viewpoint
 
 A microphone can stand across the road from a camera. To place
