@@ -31,6 +31,7 @@ cleanup() {
     fi
     rm -f "$tmp/pinned" "$tmp/pinned_all" "$tmp/next" "$tmp/d.ae" "$tmp/e.ae" "$tmp/f.ae" "$tmp/whole" "$tmp/parts" "$tmp/part" "$tmp/ci.sh" "$tmp/tests/test_early.ae" "$tmp/tests/test_late.ae"
     rm -f "$tmp/tests/test_settle.ae" "$tmp/tests/test_walk_round_body.ae" "$tmp/test_settle.status" "$tmp/test_walk_round_body.status"
+    rm -f "$tmp/tests/test_feet_edges.ae"
     rm -f "$tmp/tests/test_jump.ae" "$tmp/tests/test_crawl.ae" "$tmp/test_jump.status" "$tmp/test_crawl.status"
     rm -f "$tmp/first.status" "$tmp/ran" "$tmp/runs" "$tmp/pool-time" "$tmp/ready" "$tmp/tests/test_time.ae" "$tmp/tests/first.ae"
     rm -f "$tmp/tests/test_engine_voice.ae" "$tmp/tests/test_horde_scale.ae" "$tmp/tests/test_knockdowns.ae" "$tmp/tests/heavy.ae" "$tmp/library.log" "$tmp/a.ae" "$tmp/b.ae" "$tmp/c.ae"
@@ -203,6 +204,7 @@ check_split() {
                 done ;;
             leaks:2/4)
                 grep -Fxq tests/test_vehicle_damage.ae "$tmp/part"
+                grep -Fxq tests/test_warp.ae "$tmp/part"
                 grep -Fxq tests/test_balance.ae "$tmp/part"
                 if grep -Fxq tests/test_stream.ae "$tmp/part"; then exit 1; fi ;;
             leaks:3/4)
@@ -221,9 +223,16 @@ check_split() {
             suites:2/6)
                 grep -Fxq tests/test_far_impostor.ae "$tmp/part"
                 grep -Fxq tests/test_glossy_reflections.ae "$tmp/part" ;;
-            suites:3/6) grep -Fxq tests/test_hlod.ae "$tmp/part" ;;
+            suites:3/6)
+                grep -Fxq tests/test_hlod.ae "$tmp/part"
+                grep -Fxq tests/test_lit_hooks_drawn.ae "$tmp/part" ;;
             suites:4/6)
                 grep -Fxq tests/test_knockdowns.ae "$tmp/part"
+                grep -Fxq tests/test_feet_edges.ae "$tmp/part"
+                awk '$1 == "name:" { lane = $2 }
+                     lane == "linux-5" && $1 == "shard:" && $2 == "4/6" { owner = 1 }
+                     lane == "linux-5" && $1 == "packages:" && /valgrind/ { installed = 1 }
+                     END { exit !(owner && installed) }' .github/workflows/ci.yml
                 grep -Fxq tests/test_lamps_in_gloss.ae "$tmp/part" ;;
             suites:5/6)
                 grep -Fxq tests/test_surface_flow.ae "$tmp/part"
@@ -528,6 +537,12 @@ before="$(shard_of_late)"
 touch "$tmp/tests/test_early.ae"
 after="$(shard_of_late)"
 test "$before" = "$after"
+
+# No longer in the fourth ordinary rotation slot. The memory check
+# still belongs on the worker that installs Valgrind.
+touch "$tmp/tests/test_feet_edges.ae"
+AE3D_CI_TIER=suites AE3D_CI_GPU=1 AE3D_CI_SHARD=4/6 bash "$tmp/ci.sh" --list-workload > "$tmp/part"
+grep -Fxq tests/test_feet_edges.ae "$tmp/part"
 
 # Count every run, break ties as sort -rn does, and preserve the original
 # order and duplicates for the leak scheduler.
