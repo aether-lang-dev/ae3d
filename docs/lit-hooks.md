@@ -430,6 +430,24 @@ with do not matter, their shape does. A module with lit shaders imports
 lit pixel shader's SPIR-V is 229 KB, its ray-query form's 263 KB. There is
 no native (CPU) form of the lit shaders; `cpu_run` runs the hooks in them.
 
+### After editing the shared lit shaders
+
+The main shader generator writes the scene's programs. A change to a
+shared lit stage also changes the fingerprint of each hook that uses
+that stage. Regenerate the three bundled hook modules from the repository
+root alongside the scene programs.
+
+```bash
+for tool in impostor_spirv lit_hooks_test_spirv wheat_field_spirv; do
+    ./build.sh "tools/$tool.ae" && "./build/$tool" || exit 1
+done
+```
+
+Run `tests/test_lit_hooks.ae` to check the two wheat programs. On Vulkan,
+`tests/test_impostor_copse.ae` checks the stand-in program before it
+draws the reference trees. Applications with their own `quotelit.add_lit`
+programs also need to rerun their generators when the shared stages change.
+
 ## How the engine draws them
 
 `core.model_set_lit_hooks(m, h, spirv)` holds the program's hooks and
