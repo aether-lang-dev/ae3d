@@ -2684,10 +2684,10 @@ static float3 ae3d_shaders_lit_grain_normal(float3 n, float3 v, Grain grain, flo
     return normalize(facing * (1.0 - kept) + n * kept);
 }
 
-static float ae3d_shaders_lit_ray_shadow_factor(float3 normal, float3 frag_pos, instance_acceleration_structure scene, const device float4* cuts, constant WorldState& world, constant Surface& shading, constant Eye& eye, float4 ae_frag_coord) {
+static float ae3d_shaders_lit_ray_shadow_factor(float3 normal, float3 frag_pos, float mapped, instance_acceleration_structure scene, const device float4* cuts, constant WorldState& world, constant Surface& shading, constant Eye& eye, float4 ae_frag_coord) {
     float3 surface = normalize(normal);
     float3 to_light = normalize(-world.shadow_direction);
-    if (dot(surface, to_light) <= 0.0) {
+    if (dot(surface, to_light) <= 0.0 || mapped <= min(1.0, shading.shadow_intensity)) {
         return shading.shadow_intensity;
     }
     float3 origin = frag_pos + surface * clamp(length(frag_pos) * 0.000002, 0.004, 0.02);
@@ -4308,9 +4308,9 @@ fragment ae_lit_rq_frag_out ae_lit_rq_fragment(
     }
     bool traced = world.rays != 0 && (eye.ray_reach <= 0.0 || distance(FragPos, eye.position) < eye.ray_reach);
     if (traced && world.rays == 1 && shading.shadows != 0 && world.light_count > 0 && world.lights[0].kind == 1 && world.lights[0].intensity > 0.0) {
-        shaded = min(shaded, ae3d_shaders_lit_ray_shadow_factor(shadow_face, shadow_at, scene, cuts, world, shading, eye, ae_frag_coord));
+        shaded = min(shaded, ae3d_shaders_lit_ray_shadow_factor(shadow_face, shadow_at, shaded, scene, cuts, world, shading, eye, ae_frag_coord));
         if (material.diffuse_transmission.w > 0.0) {
-            shaded_back = min(shaded_back, ae3d_shaders_lit_ray_shadow_factor(-shadow_face, shadow_at, scene, cuts, world, shading, eye, ae_frag_coord));
+            shaded_back = min(shaded_back, ae3d_shaders_lit_ray_shadow_factor(-shadow_face, shadow_at, shaded_back, scene, cuts, world, shading, eye, ae_frag_coord));
         }
     }
     float sunlit = world.cloud_shadow.x > 0.0 ? ae3d_shaders_lit_ground_cloud_shadow(FragPos, float2(world.cloud_drift.x, world.cloud_drift.y), world) : ae3d_shaders_lit_cloud_shadow(FragPos, float2(world.cloud_drift.z, world.cloud_drift.w), world);

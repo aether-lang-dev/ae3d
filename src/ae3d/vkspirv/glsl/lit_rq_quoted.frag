@@ -2391,10 +2391,10 @@ vec3 ae3d_shaders_lit_white_noise(int salt) {
     return ae3d_shaders_lit_cell_random(vec3(at.x, at.y, float((eye.ray_frame + salt * 4096))));
 }
 
-float ae3d_shaders_lit_ray_shadow_factor(vec3 normal, vec3 frag_pos) {
+float ae3d_shaders_lit_ray_shadow_factor(vec3 normal, vec3 frag_pos, float mapped) {
     vec3 surface = normalize(normal);
     vec3 to_light = normalize(-world.shadow_direction);
-    if (dot(surface, to_light) <= 0.0) {
+    if (dot(surface, to_light) <= 0.0 || mapped <= min(1.0, shading.shadow_intensity)) {
         return shading.shadow_intensity;
     }
     vec3 origin = frag_pos + surface * clamp(length(frag_pos) * 0.000002, 0.004, 0.02);
@@ -4305,9 +4305,9 @@ void main() {
     }
     bool traced = (ae_held4 ? 0 : world.rays) != 0 && (eye.ray_reach <= 0.0 || distance(FragPos, eye.position) < eye.ray_reach);
     if (traced && (ae_held4 ? 0 : world.rays) == 1 && shading.shadows != 0 && world.light_count > 0 && world.lights[0].kind == 1 && world.lights[0].intensity > 0.0) {
-        shaded = min(shaded, ae3d_shaders_lit_ray_shadow_factor(shadow_face, shadow_at));
+        shaded = min(shaded, ae3d_shaders_lit_ray_shadow_factor(shadow_face, shadow_at, shaded));
         if ((ae_held2 ? vec4(0.0) : material.diffuse_transmission).w > 0.0) {
-            shaded_back = min(shaded_back, ae3d_shaders_lit_ray_shadow_factor(-shadow_face, shadow_at));
+            shaded_back = min(shaded_back, ae3d_shaders_lit_ray_shadow_factor(-shadow_face, shadow_at, shaded_back));
         }
     }
     float sunlit = world.cloud_shadow.x > 0.0 ? ae3d_shaders_lit_ground_cloud_shadow(FragPos, vec2(world.cloud_drift.x, world.cloud_drift.y)) : ae3d_shaders_lit_cloud_shadow(FragPos, vec2(world.cloud_drift.z, world.cloud_drift.w));
