@@ -785,10 +785,26 @@ game, a save or a replay can read and set, and `repair` puts back:
 - **The wings**: `set_aero(front, rear)`, the share of each wing's
   downforce left, its drag with it.
 - **The engine**: `set_engine_health` scales its torque and pulls its rev
-  limit in toward three quarters; `set_radiator` is how well the coolant
-  sheds the engine's heat, read as a temperature (`coolant`) that holds at
-  the thermostat's 90 C on a sound radiator and climbs with a broken one;
-  past 120 C the engine harms itself.
+  limit in toward three quarters. `set_radiator` sets the share of the
+  radiator's cooling left after damage. Above 120 C the engine loses health.
+
+The cooling hardware belongs to `VehicleSpec`. Give any of these fields
+a positive value before `vehicle_new`. Zero keeps that field's default.
+
+| Field | Unit | Default |
+| --- | --- | --- |
+| `radiator_conductance` | W/K above thermostat at full flow and health | 30% of peak engine power divided by 10 K |
+| `thermostat` | C at opening, start and repair | 90 |
+| `coolant_capacity` | J/K for the coolant and block together | 40,000 |
+| `ram_speed` | m/s of air along the car for full flow | 30 |
+
+For example, a 12,000 W/K radiator ten degrees above opening sheds 120 kW
+at full flow. It still sheds 120 kW there after an engine swap. The fan
+supplies 30% flow at rest, rising linearly to full flow at `ram_speed`.
+Damage scales the radiator's heat transfer. The block loses heat directly
+to the air at the same rate for a given engine and temperature difference
+even when the radiator is gone. Save the hardware with the car's spec.
+The vehicle snapshot holds `coolant` temperature and radiator health.
 
 **From crashes** (`ae3d.car`): `feel(c, crumple)` listens to the chassis's
 crumple, and each crush harms what is near where it struck, weighted by

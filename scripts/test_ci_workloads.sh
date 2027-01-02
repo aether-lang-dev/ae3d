@@ -193,12 +193,16 @@ check_split() {
                 for name in test_walk_round_body test_get_up_pair test_gpu_upscale_time; do
                     grep -Fxq "tests/$name.ae" "$tmp/part"
                 done
+                for name in test_vehicle test_vehicle_ground test_vehicle_stand; do
+                    grep -Fxq "tests/$name.ae" "$tmp/part"
+                done
                 if grep -Eq '/test_(horde_scale|engine_voice)[.]ae$' "$tmp/part"; then exit 1; fi ;;
             leaks:1/4)
                 for name in test_gpu_sky test_crumple test_deaths test_knockdowns; do
                     grep -Fxq "tests/$name.ae" "$tmp/part"
                 done ;;
             leaks:2/4)
+                grep -Fxq tests/test_vehicle_damage.ae "$tmp/part"
                 grep -Fxq tests/test_balance.ae "$tmp/part"
                 if grep -Fxq tests/test_stream.ae "$tmp/part"; then exit 1; fi ;;
             leaks:3/4)
