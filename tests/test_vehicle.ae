@@ -467,17 +467,10 @@ blip_heard(dt: float, cut: float, blip: float, out: float[]) {
 // most a rear wheel spun up over its slowest since the change in the 0.3 s
 // after, rad/s, and the rear tyres' mean force along over it, N (braking,
 // below 0).
-blip_braking(blip: float) -> (float, float) {
-    dt = 1.0 / 240.0
+braking_approach(dt: float) -> Rig {
     s = race_spec(true, vehicle.DIFF_LIMITED)
     s.drive.shift_time = 0.07
-    s.drive.blip_time = blip
     r = rig_of(s, MASS, vehicle.formula_inertia(), COG)
-    k = 0
-    while k < 4 {
-        tyre.set_temperature(vehicle.wheel_tyre(r.car, k), vehicle.spec_corner(s, k).tyre.best_temperature)
-        k = k + 1
-    }
     vehicle.set_gear(r.car, 4)
     vehicle.set_throttle(r.car, 1.0)
     t = 0.0
@@ -494,6 +487,11 @@ blip_braking(blip: float) -> (float, float) {
         physics_world.step(r.world, dt, 1)
         t = t + dt
     }
+    return r
+}
+
+blip_braking(r: *Rig, dt: float, blip: float) -> (float, float) {
+    r.spec.drive.blip_time = blip
     vehicle.set_gear(r.car, 3)
     lowest = [vehicle.wheel_spin(r.car, 2), vehicle.wheel_spin(r.car, 3)]
     most = 0.0
@@ -514,7 +512,6 @@ blip_braking(blip: float) -> (float, float) {
         }
         t = t + dt
     }
-    rig_free(&r)
     return most, along / (n as float)
 }
 
@@ -649,8 +646,51 @@ crank_check(axis: Vec3, hz: int, coupled: bool, name: string) {
     rig_free(&r)
 }
 
+// A single free crank sub-step gives the torque directly, independent
+// of gear ratio and tyre forces. Use the live simulation for each case.
+shaft_step(r: *Rig, rpm: float, pedal: float) -> float {
+    vehicle.set_throttle(r.car, pedal)
+    start = rpm / vehicle.RPM
+    r.car.engine_spin = start
+    tick(r)
+    return (r.car.engine_spin - start) * r.spec.drive.inertia / STEP
+}
+
+accessory_checks() {
+    r = rig_new(false, vehicle.DIFF_OPEN)
+    r.spec.sub_steps = 1
+    d = &r.spec.drive
+    check("the factory drive has no extra shaft load", d.accessory_nm_krpm2 == 0.0 &&
+          vehicle.drag_torque(d, 6000.0) == 39.0 && vehicle.full_torque(r.car, 6000.0) == 291.0)
+    // At these values subtracting the sum changes the last bit.
+    d.friction = 0.2
+    d.friction_rpm = 4.428
+    check("stock torque preserves both subtractions", vehicle.full_torque(r.car, 6000.0) == net_torque(r.spec, 6000.0))
+    d.friction = 15.0
+    d.friction_rpm = 4.0
+    d.accessory_nm_krpm2 = 0.25
+    check("the additional 1 N m at 2,000 rpm becomes 4 at 4,000", vehicle.drag_torque(d, 2000.0) == 24.0 &&
+          vehicle.drag_torque(d, 4000.0) == 35.0 && vehicle.drag_torque(d, 0.0) == 15.0)
+    check("the dyno and free crank agree on 9 N m less at 6,000 rpm", vehicle.full_torque(r.car, 6000.0) == 282.0 &&
+          absf(shaft_step(&r, 6000.0, 1.0) - 282.0) < 0.000001)
+    check("the pump still turns on overrun", absf(shaft_step(&r, 6000.0, 0.0) + 48.0) < 0.000001)
+    idling = shaft_step(&r, d.idle - 100.0, 0.0)
+    check("the idle governor carries the same pump", absf(idling - (0.5 * 274.0 - 30.6 - 0.25 * 3.9 * 3.9)) < 0.000001)
+    check("the fuel cut leaves all drag at the limiter", absf(shaft_step(&r, 14000.0, 1.0) + 120.0) < 0.000001 &&
+          vehicle.full_torque(r.car, 14000.0) == 0.0 - 120.0)
+    d.pumping = 1.0
+    vehicle.set_ignition_cut(r.car, 1.0)
+    check("an open throttle through an ignition cut cannot unload the pump", absf(shaft_step(&r, 6000.0, 1.0) + 9.0) < 0.000001)
+    vehicle.set_ignition_cut(r.car, 0.0)
+    d.accessory_nm_krpm2 = 0.0 - 0.25
+    check("a lower-drag replacement returns 9 N m", absf(shaft_step(&r, 6000.0, 1.0) - 300.0) < 0.000001 &&
+          vehicle.full_torque(r.car, 6000.0) == 300.0)
+    rig_free(&r)
+}
+
 main() {
     println("vehicle: a racing car on aephysics, held to its physics (#1231)")
+    accessory_checks()
     crank_check(math.vec3_zero(), 120, false, "unspecified")
     crank_check(math.vec3(0.0, 0.0, 1.0), 60, false, "longitudinal")
     crank_check(math.vec3(0.0, 0.0, 0.0 - 2.0), 120, false, "reversed")
@@ -883,8 +923,23 @@ main() {
     // sub-steps turn the wheels first, and read a few rpm under the gear's
     // the blip went back to full throttle, the rear wheels spun up 7.4 rad/s
     // under the brake and the rear tyres' braking went from 2,187 N to 222.
-    unheld, unheld_along = blip_braking(0.0)
-    held_up, held_along = blip_braking(0.24)
+    // blip_time first matters when selecting third. Rewind the same
+    // approach so each CI worker drives the six seconds in fourth once.
+    interval = 1.0 / 240.0
+    approach = braking_approach(interval)
+    saved = calloc(vehicle.STATE_FLOATS, 8)
+    vehicle.save(approach.car, saved)
+    at = dynamics.body_get_transform(approach.body)
+    moving = dynamics.body_get_linear_velocity(approach.body)
+    turning = dynamics.body_get_angular_velocity(approach.body)
+    unheld, unheld_along = blip_braking(&approach, interval, 0.0)
+    vehicle.restore(approach.car, saved)
+    dynamics.body_set_transform(approach.body, at.p, at.q)
+    dynamics.body_set_linear_velocity(approach.body, moving)
+    dynamics.body_set_angular_velocity(approach.body, turning)
+    held_up, held_along = blip_braking(&approach, interval, 0.24)
+    free(saved)
+    rig_free(&approach)
     println("  braking at 0.5 through a change down: with no hold the rear tyres ${unheld_along} N along on the mean, a rear wheel up ${unheld} rad/s over its slowest; held 0.24 s ${held_along} N, ${held_up} rad/s")
     check("a held blip leaves the rear tyres braking through the take-up, at least 90% of a change with no hold (#1632)", unheld_along < 0.0 && held_along <= 0.9 * unheld_along)
     free(fine as ptr)
