@@ -46,7 +46,7 @@
 // panel clips what is drawn inside it (`push_clip` / `pop_clip`): every
 // quad is cut to the clip on the way in, its atlas place with it, so
 // nothing reaches past the panel and the renderers still draw it all in
-// one call. Images are packed into one RGBA page (`image_load`), drawn
+// one call. Images are packed into one RGBA page (`image_load`, `image_rgba`), drawn
 // from the overlay's second texture.
 //
 // Fonts and rich text (docs/fonts.md): font() asks for a face with more
@@ -56,6 +56,7 @@
 
 import std.heap
 import std.list
+import std.mem
 import std.string
 import ae3d.core
 import ae3d.glyphs
@@ -68,7 +69,7 @@ exports (
     set_font, font_ready, atlas, atlas_serial, vertex_count, vertex_data, quad_count,
     set_screen, screen_width, screen_height, scale, px, place, place_x, place_y, text_box,
     push_clip, pop_clip, clip_depth,
-    image_load, image_width, image_height, image, image_page, image_serial, IMAGE_PAGE,
+    image_load, image_rgba, image_width, image_height, image, image_page, image_serial, IMAGE_PAGE,
     TOP_LEFT, TOP, TOP_RIGHT, LEFT, CENTRE, RIGHT, BOTTOM_LEFT, BOTTOM, BOTTOM_RIGHT,
     ALIGN_LEFT, ALIGN_CENTRE, ALIGN_RIGHT,
     world, world_text, world_text_upright, world_text_fixed, world_text_depth, world_text_pixels,
@@ -181,6 +182,7 @@ const IMAGE_PAGE = 1024
 // the name it was loaded under.
 struct HudImage {
     name: string
+    live: bool
     x: int
     y: int
     width: int
@@ -995,57 +997,28 @@ image_load(o: *Hud, path: string) -> int {
     picture.fit(pic, IMAGE_PAGE - 2)
     w = picture.width(pic)
     h = picture.height(pic)
-    if o.shelf_x + w + 2 > IMAGE_PAGE {
-        o.shelf_y = o.shelf_y + o.shelf_h
-        o.shelf_x = 0
-        o.shelf_h = 0
-    }
-    if o.shelf_y + h + 2 > IMAGE_PAGE {
-        println("ae3d: overlay: ${path}: the image page is full")
-        picture.dispose(pic)
-        return 0 - 1
-    }
-    if o.page == null { o.page = calloc(IMAGE_PAGE * IMAGE_PAGE, 4) }
-    x0 = o.shelf_x
-    y0 = o.shelf_y
-    src = (picture.pixels(pic) as byte[])[0..w * h * 4]
-    dst = (o.page as byte[])[0..IMAGE_PAGE * IMAGE_PAGE * 4]
-    // The page's rows from the top; the picture's from the bottom.
-    row = 0 - 1
-    while row <= h {
-        sy = row
-        if sy < 0 { sy = 0 }
-        if sy > h - 1 { sy = h - 1 }
-        from_row = (h - 1 - sy) * w
-        col = 0 - 1
-        while col <= w {
-            sx = col
-            if sx < 0 { sx = 0 }
-            if sx > w - 1 { sx = w - 1 }
-            from = (from_row + sx) * 4
-            to = ((y0 + 1 + row) * IMAGE_PAGE + x0 + 1 + col) * 4
-            src_row = src[from..from + 4]
-            dst_row = dst[to..to + 4]
-            dst_row[0] = src_row[0]
-            dst_row[1] = src_row[1]
-            dst_row[2] = src_row[2]
-            dst_row[3] = src_row[3]
-            col = col + 1
-        }
-        row = row + 1
-    }
+    id = page_add(o, path, picture.pixels(pic), w, h, true, false)
     picture.dispose(pic)
-    im = heap.new(HudImage)
-    im.name = string.copy(path)
-    im.x = x0 + 1
-    im.y = y0 + 1
-    im.width = w
-    im.height = h
-    list.add_raw(o.images, im as ptr)
-    o.shelf_x = x0 + w + 2
-    if h + 2 > o.shelf_h { o.shelf_h = h + 2 }
-    o.page_serial = o.page_serial + 1
-    return list.size(o.images) - 1
+    return id
+}
+
+// Named, live image on this overlay (#2320). Copy packed RGBA8 from
+// the bottom row up, like picture.pixels. The caller keeps the buffer.
+// A repeat replaces that slot, including its filtering border. Reject a
+// change of size or a collision with a loaded picture or baked icon.
+image_rgba(o: *Hud, name: string, pixels: ptr, w: int, h: int) -> int {
+    if o == null || name == "" || !page_fits(pixels, w, h) { return -1 }
+    // The atlas itself cannot be the source of a bottom-up rewrite.
+    if o.page != null {
+        offset = mem.ptr_to_long(pixels) - mem.ptr_to_long(o.page)
+        if offset > 0 - w*h*4 && offset < IMAGE_PAGE * IMAGE_PAGE * 4 { return -1 }
+    }
+    id = image_find(o, name)
+    if id < 0 { return page_add(o, name, pixels, w, h, true, true) }
+    im = image_at(o, id)
+    if !im.live || im.width != w || im.height != h { return -1 }
+    page_write(o, im, pixels, true)
+    return id
 }
 
 // The number of the image loaded under `name`, or -1.
@@ -1056,59 +1029,62 @@ image_find(o: *Hud, name: string) -> int {
         if known.name == name { return i }
         i = i + 1
     }
-    return 0 - 1
+    return -1
 }
 
-// RGBA pixels, top row first, put on the image page under `name` as
-// image_load puts a picture: its edge texels repeated round it. Its
-// number, or -1 when the page has no room.
-page_add(o: *Hud, name: string, rgba: ptr, w: int, h: int) -> int {
-    if o.shelf_x + w + 2 > IMAGE_PAGE {
-        o.shelf_y = o.shelf_y + o.shelf_h
-        o.shelf_x = 0
-        o.shelf_h = 0
+fn page_fits(pixels: ptr, w: int, h: int) -> bool {
+    return pixels != null && w > 0 && h > 0 && w <= IMAGE_PAGE - 2 && h <= IMAGE_PAGE - 2
+}
+
+// Page rows run from the top. Pictures run from the bottom, but icon
+// fields already run from the top. Copy whole scanlines and repeat each
+// edge once, including all four corners, on inserts and updates alike.
+fn page_write(o: *Hud, im: *HudImage, rgba: ptr, bottom_up: bool) {
+    bytes = im.width * 4
+    stride = IMAGE_PAGE * 4
+    first = o.page + (im.y * stride + (im.x - 1) * 4) as long
+    for row in 0..im.height {
+        sy = if bottom_up { im.height - 1 - row } else { row }
+        src = rgba + (sy * bytes) as long
+        dst = first + (row * stride) as long
+        memcpy(dst, src, 4)
+        memcpy(dst + 4, src, bytes as long)
+        memcpy(dst + (4 + bytes) as long, src + (bytes - 4) as long, 4)
     }
-    if o.shelf_y + h + 2 > IMAGE_PAGE {
-        println("ae3d: overlay: ${name}: the image page is full")
-        return 0 - 1
+    memcpy(first - stride as long, first, (bytes + 8) as long)
+    memcpy(first + (im.height * stride) as long, first + ((im.height - 1) * stride) as long, (bytes + 8) as long)
+    o.page_serial = o.page_serial + 1
+}
+
+// Compute the next shelf tentatively. A tall item that cannot fit must
+// leave the previous row's remaining space available to smaller ones.
+fn page_add(o: *Hud, name: string, rgba: ptr, w: int, h: int, bottom_up: bool, live: bool) -> int {
+    if !page_fits(rgba, w, h) { return -1 }
+    x = o.shelf_x
+    y = o.shelf_y
+    high = o.shelf_h
+    if x + w + 2 > IMAGE_PAGE {
+        y = y + high
+        x = 0
+        high = 0
     }
-    if o.page == null { o.page = calloc(IMAGE_PAGE * IMAGE_PAGE, 4) }
-    x0 = o.shelf_x
-    y0 = o.shelf_y
-    src = (rgba as byte[])[0..w * h * 4]
-    dst = (o.page as byte[])[0..IMAGE_PAGE * IMAGE_PAGE * 4]
-    row = 0 - 1
-    while row <= h {
-        sy = row
-        if sy < 0 { sy = 0 }
-        if sy > h - 1 { sy = h - 1 }
-        col = 0 - 1
-        while col <= w {
-            sx = col
-            if sx < 0 { sx = 0 }
-            if sx > w - 1 { sx = w - 1 }
-            from = (sy * w + sx) * 4
-            to = ((y0 + 1 + row) * IMAGE_PAGE + x0 + 1 + col) * 4
-            src_row = src[from..from + 4]
-            dst_row = dst[to..to + 4]
-            dst_row[0] = src_row[0]
-            dst_row[1] = src_row[1]
-            dst_row[2] = src_row[2]
-            dst_row[3] = src_row[3]
-            col = col + 1
-        }
-        row = row + 1
+    if y + h + 2 > IMAGE_PAGE { return -1 }
+    if o.page == null {
+        o.page = calloc(IMAGE_PAGE * IMAGE_PAGE, 4)
+        if o.page == null { return -1 }
     }
     im = heap.new(HudImage)
     im.name = string.copy(name)
-    im.x = x0 + 1
-    im.y = y0 + 1
+    im.x = x + 1
+    im.y = y + 1
     im.width = w
     im.height = h
+    im.live = live
     list.add_raw(o.images, im as ptr)
-    o.shelf_x = x0 + w + 2
-    if h + 2 > o.shelf_h { o.shelf_h = h + 2 }
-    o.page_serial = o.page_serial + 1
+    o.shelf_x = x + w + 2
+    o.shelf_y = y
+    o.shelf_h = if h + 2 > high { h + 2 } else { high }
+    page_write(o, im, rgba, bottom_up)
     return list.size(o.images) - 1
 }
 
@@ -2359,7 +2335,7 @@ icon_from_path(o: *Hud, name: string, p: *HudPath, vx: float, vy: float, vw: flo
         i = i + 1
     }
     free(field)
-    id = page_add(o, name, rgba, cell, cell)
+    id = page_add(o, name, rgba, cell, cell, false, false)
     free(rgba)
     return id
 }

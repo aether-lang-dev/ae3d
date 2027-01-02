@@ -303,7 +303,17 @@ program sets one (`engine.set_ui_scale`, or `AE3D_UI_SCALE`).
   repeated one texel around it so filtering does not bleed into its
   neighbours. `hud.image(o, id, x, y, w, h, tint)` draws it. The page is the
   overlay shader's second texture (binding 1 on Vulkan, unit 1 on OpenGL),
-  sent again only when an image is added; a quad picks it by its threshold.
+  sent again when an image is added or replaced. A quad picks it by its threshold.
+- **Live images.** Use `id = hud.image_rgba(o, name, pixels, w, h)` for a
+  changing preview. Supply a separate buffer of `4 * w * h` bytes of RGBA8,
+  bottom row first as in `picture.pixels`. The HUD copies it immediately.
+  Draw with `hud.image` as above. The same name and dimensions replace
+  the contents in place, even across `hud.clear`, without reserving more
+  space. Update only when the pixels change, before drawing the overlay.
+  Both renderers upload the whole page after an update. A dimension outside
+  1 to 1022, null pixels, an empty name, an occupied picture or icon name,
+  a change of size, or insufficient room returns -1 and leaves prior images
+  intact. Use distinct names per HUD for distinct previews.
 
 `tests/test_hud_layout.ae` runs on both renderers at 320 x 180 (scale 1)
 and 400 x 240 (scale 1.5):
