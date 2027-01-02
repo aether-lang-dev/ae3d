@@ -327,7 +327,11 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                     test_mesh_simplify|test_particles_drawn|test_lamp_shadows|test_impostor_copse) mine=2 ;;
                     test_grass|test_hlod) mine=3 ;;
                     test_ray_occlusion_moving|test_stream_drive|test_vk_prepass|test_batching) mine=3 ;;
-                    test_knockdowns|test_lit_hooks_drawn) mine=4 ;;
+                    # In 53306525978 the fifth timed out while the
+                    # fourth finished with 852 s to spare. Both passes
+                    # of the drawn hooks took 100 s on the fifth.
+                    test_lit_hooks_drawn) mine=3 ;;
+                    test_knockdowns) mine=4 ;;
                     test_vk_stages|test_weather) mine=5 ;;
                     test_balance|test_exposure|test_pose_bank_sets) mine=5 ;;
                     test_cpucanvas_drawn|test_surface_flow|test_camera_slide) mine=5 ;;
@@ -407,8 +411,11 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                                     # and 42 s in the same runs. Keep damage
                                     # on Intel and check the car on Arm too.
                                     test_vehicle|test_vehicle_stand|test_vehicle_ground) mine=0 ;;
-                                    test_velocity_cut|test_warp) mine=3 ;;
-                                    test_walk_round_car) mine=2 ;;
+                                    # Warp cost 84 to 141 s under leaks in
+                                    # four runs. The other Intel worker
+                                    # finished 293 to 841 s earlier.
+                                    test_velocity_cut) mine=3 ;;
+                                    test_walk_round_car|test_warp) mine=2 ;;
                                 esac
                             fi
                             if [ "$SHARD_COUNT" = 4 ] && [ "$mine" = 4 ]; then
@@ -438,6 +445,9 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                     case "$TIER:$SHARD_COUNT:$name" in
                         suites:6:test_motion_blur) mine=3 ;;
                         suites:6:test_lamps_in_gloss) mine=4 ;;
+                        # Share Valgrind with knockdowns. Keep the turn
+                        # so new suites cannot move this check elsewhere.
+                        suites:6:test_feet_edges) mine=4 ;;
                     esac
                     # The determinism trail also needs test_net_anim.
                     # Keep its turn so later suites retain their cache.
