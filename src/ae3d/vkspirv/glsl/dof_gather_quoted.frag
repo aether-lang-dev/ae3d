@@ -49,6 +49,6 @@ void main() {
         i = i + 1;
     }
     float ring = max(24.0 * widest * widest / (max_radius * max_radius), 1.0);
-    float blend = max(clamp(own, 0.0, 1.0), clamp(near / ring, 0.0, 1.0));
+    float blend = clamp(max(own, min(near / ring, widest)), 0.0, 1.0);
     FragColor = vec4(sum / total, blend);
 }
