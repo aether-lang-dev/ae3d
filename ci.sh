@@ -307,24 +307,24 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                 # recording benchmark and the tests after it. Grass (171 s)
                 # goes to the fourth, pose bank sets (149 s) to the sixth.
                 # Both had over eight minutes left in 52874566346.
-                # In 53103412048 the second timed out with GI (259 s,
-                # plus validation), glossy reflections (153 s) and HLOD
-                # (192 s). Move HLOD to the sixth, which took 1,771 s
-                # there and at most 2,338 s over five recent runs.
+                # In 53282443040 the sixth reached the 54 minute limit
+                # during bench_shadow. Split two of its longest runs
+                # between the second (2005 s) and fourth (2186 s).
+                # Keep the rotation of the short tests unchanged.
                 case "$name" in
                     test_far_impostor|test_backend_parity|test_gpu_signal|test_ssr) mine=0 ;;
                     # In 53118346494 GI took 258 s and 261 s under the
                     # layer. Its leg timed out in the benchmarks. Run
                     # glossy reflections (182 s) on the third leg and
                     # lamps in gloss (155 s, below) on the fifth (#2295).
-                    test_gi) mine=1 ;;
+                    test_gi|test_posed_levels) mine=1 ;;
                     test_glossy_reflections) mine=2 ;;
                     test_mesh_simplify|test_particles_drawn|test_lamp_shadows|test_impostor_copse) mine=2 ;;
-                    test_grass) mine=3 ;;
+                    test_grass|test_hlod) mine=3 ;;
                     test_ray_occlusion_moving|test_stream_drive|test_vk_prepass|test_batching) mine=3 ;;
                     test_knockdowns|test_lit_hooks_drawn) mine=4 ;;
-                    test_vk_stages|test_weather|test_hlod) mine=5 ;;
-                    test_posed_levels|test_balance|test_exposure|test_pose_bank_sets) mine=5 ;;
+                    test_vk_stages|test_weather) mine=5 ;;
+                    test_balance|test_exposure|test_pose_bank_sets) mine=5 ;;
                     test_cpucanvas_drawn|test_surface_flow|test_camera_slide) mine=5 ;;
                     *) mine=-1 ;;
                 esac
