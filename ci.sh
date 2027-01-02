@@ -398,6 +398,10 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                                     # one slow scan from each Intel worker
                                     # (median 89, 114 and 154 s respectively).
                                     test_walk_round_body|test_get_up_pair|test_gpu_upscale_time) mine=0 ;;
+                                    # These three still cost macos-4 23, 27
+                                    # and 42 s in the same runs. Keep damage
+                                    # on Intel and check the car on Arm too.
+                                    test_vehicle|test_vehicle_stand|test_vehicle_ground) mine=0 ;;
                                     test_velocity_cut|test_warp) mine=3 ;;
                                     test_walk_round_car) mine=2 ;;
                                 esac
