@@ -392,7 +392,13 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                             # 1,660 and 1,780.
                             if [ "$SHARD_COUNT" = 4 ]; then
                                 case "$name" in
-                                    test_velocity_cut|test_gpu_upscale_time|test_warp) mine=3 ;;
+                                    # In runs 53128187326, 53129395731 and
+                                    # 53254246067 the Arm leg finished 464,
+                                    # 444 and 570 s before macos-4. Give it
+                                    # one slow scan from each Intel worker
+                                    # (median 89, 114 and 154 s respectively).
+                                    test_walk_round_body|test_get_up_pair|test_gpu_upscale_time) mine=0 ;;
+                                    test_velocity_cut|test_warp) mine=3 ;;
                                     test_walk_round_car) mine=2 ;;
                                 esac
                             fi
