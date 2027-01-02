@@ -42,7 +42,7 @@ import ae3d.core
 exports (
     SCENE, RGBA, FLOATS, TABLE, ENVIRONMENT,
     texture_create, texture_create_cutout, texture_create_bumps, nothing_hidden, cutout_levels, texture_create_array, texture_create_rgba, texture_create_picture, texture_create_paint, texture_create_float, texture_create_table, texture_create_environment, mip_chain, turn, turn_layers,
-    valid, view, sampler_of, image_of, memory_of, width_of, height_of, mean_of, picture_of, picture_size, picture_vecs, picture_place, picture_placed, PICTURE_MOST, cover_of, cover_width, cover_height,
+    valid, view, sampler_of, bias_step, bias_ready, bias_make, sampler_biased, image_of, memory_of, width_of, height_of, mean_of, picture_of, picture_size, picture_vecs, picture_place, picture_placed, PICTURE_MOST, cover_of, cover_width, cover_height,
     cover_floats, COVER_MOST, cover_pack, adopt, adopt_target, destroy, retire, rebias, set_anisotropy, clear,
     update_in_frame, update_region_in_frame, write_begin, write_part, write_end, collect_slot, set_blocks, blocks_on, in_blocks, scene_bytes, BLOCKS_FROM,
     Ahead, ahead_new, ahead_bumps, ahead_fill, ahead_texture, ahead_free
@@ -1805,9 +1805,65 @@ anisotropy_now() -> float {
     return most
 }
 
+// The scene textures as a material reads them that asks for a mip bias of its
+// own over the frame's (core.material_set_mip_bias, #2207): a sampler for each
+// bias, by sixteenths of a level, which all of the textures share. Made on the
+// frame's own thread before a draw takes it (bias_make); the lanes only read.
+const BIAS_STEPS = 16              // a level
+const BIAS_MOST = 64               // the steps either way, four levels
+var g_biased: ptr = null           // VkSampler[2 * BIAS_MOST + 1], null for one not made
+
+// A material's bias as its step, 0 for the frame's own.
+bias_step(levels: float) -> int {
+    step = core.floor_of(levels * BIAS_STEPS + 0.5) as int
+    if step > BIAS_MOST { return BIAS_MOST }
+    if step < 0 - BIAS_MOST { return 0 - BIAS_MOST }
+    return step
+}
+
+bias_ready(step: int) -> bool { return step == 0 || biased(step) != null }
+
+fn biased(step: int) -> ptr {
+    if g_biased == null { return null }
+    return (g_biased as ptr[])[0..2 * BIAS_MOST + 1][BIAS_MOST + step]
+}
+
+bias_make(step: int) {
+    if bias_ready(step) { return }
+    if g_biased == null { g_biased = calloc(2 * BIAS_MOST + 1, 8) }
+    most = vkdevice.max_lod_bias()
+    // Every level there is: a view ends at its own last one.
+    (g_biased as ptr[])[0..2 * BIAS_MOST + 1][BIAS_MOST + step] =
+        vkhost.sampler_anisotropic(vk.FILTER_LINEAR, vk.SAMPLER_ADDRESS_MODE_REPEAT, vk.SAMPLER_MIPMAP_MODE_LINEAR, 1000.0,
+                                   core.clampf(g_bias + (step as float) / (BIAS_STEPS as float), 0.0 - most, most), anisotropy_now())
+}
+
+// The sampler `handle` is read by at that step: its own for one that has no
+// levels, and where the step's is not made.
+sampler_biased(handle: int, step: int) -> ptr {
+    if !valid(handle) { return null }
+    t = slot_at(handle)
+    if step == 0 || t.mip_levels <= 0 { return t.sampler }
+    shared = biased(step)
+    if shared == null { return t.sampler }
+    return shared
+}
+
+// Nothing in flight may name one.
+fn biased_free() {
+    if g_biased == null { return }
+    for k in 0..2 * BIAS_MOST + 1 {
+        made = (g_biased as ptr[])[0..2 * BIAS_MOST + 1][k]
+        if made != null && vkhost.device() != null { vk.vkDestroySampler(vkhost.device(), made, null) }
+    }
+    free(g_biased)
+    g_biased = null
+}
+
 remake_scene_samplers() {
     if vkhost.device() == null || g_table == null { return }
     vkdevice.wait_idle(vkhost.device())
+    biased_free()
     h = 1
     while h <= g_room {
         t = slot_at(h)
@@ -1820,6 +1876,7 @@ remake_scene_samplers() {
 // starts with no bias.
 clear() {
     g_bias = 0.0
+    biased_free()
     g_room_serial = 0 - 1
     k = 0
     while k < UPDATE_SLOTS {

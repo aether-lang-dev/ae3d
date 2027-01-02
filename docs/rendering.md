@@ -1526,6 +1526,23 @@ of each; thin features told by depth where it tells
 them by contrast; and no mask by which a program marks what has no motion
 vector.
 
+**Reducing shimmer on repeating textures.** On Vulkan the temporal
+upscaler and DLSS use a mip bias of `log2(render width / display width) - 1`.
+That extra level of detail can make slow stripes crawl across a chain-link
+fence as the camera pans. Try `core.material_set_mip_bias(material, 1.0)`
+on the fence, or `core.model_set_mip_bias(model, 1.0)` to cover every
+material on one model. The offset applies to colour, normal, emissive,
+surface and layer maps. Ray hits and shadow casters retain the frame bias.
+
+The offset defaults to zero. The setter accepts levels from −4 to +4 and
+Vulkan rounds to sixteenths, subject to the device's sampler limits.
+Devices without sampler bias support ignore it. The scene format stores
+the offset as `mip_bias`. A positive offset also softens detail at native
+resolution, so apply it only where needed.
+
+Run `tests/test_mip_bias.ae` with `AE3D_MIP_SWEEP=1` for all ten combinations
+of scale and projected mesh size measured in #2207.
+
 A program that asks for it below the window's size before `engine.run` is drawn
 without MSAA, as with DLSS: it is the antialiasing too, and a texel's mean of
 four samples is a picture already blurred. `AE3D_MSAA` stands over that, and one
