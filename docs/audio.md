@@ -39,6 +39,15 @@ object given to `set_listener` (a player's head). `engine.update` runs the
 late phase too, so the editor's engine places sources as the game's loop
 does.
 
+With fixed-step interpolation, source sockets and object listeners follow
+the position and orientation shown for that frame. `source_position`
+and `listener_position` use the same transforms during pose and late
+updates. A microphone following a moving object in a pose callback can
+use `core.model_drawn_transform` to stay in step with it. Reading the
+latest physics transform there can give the microphone a different
+velocity each frame even while it travels at the same speed as the source.
+With interpolation off, placement uses the current world transforms.
+
 When cutting to a moving listener, call
 `set_listener_motion(e, object, velocity)` with its incoming world
 velocity in m/s. Pass `null` for the camera. All sources use that
