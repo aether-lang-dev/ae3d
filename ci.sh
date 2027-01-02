@@ -230,13 +230,14 @@ PLATFORM_SUITES="test_power test_net test_net_authority test_net_budget test_net
 # to print SKIP and be held to `leaks` on the way out. AE3D_CI_GPU=0, which the
 # workflow sets on those runners, builds none of them. A suite left off this
 # list is built and skips as before: forgetting one costs time, not coverage.
-# These ten have no checks without Vulkan. In macOS run 52683512570
+# These eleven have no checks without Vulkan. In macOS run 52683512570
 # six of the first eight spent 34 s under leaks and glossy_reflections
 # and grass_leaf spent another 6 s and 4 s. Mixed CPU/GPU suites like
-# test_television still run on hosts without a driver.
+# test_television still run on hosts without a driver. The CPU mip bias
+# checks run in test_scene_io, saving a separate build on those hosts.
 GPU_SUITES="test_cluster_prepass test_direct_light test_mesh_swap test_ray_records
     test_second_scene test_smoke_light test_spray_sky test_view_rays
-    test_glossy_reflections test_grass_leaf
+    test_glossy_reflections test_grass_leaf test_mip_bias
     test_gpu_fxaa test_scene2d test_pageshapes test_aevg test_frame_limits test_frame_cap test_shadow_resolution test_display_modes test_taa_detail test_upscale_time test_pick test_pick_crowd test_view test_views_together test_one_gather test_denoiser test_upscale_absent test_engine_view test_agent_pick test_agent test_agent_attached test_agent_components test_agent_explain test_anisotropy test_blocks test_cutout_far test_batch test_tile_breakup test_ground_bounce test_heat_haze test_hot_air test_lens test_water_sky test_water_light test_surface_maps test_vertex_colour test_ground_layers test_topcoat test_streaks test_decals test_clearcoat test_grain test_reflection_probes test_blender_lights test_fade_section test_outline test_screen_stage test_volumetric_fog test_colour_grade test_clouds test_parallax test_motion_blur
     test_agent_checkpoint test_agent_net test_agent_record test_backend_parity test_batching test_canvas
     test_blackhole test_camera_collision test_caustics test_character test_cluster_cut
