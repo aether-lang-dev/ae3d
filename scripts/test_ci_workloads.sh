@@ -216,8 +216,11 @@ check_split() {
             suites:0/6) grep -Fxq tests/test_backend_parity.ae "$tmp/part" ;;
             suites:1/6)
                 grep -Fxq tests/test_gi.ae "$tmp/part"
+                grep -Fxq tests/test_gpu_signal.ae "$tmp/part"
                 grep -Fxq tests/test_posed_levels.ae "$tmp/part" ;;
-            suites:2/6) grep -Fxq tests/test_glossy_reflections.ae "$tmp/part" ;;
+            suites:2/6)
+                grep -Fxq tests/test_far_impostor.ae "$tmp/part"
+                grep -Fxq tests/test_glossy_reflections.ae "$tmp/part" ;;
             suites:3/6) grep -Fxq tests/test_hlod.ae "$tmp/part" ;;
             suites:4/6)
                 grep -Fxq tests/test_knockdowns.ae "$tmp/part"

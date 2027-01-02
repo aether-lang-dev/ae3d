@@ -312,7 +312,12 @@ suite_sources() {   # the suites this tier, and this shard of it, builds and run
                 # between the second (2005 s) and fourth (2186 s).
                 # Keep the rotation of the short tests unchanged.
                 case "$name" in
-                    test_far_impostor|test_backend_parity|test_gpu_signal|test_ssr) mine=0 ;;
+                    # The first leg also reached its limit in 53282443040,
+                    # in the ray probes after validation. GPU signal (222 s)
+                    # and far impostor (237 s) need no extra validation pass.
+                    test_backend_parity|test_ssr) mine=0 ;;
+                    test_gpu_signal) mine=1 ;;
+                    test_far_impostor) mine=2 ;;
                     # In 53118346494 GI took 258 s and 261 s under the
                     # layer. Its leg timed out in the benchmarks. Run
                     # glossy reflections (182 s) on the third leg and
